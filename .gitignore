@@ -1,0 +1,9 @@
+dist/
+runtime/
+runtime.zip
+*.o
+*.exe
+*.dll
+__pycache__/
+*.bak
+assets/*.ico

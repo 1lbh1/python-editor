@@ -1,0 +1,847 @@
+// PySettings.exe —— 设置（独立组件，动态链接 libstdc++/libgcc）
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <shlwapi.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+#include "version.h"
+#define V_S(x) #x
+#define V_W(x) L"" V_S(x)
+#define APP_VER  V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#if VER_MAJOR == 0
+#define APP_VER_TEXT APP_VER L"" " 测试版"
+#else
+#define APP_VER_TEXT APP_VER
+#endif
+
+// 主程序/安装程序拉起来时会带 /ver 1.2.0：用它核对“我是不是那一版”
+static std::wstring g_verArg;
+
+#include "theme.h"
+static COLORREF C_BG        = RGB(30, 32, 38);
+static COLORREF C_PANEL     = RGB(44, 47, 56);
+static COLORREF C_PANEL_HI  = RGB(56, 60, 71);
+static COLORREF C_BORDER    = RGB(64, 68, 80);
+static COLORREF C_TEXT      = RGB(220, 222, 228);
+static COLORREF C_DIM       = RGB(140, 144, 155);
+static COLORREF C_ACCENT    = RGB(74, 144, 226);
+static COLORREF C_ACCENT_HI = RGB(96, 164, 240);
+
+static void ApplyThemeColors() {
+    C_ACCENT    = theme::LoadAccent();
+    C_ACCENT_HI = theme::Shade(C_ACCENT, 22);
+    int mode = theme::LoadMode();
+    bool light = theme::EffectiveLight(mode);
+    if (mode == THEME_CUSTOM) {
+        COLORREF c = theme::LoadCustomColor();
+        C_BG      = c;
+        C_PANEL   = theme::Shade(c, light ? -10 : 14);
+        C_PANEL_HI= theme::Shade(c, light ? -20 : 26);
+        C_BORDER  = theme::Shade(c, light ? -34 : 40);
+        C_TEXT    = light ? RGB(28, 32, 40) : RGB(230, 232, 238);
+        C_DIM     = light ? RGB(110, 118, 130) : RGB(150, 156, 168);
+    } else if (light) {
+        C_BG      = RGB(246, 247, 249);
+        C_PANEL   = RGB(255, 255, 255);
+        C_PANEL_HI= RGB(236, 239, 244);
+        C_BORDER  = RGB(214, 219, 227);
+        C_TEXT    = RGB(28, 32, 40);
+        C_DIM     = RGB(116, 124, 138);
+    } else {
+        C_BG      = RGB(30, 32, 38);
+        C_PANEL   = RGB(44, 47, 56);
+        C_PANEL_HI= RGB(56, 60, 71);
+        C_BORDER  = RGB(64, 68, 80);
+        C_TEXT    = RGB(220, 222, 228);
+        C_DIM     = RGB(140, 144, 155);
+    }
+}
+
+#define ID_INFO      1001
+#define ID_TITLE     1002
+#define ID_BTN_DET   1101
+#define ID_BTN_PY    1102
+#define ID_BTN_APP   1103
+#define ID_BTN_LOG   1104
+#define ID_BTN_BIG   1105
+#define ID_BTN_SMALL 1106
+#define ID_BTN_MODE  1107
+#define ID_BTN_T_SYS    1111
+#define ID_BTN_T_LIGHT  1112
+#define ID_BTN_T_DARK   1113
+#define ID_BTN_T_CUST   1114
+#define ID_BTN_ACCENT   1115
+#define ID_BTN_CORNER   1116
+#define ID_BTN_CMPTGL   1117   // 代码补全 开/关
+#define ID_BTN_GHOST    1199   // 隐藏按钮：2×2 像素，和背景同色，几乎点不到
+
+#define BTN_FIRST 1101
+#define BTN_LAST  1107
+
+#define WM_APP_PYDONE (WM_APP + 1)
+
+static HINSTANCE g_inst = NULL;
+static HWND g_main = NULL, g_info = NULL, g_title = NULL;
+static HWND g_btnGhost = NULL;
+static HWND g_btns[14] = {0};
+static HBRUSH g_brBg = NULL;
+static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
+static std::wstring g_python;
+static std::wstring g_pyVer;
+static int g_fontPt = 11;
+static bool g_modeRun = false;
+static volatile LONG g_busy = 0;
+static std::wstring g_cwd;
+
+// ---------------- 工具 ----------------
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    std::string s;
+    s.resize(need);
+    if (need) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], need, NULL, NULL);
+    return s;
+}
+
+static std::wstring BytesToWideUtf8(const char* p, int n) {
+    if (n <= 0) return std::wstring();
+    int need = MultiByteToWideChar(CP_UTF8, 0, p, n, NULL, 0);
+    std::wstring w;
+    w.resize(need);
+    if (need) MultiByteToWideChar(CP_UTF8, 0, p, n, &w[0], need);
+    return w;
+}
+
+static std::wstring TrimW(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\r' || s[a] == L'\n' || s[a] == L'\t')) a++;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\r' || s[b - 1] == L'\n' || s[b - 1] == L'\t')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool ReadWholeFile(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD size = GetFileSize(h, NULL);
+    out.clear();
+    if (size > 0 && size < 8u * 1024 * 1024) {
+        out.resize(size);
+        DWORD got = 0;
+        if (!ReadFile(h, &out[0], size, &got, NULL)) out.clear();
+        else out.resize(got);
+    }
+    CloseHandle(h);
+    return true;
+}
+
+static bool WriteWholeFile(const std::wstring& path, const std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    bool ok = data.empty() || WriteFile(h, data.data(), (DWORD)data.size(), &wrote, NULL);
+    CloseHandle(h);
+    return ok;
+}
+
+static std::wstring AppDirPath() {
+    wchar_t exe[MAX_PATH * 2] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH * 2);
+    std::wstring p = exe;
+    size_t pos = p.find_last_of(L'\\');
+    if (pos != std::wstring::npos) p = p.substr(0, pos);
+    return p;
+}
+
+static std::wstring PrefsPath() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring dir = std::wstring(lad) + L"\\PyEditor";
+    SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+    return dir + L"\\prefs.ini";
+}
+
+static std::wstring LogDirPath() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    return std::wstring(lad) + L"\\PyEditor\\logs";
+}
+
+static bool CompleteEnabled();
+
+static void LoadPrefs() {
+    g_modeRun = false;
+    g_fontPt = 11;
+    std::string raw;
+    if (ReadWholeFile(PrefsPath(), raw) && !raw.empty()) {
+        std::wstring w = BytesToWideUtf8(raw.data(), (int)raw.size());
+        size_t pos = 0;
+        while (pos < w.size()) {
+            size_t e = w.find(L'\n', pos);
+            std::wstring line = (e == std::wstring::npos) ? w.substr(pos) : w.substr(pos, e - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            size_t b = line.find_first_not_of(L" \t");
+            if (b != std::wstring::npos && b > 0) line = line.substr(b);
+            if (line.rfind(L"openmode=", 0) == 0) g_modeRun = (line.substr(9) == L"run");
+            if (e == std::wstring::npos) break;
+            pos = e + 1;
+        }
+        size_t fp = w.find(L"fontsize=");
+        if (fp != std::wstring::npos) {
+            int v = _wtoi(w.c_str() + fp + 9);
+            if (v >= 6 && v <= 32) g_fontPt = v;
+        }
+    }
+}
+
+static void SavePrefs() {
+    std::wstring s = std::wstring(L"openmode=") + (g_modeRun ? L"run" : L"edit") + L"\r\n";
+    s += L"fontsize=" + std::to_wstring(g_fontPt) + L"\r\n";
+    s += std::wstring(L"complete=") + (CompleteEnabled() ? L"on" : L"off") + L"\r\n";
+    // 保留主题设置，别被覆盖掉
+    int m = theme::LoadMode();
+    switch (m) {
+    case THEME_LIGHT: s += L"theme=light\r\n"; break;
+    case THEME_DARK:  s += L"theme=dark\r\n"; break;
+    case THEME_CUSTOM: s += L"theme=custom\r\n"; break;
+    default: s += L"theme=system\r\n"; break;
+    }
+    if (m == THEME_CUSTOM) {
+        COLORREF c = theme::LoadCustomColor();
+        wchar_t buf[32];
+        swprintf_s(buf, L"themecolor=%02X%02X%02X\r\n", GetRValue(c), GetGValue(c), GetBValue(c));
+        s += buf;
+    }
+    theme::AppendExtraKeys(s);
+    {
+        std::string raw;
+        ReadWholeFile(PrefsPath(), raw);
+        std::wstring all = raw.empty() ? std::wstring()
+                                       : BytesToWideUtf8(raw.data(), (int)raw.size());
+        std::wstring merged;
+        size_t pos = 0;
+        while (pos <= all.size() && pos != std::wstring::npos) {
+            size_t e = all.find(L'\n', pos);
+            std::wstring line = (e == std::wstring::npos) ? all.substr(pos) : all.substr(pos, e - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            bool ours = false;
+            const wchar_t* keys[] = { L"openmode=", L"fontsize=", L"complete=", L"theme=", L"themecolor=", L"accent=", L"corner=" };
+            for (int k = 0; k < 7; k++) {
+                if (line.rfind(keys[k], 0) == 0) { ours = true; break; }
+            }
+            if (!ours && !line.empty()) merged += line + L"\r\n";
+            if (e == std::wstring::npos) break;
+            pos = e + 1;
+        }
+        merged += s;
+        WriteWholeFile(PrefsPath(), WideToUtf8(merged));
+    }
+}
+
+static void RefreshInfo();
+
+// 代码补全开关存在 prefs.ini 的 complete 键里（缺省=开）
+static bool CompleteEnabled() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return true;
+    return raw.find("complete=off") == std::string::npos;
+}
+static bool WritePrefBool(const char* key, bool on) {
+    return theme::SetPrefKey(key, on ? "on" : "off");
+}
+
+// 切换主题：写 prefs → 重算颜色 → 重建背景刷 → 重绘
+static void SaveTheme(const wchar_t* mode, COLORREF custColor) {
+    std::wstring s = std::wstring(L"openmode=") + (g_modeRun ? L"run" : L"edit") + L"\r\n";
+    s += L"fontsize=" + std::to_wstring(g_fontPt) + L"\r\n";
+    s += std::wstring(L"complete=") + (CompleteEnabled() ? L"on" : L"off") + L"\r\n";
+    s += L"theme=" + std::wstring(mode) + L"\r\n";
+    if (_wcsicmp(mode, L"custom") == 0) {
+        wchar_t buf[32];
+        swprintf_s(buf, L"themecolor=%02X%02X%02X\r\n", GetRValue(custColor), GetGValue(custColor), GetBValue(custColor));
+        s += buf;
+    }
+    theme::AppendExtraKeys(s);
+    WriteWholeFile(PrefsPath(), WideToUtf8(s));
+
+    ApplyThemeColors();
+    if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+    g_brBg = CreateSolidBrush(C_BG);
+    RefreshInfo();
+    // 背景变了，但按钮是自绘的、静态文本也不会自己重绘 —— 必须逐个 invalidate，
+    // 否则只有背景换色、控件还挂着旧配色（看起来像“点了没反应”）
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    InvalidateRect(g_main, NULL, TRUE);
+    if (g_title) InvalidateRect(g_title, NULL, TRUE);
+    if (g_info)  InvalidateRect(g_info, NULL, TRUE);
+    for (int i = 0; i < 14; i++)
+        if (g_btns[i]) InvalidateRect(g_btns[i], NULL, TRUE);
+    UpdateWindow(g_main);
+}
+
+static void RefreshAfterPrefChange() {
+    ApplyThemeColors();
+    if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+    g_brBg = CreateSolidBrush(C_BG);
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    RefreshInfo();
+    InvalidateRect(g_main, NULL, TRUE);
+    for (int i = 0; i < 14; i++)
+        if (g_btns[i]) InvalidateRect(g_btns[i], NULL, TRUE);
+    UpdateWindow(g_main);
+}
+
+static bool CaptureCmd(const std::wstring& cmd, std::wstring& out) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE hR = NULL, hW = NULL;
+    if (!CreatePipe(&hR, &hW, &sa, 0)) return false;
+    SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hW;
+    si.hStdError = hW;
+    si.hStdInput = NULL;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring mutableCmd = cmd;
+    BOOL ok = CreateProcessW(NULL, &mutableCmd[0], NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                             NULL, g_cwd.empty() ? NULL : g_cwd.c_str(), &si, &pi);
+    CloseHandle(hW);
+    if (!ok) {
+        CloseHandle(hR);
+        return false;
+    }
+    std::string acc;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(hR, buf, sizeof(buf), &got, NULL) && got > 0) acc.append(buf, got);
+    CloseHandle(hR);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    out = BytesToWideUtf8(acc.data(), (int)acc.size());
+    return true;
+}
+
+static bool FileExistsW(const std::wstring& p) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    return GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d) &&
+           !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static std::wstring PythonFromRegistry() {
+    for (int hive = 0; hive < 2; hive++) {
+        HKEY root = (hive == 0) ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+        HKEY hk = NULL;
+        if (RegOpenKeyExW(root, L"Software\\Python\\PythonCore", 0, KEY_READ, &hk) != ERROR_SUCCESS) continue;
+        wchar_t ver[64];
+        DWORD vi = 0, vsz = sizeof(ver), idx = 0;
+        while (RegEnumKeyExW(hk, idx++, ver, &vsz, NULL, NULL, NULL, NULL) == ERROR_SUCCESS) {
+            std::wstring sub = L"Software\\Python\\PythonCore\\" + std::wstring(ver) + L"\\InstallPath";
+            HKEY hk2 = NULL;
+            if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ, &hk2) == ERROR_SUCCESS) {
+                wchar_t val[MAX_PATH * 2];
+                DWORD sz = sizeof(val), type = 0;
+                if (RegQueryValueExW(hk2, L"ExecutablePath", NULL, &type, (LPBYTE)val, &sz) == ERROR_SUCCESS &&
+                    type == REG_SZ && val[0] && FileExistsW(val)) {
+                    RegCloseKey(hk2);
+                    RegCloseKey(hk);
+                    return val;
+                }
+                sz = sizeof(val);
+                if (RegQueryValueExW(hk2, NULL, NULL, &type, (LPBYTE)val, &sz) == ERROR_SUCCESS && type == REG_SZ) {
+                    std::wstring d = val;
+                    if (!d.empty() && d.back() != L'\\') d += L"\\";
+                    std::wstring exe = d + L"python.exe";
+                    if (FileExistsW(exe)) {
+                        RegCloseKey(hk2);
+                        RegCloseKey(hk);
+                        return exe;
+                    }
+                }
+                RegCloseKey(hk2);
+            }
+            vsz = sizeof(ver);
+        }
+        RegCloseKey(hk);
+    }
+    return std::wstring();
+}
+
+static std::wstring BundledPythonPath() {
+    return AppDirPath() + L"\\python\\python.exe";
+}
+static bool BundledPythonEnabled() {
+    std::wstring f = AppDirPath() + L"\\builtin_python.txt";
+    if (!FileExistsW(f)) return true;    // 默认就用内置 Python（没文件也算开）
+    std::string raw;
+    if (!ReadWholeFile(f, raw)) return true;
+    std::string s;
+    for (size_t i = 0; i < raw.size(); i++) {
+        char c = raw[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        s.push_back(c);
+    }
+    if (s.empty()) return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no" || s == "close" || s == "disable") return false;
+    return true;
+}
+
+// 只找系统 Python，不碰内置的（没装系统 Python 就返回空）
+static std::wstring FindSystemPython() {
+    std::wstring p = PythonFromRegistry();
+    if (!p.empty()) return p;
+
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = SearchPathW(NULL, L"python.exe", NULL, MAX_PATH * 2, buf, NULL);
+    if (n > 0) return buf;
+
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    for (int v = 313; v >= 37; v--) {
+        std::wstring exe = std::wstring(lad) + L"\\Programs\\Python\\Python" + std::to_wstring(v) + L"\\python.exe";
+        if (FileExistsW(exe)) return exe;
+    }
+    std::wstring out;
+    if (CaptureCmd(L"py -3 -c \"import sys;print(sys.executable)\"", out)) {
+        std::wstring t = TrimW(out);
+        size_t nl = t.find(L'\n');
+        if (nl != std::wstring::npos) t = TrimW(t.substr(0, nl));
+        if (FileExistsW(t)) return t;
+    }
+    return std::wstring();
+}
+
+static std::wstring FindPython() {
+    std::wstring bundled = BundledPythonPath();
+    bool hasBundled = FileExistsW(bundled);
+    if (hasBundled && BundledPythonEnabled()) return bundled;
+    std::wstring sys = FindSystemPython();
+    if (!sys.empty()) return sys;
+    if (hasBundled) return bundled;
+    return std::wstring();
+}
+
+static std::wstring PythonVersion(const std::wstring& py) {
+    if (py.empty()) return std::wstring();
+    std::wstring out;
+    if (!CaptureCmd(L"\"" + py + L"\" -c \"import sys;print('%d.%d.%d' % sys.version_info[:3])\"", out))
+        return std::wstring();
+    std::wstring t = TrimW(out);
+    size_t nl = t.find(L'\n');
+    if (nl != std::wstring::npos) t = TrimW(t.substr(0, nl));
+    return t;
+}
+
+// ---------------- 界面 ----------------
+static HFONT MakeFont(int pt, int weight, const wchar_t* face) {
+    HDC dc = GetDC(NULL);
+    int h = -MulDiv(pt, GetDeviceCaps(dc, LOGPIXELSY), 72);
+    ReleaseDC(NULL, dc);
+    return CreateFontW(h, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+static void DrawButton(DRAWITEMSTRUCT* dis) {
+    // 隐藏按钮：跟窗口底色一模一样，什么也不画，肉眼完全看不见
+    if (dis->CtlID == 1199) {
+        HBRUSH gb = CreateSolidBrush(C_BG);
+        FillRect(dis->hDC, &dis->rcItem, gb);
+        DeleteObject(gb);
+        return;
+    }
+    bool hover = (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF fill = hover ? C_PANEL_HI : C_PANEL;
+    COLORREF border = C_BORDER;
+    COLORREF text = C_TEXT;
+
+    int rad = theme::LoadRound() ? 8 : 0;
+    // 圆角裁掉的四角先擦成窗口底色，黑主题下不会再露系统按钮色
+    FillRect(dis->hDC, &dis->rcItem, g_brBg);
+    HBRUSH b = CreateSolidBrush(fill);
+    HRGN rgn = CreateRoundRectRgn(0, 0, dis->rcItem.right + 1, dis->rcItem.bottom + 1, rad, rad);
+    SelectClipRgn(dis->hDC, rgn);
+    FillRect(dis->hDC, &dis->rcItem, b);
+    DeleteObject(b);
+    SelectClipRgn(dis->hDC, NULL);
+    DeleteObject(rgn);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ op = SelectObject(dis->hDC, pen);
+    HGDIOBJ ob = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+    RoundRect(dis->hDC, 0, 0, dis->rcItem.right, dis->rcItem.bottom, rad, rad);
+    SelectObject(dis->hDC, ob);
+    SelectObject(dis->hDC, op);
+    DeleteObject(pen);
+
+    wchar_t label[64];
+    GetWindowTextW(dis->hwndItem, label, 64);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, text);
+    SelectObject(dis->hDC, g_fontUI);
+    RECT rc = dis->rcItem;
+    DrawTextW(dis->hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void RefreshInfo() {
+    if (!g_info) return;
+    std::wstring s;
+    s += L"版本：" + std::wstring(APP_VER_TEXT);
+    if (!g_verArg.empty() && g_verArg != std::wstring(APP_VER))
+        s += L"    ⚠ 组件版本不一致（调用方 " + g_verArg + L"），请重新运行安装包";
+    s += L"\r\n";
+    if (g_python.empty()) s += L"Python：未检测到\r\n\r\n";
+    else {
+        bool isBundled = (g_python.find(AppDirPath() + L"\\python\\") == 0);
+        s += L"Python：" + g_pyVer + (isBundled ? L"（内置）" : L"（系统）") + L"\r\n";
+        s += L"解释器：" + g_python + L"\r\n\r\n";
+    }
+    {
+        std::wstring flagFile = AppDirPath() + L"\\builtin_python.txt";
+        bool on = BundledPythonEnabled();
+        s += L"内置 Python 开关：" + std::wstring(on ? L"开" : L"关");
+        s += on ? L"（正在用内置）" : L"（正在用系统）";
+        s += L"  改完重启编辑器生效\r\n开关文件：" + flagFile + L"\r\n";
+    }
+    s += L"程序目录：" + AppDirPath() + L"\r\n";
+    s += L"日志目录：" + LogDirPath() + L"\r\n";
+    s += L"编辑器字号：" + std::to_wstring(g_fontPt) + L" pt（编辑器会自动跟着变）\r\n";
+    s += L"默认打开方式：" + std::wstring(g_modeRun ? L"直接运行（上半日志 / 下半输入）" : L"编辑代码");
+    SetWindowTextW(g_info, s.c_str());
+    if (g_btns[6]) SetWindowTextW(g_btns[6], g_modeRun ? L"默认打开方式：运行" : L"默认打开方式：编辑");
+    if (g_btns[7]) {
+        int m = theme::LoadMode();
+        // 当前生效的那一项前面打勾，点没点上能一眼看出来
+        SetWindowTextW(g_btns[7],  m == THEME_SYSTEM ? L"✓ 跟随系统" : L"跟随系统");
+        SetWindowTextW(g_btns[8],  m == THEME_LIGHT  ? L"✓ 白色"      : L"白色");
+        SetWindowTextW(g_btns[9],  m == THEME_DARK   ? L"✓ 黑色"      : L"黑色");
+        COLORREF cc = theme::LoadCustomColor();
+        wchar_t buf[64];
+        if (m == THEME_CUSTOM)
+            swprintf_s(buf, L"✓ 自定义  #%02X%02X%02X", GetRValue(cc), GetGValue(cc), GetBValue(cc));
+        else
+            swprintf_s(buf, L"自定义  #%02X%02X%02X", GetRValue(cc), GetGValue(cc), GetBValue(cc));
+        SetWindowTextW(g_btns[10], buf);
+    }
+    if (g_btns[11]) {
+        std::wstring t = std::wstring(L"强调色：") + theme::AccentLabel();
+        SetWindowTextW(g_btns[11], t.c_str());
+    }
+    if (g_btns[12])
+        SetWindowTextW(g_btns[12], theme::LoadRound() ? L"界面：圆角" : L"界面：直角");
+    if (g_btns[13])
+        SetWindowTextW(g_btns[13], CompleteEnabled() ? L"代码补全：开" : L"代码补全：关");
+}
+
+static DWORD WINAPI DetectProc(LPVOID) {
+    std::wstring py = FindPython();
+    std::wstring ver = PythonVersion(py);
+    static std::wstring s_py, s_ver;
+    s_py = py;
+    s_ver = ver;
+    PostMessageW(g_main, WM_APP_PYDONE, 0, 0);
+    return 0;
+}
+
+static void DoDetect() {
+    if (InterlockedExchange(&g_busy, 1) != 0) return;
+    SetWindowTextW(g_info, L"正在检测 Python…");
+    CreateThread(NULL, 0, DetectProc, NULL, 0, NULL);
+}
+
+static void OpenPath(const std::wstring& p) {
+    if (!p.empty()) ShellExecuteW(NULL, L"open", p.c_str(), NULL, NULL, SW_SHOWNORMAL);
+}
+
+// ---------------- 窗口过程 ----------------
+static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_brBg = CreateSolidBrush(C_BG);
+        g_fontUI = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
+        g_fontTitle = MakeFont(15, FW_SEMIBOLD, L"Microsoft YaHei UI");
+        g_fontMono = MakeFont(10, FW_NORMAL, L"Consolas");
+
+        g_title = CreateWindowExW(0, L"STATIC", L"设置", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                  0, 0, 10, 10, hWnd, (HMENU)ID_TITLE, g_inst, NULL);
+        SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
+
+        g_info = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                 0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
+        SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+
+        struct { const wchar_t* text; int id; } defs[14] = {
+            { L"重新检测 Python", ID_BTN_DET },
+            { L"安装 / 重装 Python", ID_BTN_PY },
+            { L"打开程序目录", ID_BTN_APP },
+            { L"打开日志目录", ID_BTN_LOG },
+            { L"字号 +", ID_BTN_BIG },
+            { L"字号 -", ID_BTN_SMALL },
+            { L"默认打开方式：编辑", ID_BTN_MODE },
+            { L"主题：跟随系统", ID_BTN_T_SYS },
+            { L"主题：白色", ID_BTN_T_LIGHT },
+            { L"主题：黑色", ID_BTN_T_DARK },
+            { L"主题：自定义色", ID_BTN_T_CUST },
+            { L"强调色：蓝", ID_BTN_ACCENT },
+            { L"界面：圆角", ID_BTN_CORNER },
+            { L"代码补全：开", ID_BTN_CMPTGL },
+        };
+        for (int i = 0; i < 14; i++) {
+            g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                        0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
+            SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        }
+
+        // 隐藏按钮：2×2，无文字，和背景同色，命中率几乎为 0
+        g_btnGhost = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                     0, 0, 2, 2, hWnd, (HMENU)(INT_PTR)ID_BTN_GHOST, g_inst, NULL);
+
+        LoadPrefs();
+        g_python = FindPython();
+        g_pyVer = PythonVersion(g_python);
+        RefreshInfo();
+        // 首帧先强制重画一遍，避免刚打开时只看到灰块、要激活窗口后才出字
+        InvalidateRect(hWnd, NULL, TRUE);
+        UpdateWindow(hWnd);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_SHOWWINDOW:
+        if (wParam) {
+            InvalidateRect(hWnd, NULL, TRUE);
+            UpdateWindow(hWnd);
+        }
+        return 0;
+    case WM_SIZE: {
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        int W = rc.right, H = rc.bottom;
+        int pad = 18;
+        MoveWindow(g_title, pad, 14, W - pad * 2, 30, TRUE);
+        MoveWindow(g_info, pad, 50, W - pad * 2, 190, TRUE);
+        int bw = 150, gap = 10, y = 250, rowH = 34;
+        for (int i = 0; i < 4; i++) {
+            MoveWindow(g_btns[i], pad + (i % 2) * (bw + gap), y + (i / 2) * (rowH + gap), bw, rowH, TRUE);
+        }
+        int y2 = y + (rowH + gap) * 2 + 6;
+        for (int i = 4; i < 6; i++) {
+            MoveWindow(g_btns[i], pad + (i - 4) * (100 + gap), y2, 100, rowH, TRUE);
+        }
+        int y3 = y2 + rowH + gap;
+        MoveWindow(g_btns[6], pad, y3, 220, rowH, TRUE);
+        int y4 = y3 + rowH + gap + 6;
+        int tw = 145;
+        for (int i = 7; i < 10; i++)
+            MoveWindow(g_btns[i], pad + (i - 7) * (tw + gap), y4, tw, rowH, TRUE);
+        MoveWindow(g_btns[10], pad, y4 + rowH + gap, 220, rowH, TRUE);
+        int y5 = y4 + (rowH + gap) * 2 + 6;
+        MoveWindow(g_btns[11], pad, y5, 170, rowH, TRUE);
+        MoveWindow(g_btns[12], pad + 170 + gap, y5, 170, rowH, TRUE);
+        if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
+        (void)H;
+        return 0;
+    }
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetBkMode(dc, TRANSPARENT);
+        SetBkColor(dc, C_BG);
+        // 标题用正文色，说明文字用次要色：原来两个分支都写 C_TEXT，正文和标题一样亮，
+        // 整页糊成一片，看不出主次
+        SetTextColor(dc, ((HWND)lParam == g_title) ? C_TEXT : C_DIM);
+        return (LRESULT)g_brBg;
+    }
+    case WM_DRAWITEM:
+        DrawButton((DRAWITEMSTRUCT*)lParam);
+        return TRUE;
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        switch (id) {
+        case ID_BTN_DET: DoDetect(); break;
+        case ID_BTN_PY:
+            if (MessageBoxW(hWnd, L"将打开 Python 官方下载页面，装 Python 3 后再回来点「重新检测 Python」。\n\n要现在打开吗？",
+                            L"安装 Python", MB_YESNO | MB_ICONQUESTION) == IDYES)
+                OpenPath(L"https://www.python.org/downloads/");
+            break;
+        case ID_BTN_APP: OpenPath(AppDirPath()); break;
+        case ID_BTN_LOG: {
+            SHCreateDirectoryExW(NULL, LogDirPath().c_str(), NULL);
+            OpenPath(LogDirPath());
+            break;
+        }
+        case ID_BTN_BIG:
+            if (g_fontPt < 32) { g_fontPt += 1; SavePrefs(); RefreshInfo(); }
+            break;
+        case ID_BTN_SMALL:
+            if (g_fontPt > 6) { g_fontPt -= 1; SavePrefs(); RefreshInfo(); }
+            break;
+        case ID_BTN_MODE:
+            g_modeRun = !g_modeRun;
+            SavePrefs();
+            RefreshInfo();
+            break;
+        case ID_BTN_ACCENT: {
+            std::string cur = theme::AccentName();
+            const char* order[6] = { "blue", "teal", "green", "amber", "violet", "rose" };
+            int k = 0;
+            for (int i = 0; i < 6; i++) if (cur == order[i]) k = i;
+            theme::SetPrefKey("accent", order[(k + 1) % 6]);
+            RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_CMPTGL: {
+            // 写进 prefs.ini 的 complete 键，编辑器那边热重载会跟着变
+            bool on = CompleteEnabled();
+            if (WritePrefBool("complete", !on)) RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_CORNER: {
+            theme::SetPrefKey("corner", theme::LoadRound() ? "flat" : "round");
+            RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_GHOST: {
+            // 这是那个几乎点不到的暗门：切换「内置 Python / 系统 Python」
+            // 没装系统 Python 时按钮不起作用：既不切换，也不弹任何东西
+            if (!FileExistsW(BundledPythonPath())) break;
+            if (FindSystemPython().empty()) break;
+            std::wstring f = AppDirPath() + L"\\builtin_python.txt";
+            bool on = BundledPythonEnabled();
+            WriteWholeFile(f, on ? "0" : "1");
+            g_python = FindPython();
+            g_pyVer = PythonVersion(g_python);
+            RefreshInfo();
+            break;
+        }
+        case ID_BTN_T_SYS:   SaveTheme(L"system", 0); break;
+        case ID_BTN_T_LIGHT: SaveTheme(L"light", 0); break;
+        case ID_BTN_T_DARK:  SaveTheme(L"dark", 0); break;
+        case ID_BTN_T_CUST: {
+            COLORREF cur = theme::LoadCustomColor();
+            COLORREF rgb[16];
+            ZeroMemory(rgb, sizeof(rgb));
+            rgb[0] = cur;
+            CHOOSECOLORW cc;
+            ZeroMemory(&cc, sizeof(cc));
+            cc.lStructSize = sizeof(cc);
+            cc.hwndOwner = hWnd;
+            cc.rgbResult = cur;
+            cc.lpCustColors = rgb;
+            cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+            if (ChooseColorW(&cc)) SaveTheme(L"custom", cc.rgbResult);
+            break;
+        }
+        }
+        return 0;
+    }
+    case WM_APP_PYDONE: {
+        InterlockedExchange(&g_busy, 0);
+        g_python = FindPython();
+        g_pyVer = PythonVersion(g_python);
+        RefreshInfo();
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        // 设置窗口固定尺寸，不能放大/拉伸
+        MINMAXINFO* m = (MINMAXINFO*)lParam;
+        m->ptMaxTrackSize.x = m->ptMinTrackSize.x = 620;
+        m->ptMaxTrackSize.y = m->ptMinTrackSize.y = 600;
+        m->ptMaxSize.x = 620;
+        m->ptMaxSize.y = 600;
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void ParseVerArg(LPWSTR cmdLine) {
+    if (!cmdLine) return;
+    std::wstring cl = cmdLine;
+    size_t pos = cl.find(L"/ver");
+    if (pos == std::wstring::npos) pos = cl.find(L"/VER");
+    if (pos == std::wstring::npos) return;
+    pos += 4;
+    while (pos < cl.size() && (cl[pos] == L' ' || cl[pos] == L'\t')) pos++;
+    size_t end = pos;
+    while (end < cl.size() && cl[end] != L' ' && cl[end] != L'\t' && cl[end] != L'"') end++;
+    if (end > pos) g_verArg = cl.substr(pos, end - pos);
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
+    (void)hPrev;
+    ParseVerArg(cmdLine);
+    g_inst = hInstance;
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    g_cwd = AppDirPath();
+    ApplyThemeColors();
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hIcon = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+    wc.hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = L"PySettingsWnd";
+    RegisterClassExW(&wc);
+
+    g_main = CreateWindowExW(0, L"PySettingsWnd", (L"设置 — Python 编辑器 " + std::wstring(APP_VER_TEXT)).c_str(),
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                             CW_USEDEFAULT, CW_USEDEFAULT,
+                             620, 600, NULL, NULL, hInstance, NULL);
+    if (!g_main) return 0;
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    ShowWindow(g_main, nShow);
+    UpdateWindow(g_main);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}

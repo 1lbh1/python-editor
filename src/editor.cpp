@@ -1,0 +1,7564 @@
+// ============================================================
+//  Python 编辑器 —— Win32 C++ 单文件实现，零外部依赖
+//  编译：g++ -std=c++17 -O2 -s -municode -mwindows editor.cpp editor_res.o
+// ============================================================
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define _WIN32_WINNT 0x0601
+
+#include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <richedit.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string>
+#include <vector>
+#include <cwctype>
+#include <cstring>
+#include <wchar.h>
+#include <cmath>
+#include <cstdlib>
+#include <algorithm>
+#include <winver.h>
+#include <wincrypt.h>
+
+#include <knownfolders.h>
+
+// ---------------- 配色 ----------------
+#include "theme.h"
+static COLORREF C_BG        = RGB(24, 25, 30);
+static COLORREF C_PANEL     = RGB(32, 34, 41);
+static COLORREF C_PANEL_HI  = RGB(45, 48, 58);
+static COLORREF C_BORDER    = RGB(54, 58, 70);
+static COLORREF C_TEXT      = RGB(214, 219, 229);
+static COLORREF C_DIM       = RGB(124, 132, 150);
+static COLORREF C_EDIT_BG   = RGB(30, 32, 39);
+static COLORREF C_ACCENT    = RGB(59, 130, 246);
+static COLORREF C_ACCENT_HI = RGB(80, 148, 255);
+static COLORREF C_GUTTER    = RGB(26, 28, 34);
+static COLORREF C_OUT_BG    = RGB(17, 18, 22);
+static COLORREF C_OUT_TEXT  = RGB(120, 200, 170);   // 输出区正文色
+static COLORREF C_ERR       = RGB(255, 110, 100);   // 报错标红色
+
+// 语法高亮（随主题在深浅两套之间切换）
+static COLORREF H_KEYWORD   = RGB(198, 120, 221);
+static COLORREF H_BUILTIN   = RGB(86, 182, 194);
+static COLORREF H_STRING    = RGB(206, 145, 120);
+static COLORREF H_COMMENT   = RGB(106, 153, 85);
+static COLORREF H_NUMBER    = RGB(181, 206, 168);
+static COLORREF H_DECORATOR = RGB(224, 200, 130);
+static COLORREF H_DEFNAME   = RGB(220, 220, 190);
+
+static void SetHighlightColors(bool light) {
+    if (light) {
+        H_KEYWORD   = RGB(0, 92, 197);
+        H_BUILTIN   = RGB(38, 127, 153);
+        H_STRING    = RGB(163, 21, 21);
+        H_COMMENT   = RGB(0, 128, 64);
+        H_NUMBER    = RGB(9, 122, 82);
+        H_DECORATOR = RGB(128, 90, 0);
+        H_DEFNAME   = RGB(121, 94, 38);
+        C_OUT_TEXT  = RGB(24, 108, 62);
+        C_ERR       = RGB(190, 32, 32);
+    } else {
+        H_KEYWORD   = RGB(198, 120, 221);
+        H_BUILTIN   = RGB(86, 182, 194);
+        H_STRING    = RGB(206, 145, 120);
+        H_COMMENT   = RGB(106, 153, 85);
+        H_NUMBER    = RGB(181, 206, 168);
+        H_DECORATOR = RGB(224, 200, 130);
+        H_DEFNAME   = RGB(220, 220, 190);
+        C_OUT_TEXT  = RGB(120, 200, 170);
+        C_ERR       = RGB(255, 110, 100);
+    }
+}
+
+// 按 prefs 里的主题设置重算整套颜色
+static void ApplyThemeColors() {
+    C_ACCENT    = theme::LoadAccent();
+    C_ACCENT_HI = theme::Shade(C_ACCENT, 22);
+    int mode = theme::LoadMode();
+    if (mode == THEME_CUSTOM) {
+        COLORREF c = theme::LoadCustomColor();
+        bool light = theme::EffectiveLight(mode);
+        C_BG = c;
+        C_PANEL      = theme::Shade(c, light ? -10 : 14);
+        C_PANEL_HI   = theme::Shade(c, light ? -20 : 26);
+        C_BORDER     = theme::Shade(c, light ? -34 : 40);
+        C_EDIT_BG    = theme::Shade(c, light ? 6 : 8);
+        C_OUT_BG     = theme::Shade(c, light ? -8 : -6);
+        C_GUTTER     = theme::Shade(c, light ? -14 : 4);
+        C_TEXT       = light ? RGB(28, 32, 40) : RGB(230, 232, 238);
+        C_DIM        = light ? RGB(110, 118, 130) : RGB(150, 156, 168);
+        SetHighlightColors(light);
+        return;
+    }
+    bool light = theme::EffectiveLight(mode);
+    if (light) {
+        C_BG        = RGB(246, 247, 249);
+        C_PANEL     = RGB(255, 255, 255);
+        C_PANEL_HI  = RGB(236, 239, 244);
+        C_BORDER    = RGB(214, 219, 227);
+        C_TEXT      = RGB(28, 32, 40);
+        C_DIM       = RGB(116, 124, 138);
+        C_EDIT_BG   = RGB(255, 255, 255);
+        C_OUT_BG    = RGB(250, 251, 253);
+        C_GUTTER    = RGB(240, 242, 246);
+    } else {
+        C_BG        = RGB(24, 25, 30);
+        C_PANEL     = RGB(32, 34, 41);
+        C_PANEL_HI  = RGB(45, 48, 58);
+        C_BORDER    = RGB(54, 58, 70);
+        C_TEXT      = RGB(214, 219, 229);
+        C_DIM       = RGB(124, 132, 150);
+        C_EDIT_BG   = RGB(30, 32, 39);
+        C_OUT_BG    = RGB(17, 18, 22);
+        C_GUTTER    = RGB(26, 28, 34);
+    }
+    SetHighlightColors(light);
+}
+
+// ---------------- 控件 ID ----------------
+#define ID_EDIT        1001
+#define ID_OUT         1002
+#define ID_GUTTER      1003
+#define ID_SPLIT       1004
+#define ID_STATUS      1005
+#define ID_INPUT       1006
+#define ID_TABS        1007
+
+// 页面容器
+#define ID_PAGE_HOME   1101
+#define ID_PAGE_LIB    1102
+#define ID_PAGE_SET    1103
+
+// 顶部右侧页面导航
+#define ID_NAV_HOME    2011
+#define ID_NAV_EDIT    2012
+#define ID_NAV_LIB     2013
+#define ID_NAV_SET     2014
+#define ID_NAV_FIRST   2011
+#define ID_NAV_LAST    2014
+
+// 首页按钮
+#define ID_HOME_NEW     2101
+#define ID_HOME_OPEN    2102
+#define ID_HOME_PACK    2103
+#define ID_HOME_PY      2104
+
+// 库页面
+#define ID_LIB_LIST     2201
+#define ID_LIB_REFRESH  2202
+#define ID_LIB_NAME     2203
+#define ID_LIB_INSTALL  2204
+
+// 设置页面
+#define ID_SET_PY       2301
+#define ID_SET_DETECT   2302
+#define ID_SET_OPENAPP  2303
+#define ID_SET_OPENLOG  2304
+#define ID_SET_BIG      2305
+#define ID_SET_SMALL    2306
+#define ID_SET_INFO     2307
+#define ID_SET_MODE     2308
+#define ID_CMPPANEL    1010
+#define ID_PAGE_FIRST   2101
+#define ID_PAGE_LAST    2399
+
+#define IDM_PAGE_HOME   3030
+#define IDM_PAGE_EDIT   3031
+#define IDM_PAGE_LIB    3032
+#define IDM_PAGE_SET    3033
+
+#define WM_APP_LIBTEXT  (WM_APP + 16)
+#define WM_APP_LIBDONE  (WM_APP + 17)
+
+#define ID_BTN_NEW     2001
+#define ID_BTN_OPEN    2002
+#define ID_BTN_SAVE    2003
+#define ID_BTN_RUN     2004
+#define ID_BTN_STOP    2005
+#define ID_BTN_CLEAR   2006
+#define ID_BTN_PACK    2007
+#define ID_BTN_TOEDIT  2008
+#define ID_BTN_CMP     2009
+#define ID_BTN_COPYLOG 2010
+#define ID_BTN_COPYERR 2022
+#define ID_ANNOUNCE    2030
+#define ID_BTN_ENC     2020
+#define ID_BTN_FIRST   2001
+#define ID_BTN_LAST    2022
+
+#define IDM_NEW        3001
+#define IDM_OPEN       3002
+#define IDM_SAVE       3003
+#define IDM_SAVEAS     3004
+#define IDM_EXIT       3005
+#define IDM_RUN        3006
+#define IDM_STOP       3007
+#define IDM_CLEAROUT   3008
+#define IDM_ABOUT      3009
+#define IDM_PYTHON     3010
+#define IDM_UNDO       3011
+#define IDM_REDO       3012
+#define IDM_CUT        3013
+#define IDM_COPY       3014
+#define IDM_PASTE      3015
+#define IDM_SELECTALL  3016
+#define IDM_FONT_BIG   3017
+#define IDM_FONT_SMALL 3018
+#define IDM_CLOSETAB   3019
+#define IDM_NEXTAB     3020
+#define IDM_PACK       3021
+#define IDM_INSTALLPY  3022
+#define IDM_CMP        3023
+#define IDM_PYVER      3024
+#define IDM_TIDYVARS   3025
+#define IDM_ENCTOGGLE  3026
+#define WM_APP_TAB     (WM_APP + 12)
+#define WM_APP_HILITE  (WM_APP + 13)
+#define WM_APP_CLEANMOD (WM_APP + 14)
+#define WM_APP_PYDONE  (WM_APP + 15)
+
+#include "version.h"
+#define V_S(x) #x
+#define V_W(x) L"" V_S(x)
+#define APP_VERSION       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#define APP_VERSION_FULL  APP_VERSION
+#if VER_MAJOR == 0
+#define APP_VERSION_LABEL APP_VERSION L"" " 测试版"
+#define APP_VERSION_TAG   L"" "（测试版）"
+#else
+#define APP_VERSION_LABEL APP_VERSION
+#define APP_VERSION_TAG   L""
+#endif
+
+#define APP_VER       APP_VERSION
+#define APP_VER_FULL  APP_VERSION
+#define APP_VER_TEXT  APP_VERSION_LABEL
+
+#define WM_APP_OUTPUT  (WM_APP + 10)
+#define WM_APP_DONE    (WM_APP + 11)
+#define WM_APP_OUTLIMIT (WM_APP + 18)
+#define IDT_HIGHLIGHT  100
+#define IDT_PREFS      101
+#define IDT_OUTFLUSH   103   // 输出刷新用定时器驱动，避免消息队列被日志挤爆
+#define IDT_RUNFOLLOW  102   // 运行时每 200ms 把日志钉到最底部
+#define IDT_SESS       104   // 会话定时落盘
+static FILETIME g_prefsStamp = {0, 0};   // prefs.ini 的最后写入时间，用来热重载主题/字号
+static bool g_prefsStampValid = false;
+
+// ---------------- 全局 ----------------
+static HINSTANCE g_hInst = NULL;
+static HWND g_hMain = NULL;
+static HWND g_hEdit = NULL;
+static HWND g_hOut = NULL;
+static HWND g_hGutter = NULL;
+static HWND g_hSplit = NULL;
+static HWND g_hStatus = NULL;
+static HWND g_hInput = NULL;        // 运行时的"输入"行
+static HANDLE g_inWrite = NULL;      // 子进程 stdin 的写端
+static void PyTrimOld(HWND owner, bool ask);
+static HWND g_hBtns[10] = {0};
+static bool g_lastRunHadError = false;
+static bool g_outputLimitShown = false;
+
+// ---- 代码补全（手动选择）----
+static HWND g_hCmp = NULL;        // 补全面板窗口
+static bool g_cmpOpen = false;    // 面板是否展开
+static bool g_cmpEnabled = true;   // 设置里可以整个关掉代码补全
+static void CmpReposition();       // 把面板摆到光标下面（实现见文件后部）
+static int  g_cmpTab = 0;         // 0=代码片段 1=名字
+static int  g_cmpScroll = 0;      // 面板滚动行
+static int  g_cmpHot = -1;        // 悬停行
+static void CmpSetOpen(bool open);
+static bool g_cmpUserNav = false;
+static void CmpRefresh();
+static void CmpMoveSel(int delta);
+static void CmpInsertSelected();
+static int  g_cmpCount = 0;      // 当前筛选出来的条数
+static bool g_cmpSkipSpace = false;   // Ctrl+空格触发时把随之而来的空格字符吃掉
+
+static HMENU  g_hMenu = NULL;
+static HACCEL g_hAccel = NULL;
+
+static HFONT g_fontUI = NULL;
+static HFONT g_fontEditor = NULL;
+static HFONT g_fontGutter = NULL;
+static HBRUSH g_brBg = NULL;
+static HPEN   g_penBorder = NULL;
+static HBRUSH g_brEditMain = NULL;   // 主窗口里 EDIT 的背景刷（热换主题时要重建）
+static HBRUSH g_brPromptEdit = NULL; // 保存小窗里 EDIT 的背景刷
+static HBRUSH g_brEditPage = NULL;   // 页面里 EDIT 的背景刷
+static HICON  g_hIconBig = NULL;
+static HICON  g_hIconSmall = NULL;
+
+static WNDPROC g_oldEditProc = NULL;
+
+static std::wstring g_filePath;
+static bool g_modified = false;
+static bool g_loading = false;
+
+// ---------------- 多标签文档 ----------------
+struct Doc {
+    std::wstring path;      // 空 = 还没保存过
+    std::wstring name;      // 标签上显示的名字
+    std::wstring text;      // 切走时缓存的正文
+    bool  modified;
+    bool  encrypted;        // 这个标签对应的文件是否加密保存
+    std::wstring password;  // 加密文件的密码（只在内存里）
+    LONG  selStart;
+    LONG  selEnd;
+    POINTL scroll;
+};
+static std::vector<Doc> g_docs;
+static int  g_curDoc = -1;
+static int  g_untitledSeq = 1;
+static HWND g_hTabs = NULL;
+static HICON g_hTabIcon = NULL;
+static int  g_tabHover = -1;
+static int  g_tabScroll = 0;
+static std::vector<RECT> g_tabRects;
+static std::vector<RECT> g_tabCloseRects;
+static std::vector<int>  g_tabIndexMap;
+// 标签栏末尾的「＋」按钮（跟资源管理器一样，最后一个标签后面跟一个加号）
+static RECT g_tabAddRect = {0, 0, 0, 0};
+static bool g_tabAddHover = false;
+
+static std::wstring g_pythonPath;
+static std::wstring g_pythonVer;
+
+static int g_dpi = 96;
+static int g_outHeight = 178;
+static int g_fontPt = 11;
+static int g_btnHover = 0;
+
+// ---------------- 页面（首页 / 编辑器 / 库 / 设置） ----------------
+static int   g_page = 0;              // 0=编辑器 1=首页 2=库 3=设置
+static bool  g_runView = false;       // 运行视图：上半日志 / 下半输入
+static bool  g_openModeRun = false;   // 默认打开方式：true=直接运行 false=编辑
+static HWND  g_hNav[4] = {0};
+static HWND  g_hPgHome = NULL;
+static HWND  g_hPgLib = NULL;
+static HWND  g_hPgSet = NULL;
+static HWND  g_hHomeTitle = NULL;
+static HWND  g_hHomeSub = NULL;
+static HWND  g_hHomeDesc = NULL;
+static HWND  g_hHomeEnv = NULL;
+static HWND  g_hLibList = NULL;
+static HWND  g_hLibName = NULL;
+static HWND  g_hLibHint = NULL;
+static HWND  g_hSetInfo = NULL;
+static volatile LONG g_libBusy = 0;
+static bool  g_libLoaded = false;
+static int   g_libMore = 0;           // 1=列表 2=安装
+static std::wstring g_libPending;
+static HWND  g_hHomeBtns[4] = {0};
+static HWND  g_hLibBtns[3] = {0};
+static HWND  g_hSetBtns[7] = {0};
+
+static PROCESS_INFORMATION g_pi;
+static bool g_running = false;
+static void PumpUI();
+static HANDLE g_hReadPipe = NULL;
+
+// ---------------- 小工具 ----------------
+static void Log(const wchar_t* fmt, ...) {
+    wchar_t path[MAX_PATH];
+    GetTempPathW(MAX_PATH, path);
+    wcscat_s(path, L"pyedit_log.txt");
+    FILE* f = NULL;
+    _wfopen_s(&f, path, L"a, ccs=UTF-8");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfwprintf(f, fmt, ap);
+    va_end(ap);
+    fwprintf(f, L"\n");
+    fclose(f);
+}
+
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static HFONT MakeFont(int pt, int weight, const wchar_t* face) {
+    LOGFONTW lf;
+    ZeroMemory(&lf, sizeof(lf));
+    lf.lfHeight = -MulDiv(pt, g_dpi, 72);
+    lf.lfWidth = 0;
+    lf.lfWeight = weight;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+    if (face && face[0]) wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
+    else wcscpy_s(lf.lfFaceName, L"Segoe UI");
+    return CreateFontIndirectW(&lf);
+}
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    if (n <= 0) return std::string();
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, NULL, NULL);
+    return s;
+}
+
+static std::wstring BytesToWideUtf8(const char* p, int n) {
+    if (n <= 0) return std::wstring();
+    int len = MultiByteToWideChar(CP_UTF8, 0, p, n, NULL, 0);
+    if (len <= 0) return std::wstring();
+    std::wstring w((size_t)len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, p, n, &w[0], len);
+    return w;
+}
+
+static std::wstring ACPToWide(const std::string& s, UINT cp) {
+    if (s.empty()) return std::wstring();
+    int len = MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), NULL, 0);
+    if (len <= 0) return std::wstring();
+    std::wstring w((size_t)len, L'\0');
+    MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), &w[0], len);
+    return w;
+}
+
+static bool ReadWholeFile(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz;
+    GetFileSizeEx(h, &sz);
+    if (sz.QuadPart > 32LL * 1024 * 1024) { CloseHandle(h); return false; }
+    out.assign((size_t)sz.QuadPart, '\0');
+    DWORD read = 0;
+    if (!out.empty()) {
+        if (!ReadFile(h, &out[0], (DWORD)out.size(), &read, NULL)) { CloseHandle(h); return false; }
+    }
+    out.resize((size_t)read);
+    CloseHandle(h);
+    return true;
+}
+
+static bool WriteWholeFile(const std::wstring& path, const std::string& data) {
+    // 先写临时文件再原子替换：写到一半被杀（安装器强杀、断电）不会留下半截文件，
+    // 把原来的会话/设置弄坏；多开时也只会“后写的赢”，不会互相写花。
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        // 临时文件建不出来（只读目录之类）：退回直接写，别让功能整个失效
+        h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD w2 = 0;
+        bool ok2 = data.empty() || WriteFile(h, data.data(), (DWORD)data.size(), &w2, NULL);
+        CloseHandle(h);
+        return ok2;
+    }
+    DWORD written = 0;
+    bool ok = true;
+    if (!data.empty()) {
+        if (!WriteFile(h, data.data(), (DWORD)data.size(), &written, NULL)) ok = false;
+    }
+    CloseHandle(h);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// ---------------- 加密文件（AES-256-CBC，文件头 PYENC01） ----------------
+// 正常 .py 不会以这 8 个字节开头；打开时先扫文件头，命中就要求输密码解密
+static const unsigned char kEncMagic[8] = {'P','Y','E','N','C','0','1',0x1A};
+
+static bool IsEncryptedBytes(const std::string& raw) {
+    return raw.size() >= 8 + 16 + 4 &&
+           memcmp(raw.data(), kEncMagic, sizeof(kEncMagic)) == 0;
+}
+
+static bool InitAesKey(const std::wstring& password, const unsigned char* iv,
+                       HCRYPTKEY& key, HCRYPTPROV& prov) {
+    key = 0;
+    prov = 0;
+    if (!CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT))
+        return false;
+    HCRYPTHASH hash = 0;
+    if (!CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) {
+        CryptReleaseContext(prov, 0);
+        prov = 0;
+        return false;
+    }
+    std::string pw = WideToUtf8(password);
+    if (!CryptHashData(hash, (const BYTE*)pw.data(), (DWORD)pw.size(), 0) ||
+        !CryptDeriveKey(prov, CALG_AES_256, hash, 0, &key)) {
+        CryptDestroyHash(hash);
+        CryptReleaseContext(prov, 0);
+        prov = 0;
+        key = 0;
+        return false;
+    }
+    CryptDestroyHash(hash);
+    if (!CryptSetKeyParam(key, KP_IV, iv, 0)) {
+        CryptDestroyKey(key);
+        CryptReleaseContext(prov, 0);
+        prov = 0;
+        key = 0;
+        return false;
+    }
+    return true;
+}
+
+static bool EncryptBytes(const std::string& plain, const std::wstring& password, std::string& out) {
+    if (password.empty()) return false;
+    HCRYPTPROV prov = 0;
+    if (!CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT))
+        return false;
+    unsigned char iv[16] = {0};
+    bool ok = CryptGenRandom(prov, sizeof(iv), iv) != FALSE;
+    if (ok) {
+        HCRYPTKEY key = 0;
+        HCRYPTPROV keyProv = 0;
+        ok = InitAesKey(password, iv, key, keyProv);
+        if (ok) {
+            size_t need = 4 + plain.size();
+            size_t padded = (need + 15) & ~(size_t)15;
+            std::vector<BYTE> buf(padded + 16, 0);
+            DWORD pfx = (DWORD)plain.size();
+            memcpy(&buf[0], &pfx, 4);
+            if (!plain.empty()) memcpy(&buf[4], plain.data(), plain.size());
+            DWORD len = (DWORD)need;
+            DWORD cap = (DWORD)buf.size();
+            ok = CryptEncrypt(key, 0, TRUE, 0, &buf[0], &len, cap) != FALSE;
+            if (ok) {
+                out.assign((size_t)sizeof(kEncMagic), 0);
+                memcpy(&out[0], kEncMagic, sizeof(kEncMagic));
+                out.append((const char*)iv, sizeof(iv));
+                out.append((const char*)&buf[0], (size_t)len);
+            }
+            CryptDestroyKey(key);
+            CryptReleaseContext(keyProv, 0);
+        }
+    }
+    CryptReleaseContext(prov, 0);
+    return ok;
+}
+
+static bool DecryptBytes(const std::string& raw, const std::wstring& password, std::string& plain) {
+    if (raw.size() < sizeof(kEncMagic) + 16 + 16) return false;
+    const unsigned char* iv = (const unsigned char*)raw.data() + sizeof(kEncMagic);
+    size_t clen = raw.size() - sizeof(kEncMagic) - 16;
+    std::vector<BYTE> buf(clen + 16, 0);
+    memcpy(&buf[0], raw.data() + sizeof(kEncMagic) + 16, clen);
+    HCRYPTKEY key = 0;
+    HCRYPTPROV prov = 0;
+    if (!InitAesKey(password, iv, key, prov)) return false;
+    DWORD len = (DWORD)clen;
+    bool ok = CryptDecrypt(key, 0, TRUE, 0, &buf[0], &len) != FALSE;
+    if (ok && len >= 4) {
+        DWORD n = 0;
+        memcpy(&n, &buf[0], 4);
+        if (n <= len - 4 && n <= 32u * 1024u * 1024u) {
+            plain.assign((const char*)&buf[4], (size_t)n);
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    CryptDestroyKey(key);
+    CryptReleaseContext(prov, 0);
+    return ok;
+}
+
+// 看起来不像文本？加密后的密文就是这样：一堆 0 字节和乱码。
+// 用来兜住“旧版加密过的文件（没有文件头）”——不能当源码打开，否则一保存就毁了
+static bool LooksBinary(const std::string& raw) {
+    if (raw.empty()) return false;
+    size_t ctrl = 0;
+    for (size_t i = 0; i < raw.size(); i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c == 0) return true;                       // 正常文本不会有 0 字节
+        if (c < 0x09 || (c > 0x0D && c < 0x20)) ctrl++;
+    }
+    // 再看 UTF-8 断得多不多：中文源码是完全合法的 UTF-8，密文基本没几个合法字符
+    size_t bad = 0, pos = 0;
+    while (pos < raw.size()) {
+        unsigned char u = (unsigned char)raw[pos];
+        int need;
+        if (u < 0x80) need = 0;
+        else if (u >= 0xC2 && u <= 0xDF) need = 1;
+        else if (u >= 0xE0 && u <= 0xEF) need = 2;
+        else if (u >= 0xF0 && u <= 0xF4) need = 3;
+        else { bad++; pos++; continue; }
+        if (pos + (size_t)need >= raw.size()) { bad++; break; }
+        for (int k = 1; k <= need; k++)
+            if (((unsigned char)raw[pos + k] & 0xC0) != 0x80) { bad++; break; }
+        pos += (size_t)need + 1;
+    }
+    if (!(ctrl * 20 > raw.size() || bad * 100 > raw.size())) return false;
+    // 还可能是 GBK 老文件：按 936 能完整解出来就是文本，不是密文
+    int need = MultiByteToWideChar(936, MB_ERR_INVALID_CHARS, raw.data(),
+                                   (int)raw.size(), NULL, 0);
+    return need <= 0;
+}
+
+// 旧格式兜底：没有 PYENC01 头，直接从第 0 字节当 IV
+static bool DecryptBytesRaw(const std::string& raw, const std::wstring& password, std::string& plain) {
+    if (raw.size() < 16 + 16) return false;
+    const unsigned char* iv = (const unsigned char*)raw.data();
+    size_t clen = raw.size() - 16;
+    std::vector<BYTE> buf(clen + 16, 0);
+    memcpy(&buf[0], raw.data() + 16, clen);
+    HCRYPTKEY key = 0;
+    HCRYPTPROV prov = 0;
+    if (!InitAesKey(password, iv, key, prov)) return false;
+    DWORD len = (DWORD)clen;
+    bool ok = CryptDecrypt(key, 0, TRUE, 0, &buf[0], &len) != FALSE;
+    if (ok && len >= 4) {
+        DWORD n = 0;
+        memcpy(&n, &buf[0], 4);
+        if (n <= len - 4 && n <= 32u * 1024u * 1024u) plain.assign((const char*)&buf[4], (size_t)n);
+        else ok = false;
+    } else {
+        ok = false;
+    }
+    CryptDestroyKey(key);
+    CryptReleaseContext(prov, 0);
+    return ok;
+}
+
+// 带头的试一遍，不行再按旧的无头格式试一遍
+static bool DecryptBytesAny(const std::string& raw, const std::wstring& password, std::string& plain) {
+    if (IsEncryptedBytes(raw) && DecryptBytes(raw, password, plain)) return true;
+    return DecryptBytesRaw(raw, password, plain);
+}
+
+static std::wstring GetEditText() {
+    GETTEXTLENGTHEX gtl;
+    gtl.flags = GTL_DEFAULT;
+    gtl.codepage = 1200;
+    int len = (int)SendMessageW(g_hEdit, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+    if (len <= 0) return std::wstring();
+    std::wstring buf((size_t)len + 2, L'\0');
+    GETTEXTEX gt;
+    ZeroMemory(&gt, sizeof(gt));
+    gt.cb = (DWORD)(((size_t)len + 1) * sizeof(wchar_t));
+    gt.flags = GT_DEFAULT;
+    gt.codepage = 1200;
+    LRESULT got = SendMessageW(g_hEdit, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)&buf[0]);
+    if (got > 0) buf.resize((size_t)got); else buf.clear();
+    return buf;
+}
+
+static void SetEditText(const std::wstring& text) {
+    g_loading = true;
+    SendMessageW(g_hEdit, WM_SETTEXT, 0, (LPARAM)text.c_str());
+    g_loading = false;
+}
+
+// ---------------- 日志文件 ----------------
+static HANDLE g_logFile = INVALID_HANDLE_VALUE;
+static std::wstring g_logPath;
+
+static std::wstring ResolveLogDir() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    wchar_t* slash = wcsrchr(self, L'\\');
+    if (slash) *slash = 0;
+
+    std::wstring d1 = std::wstring(self) + L"\\logs";
+    CreateDirectoryW(d1.c_str(), NULL);
+    if (PathFileExistsW(d1.c_str())) {
+        std::wstring probe = d1 + L"\\.probe";
+        HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            DeleteFileW(probe.c_str());
+            return d1;
+        }
+    }
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring base = std::wstring(lad) + L"\\PyEditor";
+    CreateDirectoryW(base.c_str(), NULL);
+    std::wstring d2 = base + L"\\logs";
+    CreateDirectoryW(d2.c_str(), NULL);
+    return d2;
+}
+
+static void InitLog() {
+    std::wstring d = ResolveLogDir();
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t name[96];
+    swprintf_s(name, L"PyEdit-%04d-%02d-%02d.log", st.wYear, st.wMonth, st.wDay);
+    g_logPath = d + L"\\" + name;
+    g_logFile = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static size_t g_logBytes = 0;
+
+static void LogText(const std::wstring& text) {
+    if (g_logFile == INVALID_HANDLE_VALUE || text.empty()) return;
+    if (g_logBytes > 8u * 1024u * 1024u) return;   // 日志文件最多 8MB，超了就不再落盘
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t stamp[40];
+    swprintf_s(stamp, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = (nl == std::wstring::npos) ? text.substr(pos)
+                                                       : text.substr(pos, nl - pos);
+        if (!line.empty())
+            out += WideToUtf8(std::wstring(stamp) + line + L"\r\n");
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+        if (pos >= text.size()) break;
+    }
+    // 批量落盘：以前每行一次 WriteFile，脚本狂 print 时一秒几万次系统调用，
+    // 主线程全耗在写盘上，界面直接冻住（点停止都没反应）
+    static std::string pending;
+    if (!out.empty()) pending += out;
+    if (pending.size() >= 64u * 1024u) {
+        DWORD wrote = 0;
+        WriteFile(g_logFile, pending.data(), (DWORD)pending.size(), &wrote, NULL);
+        g_logBytes += wrote;
+        pending.clear();
+    }
+}
+
+
+
+static DWORD g_outFollowHold = 0;   // 用户手动上翻时，暂停 2.5 秒自动跟随
+// 本轮运行的完整输出（界面只留尾巴，复制日志用这份全的；日志文件里另有一份）
+static std::wstring g_outAll;
+static const size_t kOutAllMax = 2u * 1024 * 1024;
+static WNDPROC g_oldOutProc = NULL;
+// 程序自己发起的滚动不算“用户在上翻”，否则每刷一次日志都会把自己锁住 2.5 秒不动
+static volatile LONG g_outSelfScroll = 0;
+
+static bool IsWine() {
+    static int st = -1;
+    if (st < 0) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        st = (nt && GetProcAddress(nt, "wine_get_version")) ? 1 : 0;
+    }
+    return st == 1;
+}
+
+// 把日志区钉到最底部。RichEdit 只发 EM_SCROLLCARET 经常不买账
+// （尤其只读、没焦点的时候），所以几招一起上，最后在真机上直接改滚动位置
+static void OutScrollToBottom() {
+    if (!g_hOut) return;
+    InterlockedExchange(&g_outSelfScroll, 1);
+    // 只按“差多少行”滚：EM_LINESCROLL 是控件内部处理，不会回调 WM_VSCROLL 造成重入。
+    // 之前那套 WM_VSCROLL/EM_SCROLL 叠着发，会把消息循环卡死（界面直接不刷新）
+    // 让 RichEdit 自己把插入符（始终在末尾）滚进可视区：控件原生跟随，一行一行地推，
+    // 不会像之前那样整屏跳过去
+    long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
+    SendMessageW(g_hOut, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    if (!IsWine()) SendMessageW(g_hOut, EM_SCROLLCARET, 0, 0);  // Wine 的 RichEdit 收这条会卡死消息循环
+    // 还差几行就补几行（EM_SCROLLCARET 有时停在“插入符可见”而不是真正末尾）
+    int total = (int)SendMessageW(g_hOut, EM_GETLINECOUNT, 0, 0);
+    int first = (int)SendMessageW(g_hOut, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (total - first > 0) SendMessageW(g_hOut, EM_LINESCROLL, 0, (LPARAM)(total - first));
+    if (!IsWine()) {
+        // Wine 的 RichEdit 收到这条会直接崩，真机才是真正好使的那一招
+        POINTL pt;
+        pt.x = 0;
+        pt.y = 0x7FFFFFFF;
+        SendMessageW(g_hOut, EM_SETSCROLLPOS, 0, (LPARAM)&pt);
+    }
+    InterlockedExchange(&g_outSelfScroll, 0);
+}
+
+static void OutFollowTick() {
+    if (!g_hOut || !g_running) return;
+    if ((long)(g_outFollowHold - GetTickCount()) > 0) return;   // 用户正在上翻
+    CHARRANGE cr;
+    SendMessageW(g_hOut, EM_EXGETSEL, 0, (LPARAM)&cr);
+    if (cr.cpMin != cr.cpMax) return;                          // 正选着字，别动
+    SCROLLINFO si;
+    ZeroMemory(&si, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_ALL;
+    if (GetScrollInfo(g_hOut, SB_VERT, &si) && si.nMax > 0) {
+        if (si.nPos + (int)si.nPage >= si.nMax - 1) return;    // 已经在最底部
+    }
+    OutScrollToBottom();
+}
+
+static LRESULT CALLBACK OutSubProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    // 只有用户真的在往上翻才暂停跟随；SB_BOTTOM / 滚轮向下这些不算
+    if (!g_outSelfScroll) {
+        if (m == WM_MOUSEWHEEL) {
+            if ((short)HIWORD(w) > 0) g_outFollowHold = GetTickCount() + 2500;
+        } else if (m == WM_VSCROLL) {
+            // 只认真正的用户操作：lParam 非 0 表示消息来自滚动条那个子窗口（点箭头/拖滑块）。
+            // 控件自己滚（lParam==0）以前也会被当成“用户在上翻”，于是刷日志时视图被
+            // 自己锁死 2.5 秒不动，看起来就像“非得再点一下才继续往下输出”。
+            UINT code = LOWORD(w);
+            if (l != 0 && (code == SB_LINEUP || code == SB_PAGEUP || code == SB_TOP || code == SB_THUMBTRACK))
+                g_outFollowHold = GetTickCount() + 2500;
+        } else if (m == WM_KEYDOWN) {
+            int k = (int)w;
+            if (k == VK_UP || k == VK_PRIOR || k == VK_HOME) g_outFollowHold = GetTickCount() + 2500;
+        }
+    }
+    return CallWindowProcW(g_oldOutProc, h, m, w, l);
+}
+
+static void AppendOutput(const std::wstring& text) {
+    if (!g_hOut) return;
+    LogText(text);
+    g_outAll += text;
+    if (g_outAll.size() > kOutAllMax) {
+        size_t cut = g_outAll.size() - kOutAllMax;
+        size_t nl = g_outAll.find(L'\n', cut);
+        g_outAll.erase(0, (nl == std::wstring::npos) ? cut : nl + 1);
+    }
+    bool follow = ((long)(g_outFollowHold - GetTickCount()) <= 0);
+    // 只有用户本来就停在最底部时才自动跟随；往上翻着看日志时不要把他拽回去
+    SCROLLINFO si;
+    ZeroMemory(&si, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_ALL;
+    GetScrollInfo(g_hOut, SB_VERT, &si);
+    bool atBottom = (si.nPos + (int)si.nPage >= si.nMax - 1);
+    long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
+    // 界面只留最后一小段（约 64KB）：日志永远停在「最新的在下面」，
+    // 不用依赖 RichEdit 的滚动 API，全量内容在 g_outAll 和日志文件里
+    const long kKeep = 64 * 1024;
+    if (len > kKeep) {
+        // 先记住用户当前的选区：裁掉最老的半截之后，把选区按偏移量平移回去，
+        // 否则用户正选着日志、或者光标停在中间时会被强行跳到别处
+        CHARRANGE cr;
+        SendMessageW(g_hOut, EM_EXGETSEL, 0, (LPARAM)&cr);
+        long cut = kKeep / 2;
+        SendMessageW(g_hOut, EM_SETSEL, 0, (LPARAM)cut);
+        SendMessageW(g_hOut, EM_REPLACESEL, FALSE, (LPARAM)L"");
+        len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
+        long a = cr.cpMin - cut, b = cr.cpMax - cut;
+        if (a < 0) a = 0; if (b < 0) b = 0;
+        if (a > len) a = len; if (b > len) b = len;
+        if (b < a) b = a;
+        cr.cpMin = a; cr.cpMax = b;
+        SendMessageW(g_hOut, EM_EXSETSEL, 0, (LPARAM)&cr);
+    }
+    // 用户正翻着往上读的时候，插入符一动 RichEdit 会把他拽回底部，先记下滚动位置
+    POINTL keepSp;
+    ZeroMemory(&keepSp, sizeof(keepSp));
+    bool keepScroll = false;
+    if (!(follow || atBottom) && !IsWine())
+        keepScroll = (SendMessageW(g_hOut, EM_GETSCROLLPOS, 0, (LPARAM)&keepSp) != 0);
+
+    SendMessageW(g_hOut, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(g_hOut, EM_REPLACESEL, FALSE, (LPARAM)text.c_str());
+    if (follow || atBottom) OutScrollToBottom();
+    else if (keepScroll) SendMessageW(g_hOut, EM_SETSCROLLPOS, 0, (LPARAM)&keepSp);
+    InvalidateRect(g_hOut, NULL, FALSE);
+}
+
+// 输出先塞进共享缓冲，主线程一次取走整批，避免刷屏时消息队列堆成几千条把界面拖死
+static CRITICAL_SECTION g_outLock;
+static bool g_outLockReady = false;
+static std::string g_outPending;
+static volatile LONG g_outMsgQueued = 0;
+
+static void OutLockInit() {
+    if (!g_outLockReady) { InitializeCriticalSection(&g_outLock); g_outLockReady = true; }
+}
+// 待显示缓冲的硬上限：界面刷得再慢也不能让它无限涨，否则脚本刷屏几秒钟
+// 就能把内存吃光（Wine 下实测涨到 3GB 直接被系统杀掉）
+static const size_t kOutPendMax = 512u * 1024u;
+static volatile LONG g_outDropped = 0;    // 丢掉多少字节，DrainOutput 里报一条提示
+
+static void OutPush(const std::string& data) {
+    OutLockInit();
+    bool dropped = false;
+    EnterCriticalSection(&g_outLock);
+    g_outPending += data;
+    if (g_outPending.size() > kOutPendMax) {
+        // 只留最新的尾部，老的直接扔：终端也是这么干的，滚动记录有上限
+        size_t cut = g_outPending.size() - kOutPendMax / 2;
+        // 别从 UTF-8 多字节字符中间切开
+        while (cut < g_outPending.size() && (g_outPending[cut] & 0xC0) == 0x80) cut++;
+        g_outPending.erase(0, cut);
+        dropped = true;
+    }
+    LeaveCriticalSection(&g_outLock);
+    if (dropped) InterlockedExchangeAdd(&g_outDropped, 1);
+    // 不走 PostMessage：刷屏时消息队列会堆几千条 WM_APP_OUTPUT，把鼠标和按钮消息
+    // 全压在后面，界面看着就是“死了、得再点一下”。
+    // 改成 WM_TIMER 驱动：定时器是低优先级消息，只在队列空的时候才投递，
+    // 用户点按钮 / 滚轮永远排在前面。
+    if (InterlockedCompareExchange(&g_outMsgQueued, 1, 0) == 0)
+        SetTimer(g_hMain, IDT_OUTFLUSH, 40, NULL);
+}
+
+// 终端里 \r 是「回到行首覆盖」：进度条、倒计时都靠它刷新，别当成换行刷屏
+static void ClearCurOutLine() {
+    if (!g_hOut) return;
+    long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
+    if (len <= 0) return;
+    long from = len - 4096;
+    if (from < 0) from = 0;
+    SendMessageW(g_hOut, EM_SETSEL, (WPARAM)from, (LPARAM)len);
+    static wchar_t tbuf[4200];
+    ZeroMemory(tbuf, sizeof(tbuf));
+    int n = (int)SendMessageW(g_hOut, EM_GETSELTEXT, 0, (LPARAM)tbuf);
+    if (n <= 0) return;
+    std::wstring tail(tbuf, (size_t)n);
+    // RichEdit 内部把换行存成 \r，也兼容 \n；两种都认，否则整段 4KB 会被当成"当前行"删掉
+    size_t p = tail.find_last_of(L"\r\n");
+    long start;
+    if (p != std::wstring::npos) {
+        start = from + (long)p + 1;
+    } else {
+        // 这 4KB 里根本没有换行：说明当前行比 4KB 还长，只回删这一批，别把前面内容一起吃掉
+        start = from;
+    }
+    if (start < 0) start = 0;
+    if (start > len) start = len;
+    SendMessageW(g_hOut, EM_SETSEL, (WPARAM)start, (LPARAM)len);
+    SendMessageW(g_hOut, EM_REPLACESEL, FALSE, (LPARAM)L"");
+}
+
+// 脚本输出走这里：剥掉 ANSI 颜色码，处理 \r 回行首覆盖
+static void TermWrite(const std::wstring& in) {
+    if (!g_hOut || in.empty()) return;
+    std::wstring out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); i++) {
+        wchar_t c = in[i];
+        if (c == 0x1B) {
+            if (i + 1 < in.size() && in[i + 1] == L'[') {
+                size_t j = i + 2;
+                while (j < in.size() && (in[j] < 0x40 || in[j] > 0x7E)) j++;
+                if (j < in.size()) j++;
+                i = j - 1;
+                continue;
+            }
+            if (i + 1 < in.size()) i++;
+            continue;
+        }
+        if (c == L'\r') {
+            if (i + 1 < in.size() && in[i + 1] == L'\n') { out.push_back(L'\n'); i++; }
+            else {
+                if (!out.empty()) { AppendOutput(out); out.clear(); }
+                ClearCurOutLine();
+            }
+            continue;
+        }
+        out.push_back(c);
+    }
+    if (!out.empty()) AppendOutput(out);
+}
+
+static void DrainOutput() {
+    InterlockedExchange(&g_outMsgQueued, 0);
+    std::string batch;
+    OutLockInit();
+    EnterCriticalSection(&g_outLock);
+    batch.swap(g_outPending);
+    LeaveCriticalSection(&g_outLock);
+    // 一次最多吃 32KB：脚本刷屏时整批吞下去会把消息循环占死，
+    // 点“停止”都点不动（界面直接冻住）。剩下的放回缓冲，自己再排一条消息继续吃，
+    // 中间留出空隙让鼠标、按钮消息能插进来。
+    if (batch.size() > 16 * 1024) {
+        std::string rest = batch.substr(16 * 1024);
+        batch.resize(16 * 1024);
+        EnterCriticalSection(&g_outLock);
+        g_outPending.insert(0, rest);
+        if (g_outPending.size() > kOutPendMax) {
+            // 超上限还是只留尾部（跟 OutPush 一个口径）
+            size_t cut = g_outPending.size() - kOutPendMax / 2;
+            g_outPending.erase(0, cut);
+            InterlockedIncrement(&g_outDropped);
+        }
+        LeaveCriticalSection(&g_outLock);
+        SetTimer(g_hMain, IDT_OUTFLUSH, 30, NULL);
+    } else {
+        // 吃干净了就把定时器停掉，别空转
+        KillTimer(g_hMain, IDT_OUTFLUSH);
+        InterlockedExchange(&g_outMsgQueued, 0);
+    }
+    if (!batch.empty()) TermWrite(BytesToWideUtf8(batch.data(), (int)batch.size()));
+    // 刷得太快、界面积压不下时丢过内容，明说一句，别让用户以为程序少输出了
+    LONG drop = InterlockedExchange(&g_outDropped, 0);
+    if (drop > 0 && g_hOut) {
+        long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
+        SendMessageW(g_hOut, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+        SendMessageW(g_hOut, EM_REPLACESEL, FALSE,
+                     (LPARAM)L"\n[输出太快，界面来不及画，中间一段没显示（日志文件里是全的）]\n");
+    }
+}
+
+// 运行结束后：把报错那段（Traceback）在日志里直接标红，一眼能看到
+static size_t FindErrorStart(const std::wstring& txt) {
+    size_t pos = txt.rfind(L"Traceback (most recent call last)");
+    if (pos == std::wstring::npos) {
+        size_t e = txt.rfind(L"Error:");
+        pos = (e == std::wstring::npos) ? std::wstring::npos : txt.rfind(L'\n', e);
+        if (pos != std::wstring::npos) pos += 1;
+        else if (e != std::wstring::npos) pos = e;
+    }
+    if (pos == std::wstring::npos) return pos;
+    size_t lineStart = txt.rfind(L'\n', pos);
+    return (lineStart == std::wstring::npos) ? 0 : lineStart + 1;
+}
+
+// 复制日志：errorsOnly=true 时只复制 Traceback/报错那一段。
+// 复制的是本轮完整输出（g_outAll），不受界面只显示尾巴的影响；界面里剩下的那份作兜底
+static bool CopyOutputText(bool errorsOnly) {
+    std::wstring txt = g_outAll;
+    if (txt.empty() && g_hOut) {
+        long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
+        txt.resize((size_t)len + 1);
+        SendMessageW(g_hOut, WM_GETTEXT, (WPARAM)(len + 1), (LPARAM)txt.data());
+        txt.resize((size_t)len);
+    }
+    if (txt.empty()) return false;
+    if (errorsOnly) {
+        size_t p = FindErrorStart(txt);
+        if (p == std::wstring::npos) return false;
+        txt = txt.substr(p);
+    }
+    if (!OpenClipboard(g_hMain)) return false;
+    EmptyClipboard();
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (txt.size() + 1) * sizeof(wchar_t));
+    if (hg) {
+        void* dst = GlobalLock(hg);
+        if (dst) {
+            memcpy(dst, txt.c_str(), (txt.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(hg);
+            SetClipboardData(CF_UNICODETEXT, hg);
+        } else {
+            GlobalFree(hg);
+        }
+    }
+    CloseClipboard();
+    // 别把焦点从底部输入行抢走：正在 input() 等输入时点复制日志，焦点一跳就敲不进字了
+    if (g_runView && !g_running && g_hOut) SetFocus(g_hOut);
+    return true;
+}
+
+// 运行结束后：把报错那段（Traceback）在日志里直接标红，一眼能看到
+static bool MarkRuntimeErrors() {
+    if (!g_hOut) return false;
+    std::wstring txt;
+    long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
+    if (len <= 0) return false;
+    txt.resize((size_t)len + 1);
+    SendMessageW(g_hOut, WM_GETTEXT, (WPARAM)(len + 1), (LPARAM)txt.data());
+    txt.resize((size_t)len);
+
+    size_t pos = FindErrorStart(txt);
+    if (pos == std::wstring::npos) return false;
+
+    CHARFORMAT2W cf;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR | CFM_BOLD;
+    cf.dwEffects = CFE_BOLD;
+    cf.crTextColor = C_ERR;
+    SendMessageW(g_hOut, EM_SETSEL, (WPARAM)pos, (LPARAM)len);
+    SendMessageW(g_hOut, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+
+    CHARFORMAT2W cn;
+    ZeroMemory(&cn, sizeof(cn));
+    cn.cbSize = sizeof(cn);
+    cn.dwMask = CFM_COLOR | CFM_BOLD;
+    cn.crTextColor = C_OUT_TEXT;
+    SendMessageW(g_hOut, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(g_hOut, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cn);
+
+    Log(L"[run] errors highlighted");
+    return true;
+}
+
+static void UpdateStatus();
+static bool g_statusForce = false;  // 需要立刻覆盖状态栏缓存时置位
+
+// ---------------- 语法高亮 ----------------
+static const wchar_t* kKeywords[] = {
+    L"def", L"class", L"if", L"elif", L"else", L"for", L"while", L"break", L"continue",
+    L"return", L"import", L"from", L"as", L"try", L"except", L"finally", L"with",
+    L"lambda", L"global", L"nonlocal", L"pass", L"raise", L"yield", L"assert", L"del",
+    L"in", L"is", L"not", L"and", L"or", L"None", L"True", L"False", L"async", L"await",
+    L"match", L"case", L"self", L"cls"
+};
+static const wchar_t* kBuiltins[] = {
+    L"print", L"len", L"range", L"int", L"str", L"float", L"list", L"dict", L"set",
+    L"tuple", L"bool", L"input", L"open", L"sum", L"max", L"min", L"sorted", L"enumerate",
+    L"zip", L"map", L"filter", L"super", L"isinstance", L"type", L"abs", L"round",
+    L"format", L"repr", L"id", L"iter", L"next", L"hasattr", L"getattr", L"setattr",
+    L"Exception", L"ValueError", L"TypeError", L"KeyError", L"IndexError"
+};
+
+static bool InList(const wchar_t* s, int n, const wchar_t** list, int count) {
+    for (int i = 0; i < count; i++) {
+        int len = (int)wcslen(list[i]);
+        if (len == n && wcsncmp(s, list[i], (size_t)n) == 0) return true;
+    }
+    return false;
+}
+
+static bool IsIdentStart(wchar_t c) { return iswalpha(c) || c == L'_' || (unsigned)c > 0x2E7F; }
+static bool IsIdentChar(wchar_t c) { return iswalnum(c) || c == L'_' || (unsigned)c > 0x2E7F; }
+
+static void ApplyColor(int a, int b, COLORREF col) {
+    CHARRANGE cr;
+    cr.cpMin = (LONG)a;
+    cr.cpMax = (LONG)b;
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&cr);
+    CHARFORMAT2W cf;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR;
+    cf.crTextColor = col;
+    SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+}
+
+static void ApplyBaseFormat() {
+    CHARRANGE selSave;
+    ZeroMemory(&selSave, sizeof(selSave));
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&selSave);
+    POINTL scrollSave;
+    ZeroMemory(&scrollSave, sizeof(scrollSave));
+    SendMessageW(g_hEdit, EM_GETSCROLLPOS, 0, (LPARAM)&scrollSave);
+    CHARRANGE all;
+    all.cpMin = 0;
+    all.cpMax = -1;
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&all);
+    CHARFORMAT2W cf;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC;
+    cf.dwEffects = 0;
+    wcsncpy_s(cf.szFaceName, L"Consolas", _TRUNCATE);
+    cf.yHeight = (LONG)(g_fontPt * 20);
+    cf.crTextColor = C_TEXT;
+    SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+    SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
+    // SCF_ALL 前把整篇选了一遍，这里必须还原，否则一改主题/字号整篇文字都是选中态
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&selSave);
+    SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
+}
+
+static volatile bool g_fmtBusy = false;
+struct FmtGuard {
+    bool prev;
+    FmtGuard() { prev = g_fmtBusy; g_fmtBusy = true; }
+    ~FmtGuard() { g_fmtBusy = prev; }
+};
+
+static void Highlight() {
+    FmtGuard guard;
+    if (!g_hEdit) return;
+    std::wstring text = GetEditText();
+    if (text.size() > 150000) return;
+    if (text.empty()) return;
+
+    SendMessageW(g_hEdit, WM_SETREDRAW, FALSE, 0);
+
+    CHARRANGE selSave;
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&selSave);
+    POINTL scrollSave;
+    ZeroMemory(&scrollSave, sizeof(scrollSave));
+    SendMessageW(g_hEdit, EM_GETSCROLLPOS, 0, (LPARAM)&scrollSave);
+
+    int n = (int)text.size();
+    CHARRANGE all;
+    all.cpMin = 0;
+    all.cpMax = (LONG)n;
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&all);
+    CHARFORMAT2W cf;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR;
+    cf.crTextColor = C_TEXT;
+    SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+
+    int afterDef = -10;
+    int i = 0;
+    while (i < n) {
+        wchar_t c = text[i];
+
+        if (c == L'#') {
+            int j = i;
+            while (j < n && text[j] != L'\n') j++;
+            ApplyColor(i, j, H_COMMENT);
+            i = j;
+            continue;
+        }
+
+        if (c == L'\'' || c == L'"') {
+            wchar_t q = c;
+            bool triple = (i + 2 < n && text[i + 1] == q && text[i + 2] == q);
+            int j = i + (triple ? 3 : 1);
+            while (j < n) {
+                if (text[j] == L'\\') { j += 2; continue; }
+                if (triple) {
+                    if (j + 2 < n && text[j] == q && text[j + 1] == q && text[j + 2] == q) { j += 3; break; }
+                } else {
+                    if (text[j] == q) { j++; break; }
+                    if (text[j] == L'\n') break;
+                }
+                j++;
+            }
+            if (j > n) j = n;
+            ApplyColor(i, j, H_STRING);
+            i = j;
+            continue;
+        }
+
+        if (iswdigit(c)) {
+            int j = i;
+            while (j < n) {
+                wchar_t d = text[j];
+                if (iswalnum(d) || d == L'_') { j++; continue; }
+                if (d == L'.') {
+                    if (j + 1 < n && iswdigit(text[j + 1])) { j++; continue; }
+                }
+                break;
+            }
+            ApplyColor(i, j, H_NUMBER);
+            i = j;
+            continue;
+        }
+
+        if (c == L'@' && i + 1 < n && IsIdentStart(text[i + 1])) {
+            int j = i + 1;
+            while (j < n && (IsIdentChar(text[j]) || text[j] == L'.')) j++;
+            ApplyColor(i, j, H_DECORATOR);
+            i = j;
+            continue;
+        }
+
+        if (IsIdentStart(c)) {
+            int j = i;
+            while (j < n && IsIdentChar(text[j])) j++;
+            int len = j - i;
+            if (InList(text.c_str() + i, len, kKeywords, (int)(sizeof(kKeywords) / sizeof(kKeywords[0]))) ||
+                InList(text.c_str() + i, len, kBuiltins, (int)(sizeof(kBuiltins) / sizeof(kBuiltins[0]))) ) {
+                ApplyColor(i, j, H_KEYWORD);
+            } else if (afterDef == i) {
+                ApplyColor(i, j, H_DEFNAME);
+            }
+            afterDef = (len == 3 && wcsncmp(text.c_str() + i, L"def", 3) == 0) ? j + 1 : -10;
+            i = j;
+            continue;
+        }
+
+        i++;
+    }
+
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&selSave);
+    SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
+    // 把“接下来输入的字”的默认格式压回基础色，避免粘贴/键入继承上一处的颜色
+    {
+        CHARRANGE cur = selSave;
+        cur.cpMin = cur.cpMax;
+        SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&cur);
+        CHARFORMAT2W base;
+        ZeroMemory(&base, sizeof(base));
+        base.cbSize = sizeof(base);
+        base.dwMask = CFM_COLOR;
+        base.crTextColor = C_TEXT;
+        SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_SELECTION | SCF_DEFAULT, (LPARAM)&base);
+        SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&selSave);
+    }
+    // 选回光标后 RichEdit 可能把视图滚回插入点；这里最后再压一次原滚动位置
+    SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
+    SendMessageW(g_hEdit, WM_SETREDRAW, TRUE, 0);
+    // 颜色是逐字符改的，只 invalidate 脏区会留下旧色块（表现为文字闪烁/发花）
+    RedrawWindow(g_hEdit, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+}
+
+// ---------------- 状态栏 ----------------
+static void UpdateStatus() {
+    if (!g_hStatus || !g_hEdit) return;
+    static std::wstring lastStatus;
+    static std::wstring lastTitle;
+    CHARRANGE crStat;
+    crStat.cpMin = 0;
+    crStat.cpMax = 0;
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&crStat);
+    long selStart = (long)crStat.cpMin;
+    int line = (int)SendMessageW(g_hEdit, EM_EXLINEFROMCHAR, 0, (LPARAM)selStart);
+    int lineStart = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)line, 0);
+    int col = (int)selStart - lineStart;
+    int totalLines = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
+
+    wchar_t buf[400];
+    if (g_runView && g_page == 0) {
+        if (g_pythonPath.empty())
+            swprintf_s(buf, L"运行视图      未检测到 Python（点“帮助 → 检测 Python”）");
+        else
+            swprintf_s(buf, L"运行视图      Python %s      %d 行", g_pythonVer.c_str(), totalLines);
+    } else if (g_page != 0) {
+        const wchar_t* pn = (g_page == 2) ? L"库（pip）" : L"设置";
+        if (g_pythonPath.empty())
+            swprintf_s(buf, L"%s      未检测到 Python（点“帮助 → 检测 Python”）", pn);
+        else
+            swprintf_s(buf, L"%s      Python %s", pn, g_pythonVer.c_str());
+    } else if (g_pythonPath.empty())
+        swprintf_s(buf, L"第 %d 行，第 %d 列      %d 行      未检测到 Python（点“帮助 → 检测 Python”）",
+                   line + 1, col + 1, totalLines);
+    else
+        swprintf_s(buf, L"第 %d 行，第 %d 列      %d 行      Python %s",
+                   line + 1, col + 1, totalLines, g_pythonVer.c_str());
+    if (g_statusForce || lastStatus != buf) {
+        g_statusForce = false;
+        lastStatus = buf;
+        SetWindowTextW(g_hStatus, buf);
+    }
+
+    wchar_t title[600];
+    std::wstring name = L"未命名.py";
+    if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) name = g_docs[g_curDoc].name;
+    else if (!g_filePath.empty()) name = PathFindFileNameW(g_filePath.c_str());
+    bool curEnc = (g_curDoc >= 0 && g_curDoc < (int)g_docs.size() && g_docs[g_curDoc].encrypted);
+    swprintf_s(title, L"%s%s%s  —  Python 编辑器 %s",
+               name.c_str(), g_modified ? L" *" : L"", curEnc ? L"  [已加密]" : L"", APP_VERSION_LABEL);
+    if (lastTitle != title) {
+        lastTitle = title;
+        SetWindowTextW(g_hMain, title);
+    }
+
+    static int lastLines = -1;
+    if (g_hGutter && lastLines != totalLines) {
+        lastLines = totalLines;
+        InvalidateRect(g_hGutter, NULL, FALSE);
+    }
+}
+
+// ---------------- 多标签：核心操作 ----------------
+static void TabInvalidate() { if (g_hTabs) InvalidateRect(g_hTabs, NULL, TRUE); }
+
+static bool g_hlPending = false;
+
+static void OnEditorChanged() {
+    if (g_loading || g_fmtBusy) return;
+    if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
+    // 用 RichEdit 自己的修改标记判断，避免每次按键都把整篇文本复制一遍（长文件会卡）
+    if (SendMessageW(g_hEdit, EM_GETMODIFY, 0, 0) == 0) return;
+    if (!g_modified) {
+        g_modified = true;
+        UpdateStatus();
+    }
+    if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size())
+        g_docs[g_curDoc].modified = true;
+    TabInvalidate();
+    // 高亮必须等 RichEdit 把这次输入处理完再做，否则 EM_SETCHARFORMAT 会被吞掉
+    if (!g_hlPending) {
+        g_hlPending = true;
+        PostMessageW(g_hMain, WM_APP_HILITE, 0, 0);
+    }
+}
+
+static void SyncCurrentTab() {
+    if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
+    Doc& d = g_docs[g_curDoc];
+    if (g_hEdit) {
+        d.text = GetEditText();
+        CHARRANGE cr;
+        SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&cr);
+        d.selStart = cr.cpMin;
+        d.selEnd = cr.cpMax;
+        POINTL sp;
+        ZeroMemory(&sp, sizeof(sp));
+        SendMessageW(g_hEdit, EM_GETSCROLLPOS, 0, (LPARAM)&sp);
+        d.scroll = sp;
+    }
+    d.path = g_filePath;
+    d.modified = g_modified;
+    if (!d.path.empty()) d.name = PathFindFileNameW(d.path.c_str());
+}
+
+static void PushDocToEditor(int idx) {
+    if (idx < 0 || idx >= (int)g_docs.size() || !g_hEdit) return;
+    Doc& d = g_docs[idx];
+    g_loading = true;
+    g_filePath = d.path;
+    g_modified = d.modified;
+    SendMessageW(g_hEdit, WM_SETTEXT, 0, (LPARAM)d.text.c_str());
+    SendMessageW(g_hEdit, EM_EMPTYUNDOBUFFER, 0, 0);
+    SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
+    CHARRANGE cr;
+    cr.cpMin = d.selStart;
+    cr.cpMax = d.selEnd;
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&cr);
+    SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&d.scroll);
+    ApplyBaseFormat();
+    Highlight();
+    // 打开或切换标签后不要整篇选中：把光标/选区还原到标签自己的位置
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&cr);
+    SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&d.scroll);
+    g_loading = false;
+    g_modified = d.modified;
+    SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
+    UpdateStatus();
+    TabInvalidate();
+}
+
+static void SwitchToDoc(int idx);
+
+static int AddDoc(const std::wstring& path, const std::wstring& text, bool modified) {
+    SyncCurrentTab();
+    if (!path.empty()) {
+        // 同一个文件已经打开过，就直接跳过去
+        for (int i = 0; i < (int)g_docs.size(); i++) {
+            if (!g_docs[i].path.empty() && _wcsicmp(g_docs[i].path.c_str(), path.c_str()) == 0) {
+                g_curDoc = i;
+                PushDocToEditor(i);
+                return i;
+            }
+        }
+    }
+    Doc d;
+    d.path = path;
+    if (path.empty()) {
+        wchar_t tmp[64];
+        swprintf_s(tmp, L"未命名%d.py", g_untitledSeq++);
+        d.name = tmp;
+    } else {
+        d.name = PathFindFileNameW(path.c_str());
+    }
+    d.text = text;
+    d.modified = modified;
+    d.encrypted = false;
+    d.password.clear();
+    d.selStart = 0;
+    d.selEnd = 0;
+    d.scroll.x = 0;
+    d.scroll.y = 0;
+    g_docs.push_back(d);
+    g_curDoc = (int)g_docs.size() - 1;
+    PushDocToEditor(g_curDoc);
+    return g_curDoc;
+}
+
+
+// ---------------- 保存 / 重命名 小窗 ----------------
+#define IDP_NAME    4001
+#define IDP_BROWSE  4002
+#define IDP_OK      4003
+#define IDP_CANCEL  4004
+#define IDP_DIRTXT  4005
+
+static HWND g_hPrompt = NULL;
+static HWND g_hPromptEdit = NULL;
+static std::wstring g_promptDir;
+static std::wstring g_promptOut;
+static bool g_promptDone = false, g_promptAccepted = false;
+static const wchar_t* g_promptTitle = L"保存脚本";
+static bool g_promptRenameMode = false;
+static HBRUSH g_brPromptBg = NULL;
+
+static std::wstring DefaultSaveDir() {
+    wchar_t p[MAX_PATH] = L"";
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, p)) && p[0])
+        return p;
+    return L"C:\\";
+}
+
+static std::wstring DirNameOf(const std::wstring& p) {
+    size_t k = p.find_last_of(L"\\/");
+    if (k == std::wstring::npos) return DefaultSaveDir();
+    std::wstring d = p.substr(0, k);
+    if (d.size() == 2 && d[1] == L':') d += L"\\";
+    return d;
+}
+
+static void PromptRefreshDirLabel() {
+    if (!g_hPrompt) return;
+    HWND dt = GetDlgItem(g_hPrompt, IDP_DIRTXT);
+    if (!dt) return;
+    if (g_promptRenameMode) {
+        SetWindowTextW(dt, L"只改名字，原文件和内容都不动");
+        return;
+    }
+    std::wstring t = L"保存到：" + g_promptDir;
+    SetWindowTextW(dt, t.c_str());
+}
+
+static LRESULT CALLBACK PromptEnterProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                        UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN && wParam == VK_RETURN) {
+        SendMessageW(GetParent(hWnd), WM_COMMAND, IDP_OK, 0);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE) {
+        SendMessageW(GetParent(hWnd), WM_COMMAND, IDP_CANCEL, 0);
+        return 0;
+    }
+    return DefSubclassProc(hWnd, msg, wParam, lParam);
+}
+
+static void PromptAccept() {
+    wchar_t buf[MAX_PATH] = L"";
+    GetWindowTextW(g_hPromptEdit, buf, MAX_PATH);
+    std::wstring name = buf;
+    while (!name.empty() && (name.front() == L' ' || name.front() == L'\t')) name.erase(name.begin());
+    while (!name.empty() && (name.back() == L' ' || name.back() == L'\t')) name.pop_back();
+    if (name.empty()) {
+        MessageBoxW(g_hPrompt, L"请先填写文件名。", g_promptTitle, MB_ICONINFORMATION);
+        SetFocus(g_hPromptEdit);
+        return;
+    }
+    if (name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
+        MessageBoxW(g_hPrompt, L"文件名里不能出现 \\ / : * ? \" < > | 这些字符。", g_promptTitle, MB_ICONWARNING);
+        SetFocus(g_hPromptEdit);
+        return;
+    }
+    if (name.find(L'.') == std::wstring::npos) name += L".py";
+    if (name.size() > 100) {
+        MessageBoxW(g_hPrompt, L"文件名太长，请短一些（100 个字符以内）。", g_promptTitle, MB_ICONWARNING);
+        return;
+    }
+    g_promptOut = g_promptDir + L"\\" + name;
+    g_promptAccepted = true;
+    g_promptDone = true;
+}
+
+static LRESULT CALLBACK PromptProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brPromptBg);
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brPromptBg);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_CREATE: {
+        HFONT f = g_fontUI ? g_fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        HWND st = CreateWindowExW(0, L"STATIC", L"文件名：", WS_CHILD | WS_VISIBLE | SS_LEFT,
+            S(18), S(24), S(76), S(22), hWnd, NULL, g_hInst, NULL);
+        SendMessageW(st, WM_SETFONT, (WPARAM)f, TRUE);
+        g_hPromptEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            S(96), S(20), S(396), S(26), hWnd, (HMENU)IDP_NAME, g_hInst, NULL);
+        SendMessageW(g_hPromptEdit, WM_SETFONT, (WPARAM)f, TRUE);
+        SetWindowSubclass(g_hPromptEdit, PromptEnterProc, 7, 0);
+        HWND dt = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            S(18), S(54), S(474), S(22), hWnd, (HMENU)IDP_DIRTXT, g_hInst, NULL);
+        SendMessageW(dt, WM_SETFONT, (WPARAM)f, TRUE);
+        struct { int id; const wchar_t* txt; int x; int w; } btns[3] = {
+            {IDP_BROWSE, L"换个位置…", 18,  110},
+            {IDP_OK,     g_promptRenameMode ? L"重命名" : L"保存", 320, 88},
+            {IDP_CANCEL, L"取消",       418, 88}
+        };
+        for (int i = 0; i < 3; i++) {
+            // 重命名只是改文件名，不该有“换个位置”，也不再留一个空按钮
+            if (g_promptRenameMode && btns[i].id == IDP_BROWSE) continue;
+            HWND hb = CreateWindowExW(0, L"BUTTON", btns[i].txt,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                S(btns[i].x), S(140), S(btns[i].w), S(34), hWnd,
+                (HMENU)(INT_PTR)btns[i].id, g_hInst, NULL);
+            SendMessageW(hb, WM_SETFONT, (WPARAM)f, TRUE);
+        }
+        SetWindowTextW(dt, g_promptRenameMode ? L"只改名字，原文件和内容都不动"
+                                              : (L"保存到：" + g_promptDir).c_str());
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, (HWND)lParam == GetDlgItem(hWnd, IDP_DIRTXT) ? C_DIM : C_TEXT);
+        return (LRESULT)g_brPromptBg;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_EDIT_BG);
+        if (!g_brPromptEdit) g_brPromptEdit = CreateSolidBrush(C_EDIT_BG);
+        return (LRESULT)g_brPromptEdit;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (id == IDP_OK) { PromptAccept(); return 0; }
+        if (id == IDP_CANCEL) { g_promptAccepted = false; g_promptDone = true; return 0; }
+        if (id == IDP_BROWSE) {
+            wchar_t path[MAX_PATH] = L"";
+            GetWindowTextW(g_hPromptEdit, path, MAX_PATH);
+            OPENFILENAMEW ofn;
+            ZeroMemory(&ofn, sizeof(ofn));
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hWnd;
+            ofn.lpstrFilter = L"Python 脚本 (*.py)\0*.py\0所有文件 (*.*)\0*.*\0";
+            ofn.lpstrFile = path;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrInitialDir = g_promptDir.c_str();
+            ofn.lpstrDefExt = L"py";
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetSaveFileNameW(&ofn)) {
+                std::wstring full = path;
+                g_promptDir = DirNameOf(full);
+                SetWindowTextW(g_hPromptEdit, PathFindFileNameW(full.c_str()));
+                PromptRefreshDirLabel();
+                InvalidateRect(hWnd, NULL, TRUE);
+            }
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        g_promptAccepted = false;
+        g_promptDone = true;
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static bool ShowSavePrompt(const std::wstring& defName, const std::wstring& defDir, std::wstring& out,
+                           const wchar_t* title = L"保存脚本", bool renameMode = false) {
+    g_promptTitle = title;
+    g_promptRenameMode = renameMode;
+    static bool clsReg = false;
+    if (!clsReg) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = PromptProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"PySavePrompt";
+        RegisterClassExW(&wc);
+        clsReg = true;
+    }
+    if (!g_brPromptBg) g_brPromptBg = CreateSolidBrush(C_PANEL);
+
+    g_promptDir = defDir.empty() ? DefaultSaveDir() : defDir;
+    g_promptOut.clear();
+    g_promptDone = false;
+    g_promptAccepted = false;
+
+    RECT adj = {0, 0, S(520), S(190)};
+    AdjustWindowRectEx(&adj, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    int w = adj.right - adj.left, h = adj.bottom - adj.top;
+    RECT pr = {0, 0, 0, 0};
+    if (g_hMain) GetWindowRect(g_hMain, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+
+    g_hPrompt = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PySavePrompt", g_promptTitle,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, NULL, NULL, g_hInst, NULL);
+    if (!g_hPrompt) return false;
+    std::wstring shown = defName;
+    if (shown.empty()) shown = L"未命名.py";
+    SetWindowTextW(g_hPromptEdit, shown.c_str());
+    SendMessageW(g_hPromptEdit, EM_SETSEL, 0, (LPARAM)((int)wcslen(shown.c_str()) - 3 > 0 ? (int)wcslen(shown.c_str()) - 3 : 0));
+
+    EnableWindow(g_hMain, FALSE);
+    ShowWindow(g_hPrompt, SW_SHOW);
+    SetForegroundWindow(g_hPrompt);
+    SetFocus(g_hPromptEdit);
+
+    MSG msg;
+    while (!g_promptDone) {
+        if (!GetMessageW(&msg, NULL, 0, 0)) break;
+        if (msg.hwnd == g_hPrompt && IsDialogMessageW(g_hPrompt, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DestroyWindow(g_hPrompt);
+    g_hPrompt = NULL;
+    g_hPromptEdit = NULL;
+    EnableWindow(g_hMain, TRUE);
+    SetForegroundWindow(g_hMain);
+
+    if (g_promptAccepted) { out = g_promptOut; return true; }
+    return false;
+}
+
+// ---------------- 密码输入小窗 ----------------
+#define IDPW_EDIT  4101
+#define IDPW_OK    4102
+#define IDPW_CANCEL 4103
+
+static HWND g_hPass = NULL;
+static HWND g_hPassEdit = NULL;
+static bool g_passDone = false, g_passAccepted = false;
+static std::wstring g_passOut;
+static HBRUSH g_brPassBg = NULL;
+
+static LRESULT CALLBACK PassEnterProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                      UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN && wParam == VK_RETURN) {
+        SendMessageW(GetParent(hWnd), WM_COMMAND, IDPW_OK, 0);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE) {
+        SendMessageW(GetParent(hWnd), WM_COMMAND, IDPW_CANCEL, 0);
+        return 0;
+    }
+    return DefSubclassProc(hWnd, msg, wParam, lParam);
+}
+
+static LRESULT CALLBACK PassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brPassBg);
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brPassBg);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_CREATE: {
+        HFONT f = g_fontUI ? g_fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        HWND st = CreateWindowExW(0, L"STATIC", L"密码：", WS_CHILD | WS_VISIBLE | SS_LEFT,
+            S(18), S(26), S(70), S(24), hWnd, NULL, g_hInst, NULL);
+        SendMessageW(st, WM_SETFONT, (WPARAM)f, TRUE);
+        g_hPassEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+            S(92), S(22), S(300), S(28), hWnd, (HMENU)IDPW_EDIT, g_hInst, NULL);
+        SendMessageW(g_hPassEdit, WM_SETFONT, (WPARAM)f, TRUE);
+        SetWindowSubclass(g_hPassEdit, PassEnterProc, 8, 0);
+        HWND ok = CreateWindowExW(0, L"BUTTON", L"确定",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            S(226), S(78), S(80), S(32), hWnd, (HMENU)IDPW_OK, g_hInst, NULL);
+        SendMessageW(ok, WM_SETFONT, (WPARAM)f, TRUE);
+        HWND cancel = CreateWindowExW(0, L"BUTTON", L"取消",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            S(314), S(78), S(80), S(32), hWnd, (HMENU)IDPW_CANCEL, g_hInst, NULL);
+        SendMessageW(cancel, WM_SETFONT, (WPARAM)f, TRUE);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, C_TEXT);
+        return (LRESULT)g_brPassBg;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_EDIT_BG);
+        if (!g_brPromptEdit) g_brPromptEdit = CreateSolidBrush(C_EDIT_BG);
+        return (LRESULT)g_brPromptEdit;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (id == IDPW_OK) {
+            wchar_t buf[256] = L"";
+            GetWindowTextW(g_hPassEdit, buf, 256);
+            g_passOut = buf;
+            if (g_passOut.empty()) {
+                MessageBoxW(hWnd, L"密码不能为空。", L"加密", MB_ICONWARNING);
+                SetFocus(g_hPassEdit);
+                return 0;
+            }
+            g_passAccepted = true;
+            g_passDone = true;
+            return 0;
+        }
+        if (id == IDPW_CANCEL) {
+            g_passAccepted = false;
+            g_passDone = true;
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        g_passAccepted = false;
+        g_passDone = true;
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static bool AskPassword(const wchar_t* title, std::wstring& out) {
+    static bool clsReg = false;
+    if (!clsReg) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = PassProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"PyPassPrompt";
+        RegisterClassExW(&wc);
+        clsReg = true;
+    }
+    if (!g_brPassBg) g_brPassBg = CreateSolidBrush(C_PANEL);
+
+    g_passOut.clear();
+    g_passDone = false;
+    g_passAccepted = false;
+
+    RECT adj = {0, 0, S(416), S(126)};
+    AdjustWindowRectEx(&adj, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    int w = adj.right - adj.left, h = adj.bottom - adj.top;
+    RECT pr = {0, 0, 0, 0};
+    if (g_hMain) GetWindowRect(g_hMain, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+
+    g_hPass = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PyPassPrompt", title,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, NULL, NULL, g_hInst, NULL);
+    if (!g_hPass) return false;
+
+    EnableWindow(g_hMain, FALSE);
+    ShowWindow(g_hPass, SW_SHOW);
+    SetForegroundWindow(g_hPass);
+    SetFocus(g_hPassEdit);
+
+    MSG msg;
+    while (!g_passDone) {
+        if (!GetMessageW(&msg, NULL, 0, 0)) break;
+        if (msg.hwnd == g_hPass && IsDialogMessageW(g_hPass, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DestroyWindow(g_hPass);
+    g_hPass = NULL;
+    g_hPassEdit = NULL;
+    EnableWindow(g_hMain, TRUE);
+    SetForegroundWindow(g_hMain);
+
+    if (g_passAccepted) { out = g_passOut; return true; }
+    return false;
+}
+
+static bool SaveDoc(int idx, bool saveAs) {    if (idx < 0 || idx >= (int)g_docs.size()) return false;
+    if (idx == g_curDoc) SyncCurrentTab();
+    Doc& d = g_docs[idx];
+
+    std::wstring target = d.path;
+    if (saveAs || target.empty()) {
+        std::wstring dir = d.path.empty() ? DefaultSaveDir() : DirNameOf(d.path);
+        std::wstring out;
+        if (!ShowSavePrompt(d.name, dir, out)) return false;
+        target = out;
+    }
+
+    std::string utf8 = WideToUtf8(d.text);
+    std::string outData;
+    if (d.encrypted) {
+        if (d.password.empty()) {
+            std::wstring pw;
+            if (!AskPassword(L"输入加密密码", pw)) return false;
+            d.password = pw;
+        }
+        if (!EncryptBytes(utf8, d.password, outData)) {
+            MessageBoxW(g_hMain, L"加密失败：系统加密组件不可用。", L"保存失败", MB_ICONERROR);
+            return false;
+        }
+    } else {
+        outData = utf8;
+    }
+    if (!WriteWholeFile(target, outData)) {
+            MessageBoxW(g_hMain, L"写入失败，请检查文件是否被占用或没有写入权限。", L"保存失败", MB_ICONERROR);
+        return false;
+    }
+    d.path = target;
+    d.name = PathFindFileNameW(target.c_str());
+    d.modified = false;
+    if (idx == g_curDoc) {
+        g_filePath = target;
+        g_modified = false;
+        if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) g_docs[g_curDoc].modified = false;
+        SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
+        UpdateStatus();
+    }
+    TabInvalidate();
+    PostMessageW(g_hMain, WM_APP_CLEANMOD, (WPARAM)idx, 0);
+    return true;
+}
+
+static bool CloseDoc(int idx) {
+    if (idx < 0 || idx >= (int)g_docs.size()) return false;
+    if (idx == g_curDoc) SyncCurrentTab();
+    if (g_docs[idx].modified) {
+        wchar_t msg[400];
+        swprintf_s(msg, L"“%s” 还有没保存的修改，要保存吗？", g_docs[idx].name.c_str());
+        int r = MessageBoxW(g_hMain, msg, L"关闭标签", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDCANCEL) return false;
+        if (r == IDYES) { if (!SaveDoc(idx, false)) return false; }
+    }
+    bool wasCur = (idx == g_curDoc);
+    g_docs.erase(g_docs.begin() + idx);
+    if (g_docs.empty()) {
+        // 永远留一个空白标签，别让窗口变成没头苍蝇
+        Doc d;
+        wchar_t tmp[64];
+        swprintf_s(tmp, L"未命名%d.py", g_untitledSeq++);
+        d.name = tmp;
+        d.selStart = d.selEnd = 0;
+        d.scroll.x = d.scroll.y = 0;
+        g_docs.push_back(d);
+        g_curDoc = 0;
+        g_filePath.clear();
+        g_modified = false;
+        PushDocToEditor(0);
+        SetFocus(g_hEdit);
+        return true;
+    }
+    if (wasCur) {
+        if (idx >= (int)g_docs.size()) idx = (int)g_docs.size() - 1;
+        g_curDoc = idx;
+        PushDocToEditor(idx);
+        SetFocus(g_hEdit);
+    } else if (idx < g_curDoc) {
+        g_curDoc--;
+    }
+    UpdateStatus();
+    TabInvalidate();
+    return true;
+}
+
+static void RenameTab(int idx) {
+    if (idx < 0 || idx >= (int)g_docs.size()) return;
+    if (idx == g_curDoc) SyncCurrentTab();
+    Doc& d = g_docs[idx];
+    std::wstring dir = d.path.empty() ? DefaultSaveDir() : DirNameOf(d.path);
+    std::wstring out;
+    if (!ShowSavePrompt(d.name, dir, out, L"重命名标签", true)) return;
+    std::wstring newName = PathFindFileNameW(out.c_str());
+
+    if (d.path.empty()) {
+        // 还没保存：只改标签上显示的名字
+        d.name = newName;
+        TabInvalidate();
+        return;
+    }
+
+    // 已保存：同目录下改名（内容不动）
+    std::wstring newPath = DirNameOf(d.path) + L"\\" + newName;
+    if (_wcsicmp(newPath.c_str(), d.path.c_str()) == 0) {
+        d.name = newName;
+        TabInvalidate();
+        return;
+    }
+    if (!MoveFileW(d.path.c_str(), newPath.c_str())) {
+        MessageBoxW(g_hMain, L"重命名失败，可能目标文件已存在或被占用。", L"重命名", MB_ICONWARNING);
+        return;
+    }
+    d.path = newPath;
+    d.name = newName;
+    if (idx == g_curDoc) {
+        g_filePath = newPath;
+        UpdateStatus();
+    }
+    TabInvalidate();
+    PostMessageW(g_hMain, WM_APP_CLEANMOD, (WPARAM)idx, 0);
+}
+
+static void RenameDoc(int idx) {
+    if (idx < 0 || idx >= (int)g_docs.size()) return;
+    if (idx == g_curDoc) SyncCurrentTab();
+    Doc& d = g_docs[idx];
+    std::wstring dir = d.path.empty() ? DefaultSaveDir() : DirNameOf(d.path);
+    std::wstring out;
+    if (!ShowSavePrompt(d.name, dir, out, L"另存为", false)) return;
+    if (!d.path.empty() && _wcsicmp(d.path.c_str(), out.c_str()) == 0) return;
+    std::string utf8 = WideToUtf8(d.text);
+    if (!WriteWholeFile(out, utf8)) {
+        MessageBoxW(g_hMain, L"写入失败，请检查目录权限或文件是否被占用。", L"保存失败", MB_ICONERROR);
+        return;
+    }
+    std::wstring old = d.path;
+    d.path = out;
+    d.name = PathFindFileNameW(out.c_str());
+    d.modified = false;
+    // 另存为：保留原文件，不删
+    if (idx == g_curDoc) {
+        g_filePath = out;
+        g_modified = false;
+        SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
+        UpdateStatus();
+    }
+    TabInvalidate();
+    PostMessageW(g_hMain, WM_APP_CLEANMOD, (WPARAM)idx, 0);
+}
+
+static void SwitchToDoc(int idx) {
+    if (idx < 0 || idx >= (int)g_docs.size() || idx == g_curDoc) return;
+    SyncCurrentTab();
+    g_curDoc = idx;
+    PushDocToEditor(idx);
+    SetFocus(g_hEdit);
+}
+
+static int TabWidthOf(HDC dc, const Doc& d) {
+    SIZE sz;
+    std::wstring t = d.name;
+    GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
+    int w = S(10) + S(18) + S(6) + (int)sz.cx + S(10) + S(20) + S(10);
+    if (w < S(112)) w = S(112);
+    if (w > S(240)) w = S(240);
+    return w;
+}
+
+static void DrawTabs(HDC dc, const RECT& rc) {
+    FillRect(dc, &rc, g_brBg);
+    SetBkMode(dc, TRANSPARENT);
+    HFONT oldFont = (HFONT)SelectObject(dc, g_fontUI);
+    g_tabRects.clear();
+    g_tabCloseRects.clear();
+    g_tabIndexMap.clear();
+    g_tabAddRect.left = g_tabAddRect.right = g_tabAddRect.top = g_tabAddRect.bottom = 0;
+
+    int y = rc.top + S(4);
+    int hgt = (rc.bottom - rc.top) - S(8);
+    int x = S(8) - g_tabScroll;
+
+    for (int i = 0; i < (int)g_docs.size(); i++) {
+        int w = TabWidthOf(dc, g_docs[i]);
+        RECT r;
+        r.left = x; r.top = y; r.right = x + w; r.bottom = y + hgt;
+        bool cur = (i == g_curDoc);
+        bool hover = (i == g_tabHover);
+
+        HBRUSH br = CreateSolidBrush(cur ? C_PANEL_HI : (hover ? C_PANEL : C_BG));
+        FillRect(dc, &r, br);
+        DeleteObject(br);
+
+        if (cur) {
+            RECT accent;
+            accent.left = r.left + S(6);
+            accent.right = r.right - S(6);
+            accent.top = r.top;
+            accent.bottom = r.top + S(2);
+            HBRUSH ab = CreateSolidBrush(C_ACCENT);
+            FillRect(dc, &accent, ab);
+            DeleteObject(ab);
+        } else {
+            HPEN oldPen = (HPEN)SelectObject(dc, g_penBorder);
+            MoveToEx(dc, r.left + S(6), r.bottom - 1, NULL);
+            LineTo(dc, r.right - S(6), r.bottom - 1);
+            SelectObject(dc, oldPen);
+        }
+
+        if (g_hTabIcon)
+            DrawIconEx(dc, r.left + S(8), r.top + (hgt - S(15)) / 2, g_hTabIcon,
+                       S(15), S(15), 0, NULL, DI_NORMAL);
+
+        std::wstring label = g_docs[i].name;
+        if (g_docs[i].modified) label += L" *";
+        RECT tr;
+        tr.left = r.left + S(28);
+        tr.right = r.right - S(24);
+        tr.top = r.top;
+        tr.bottom = r.bottom;
+        SetTextColor(dc, cur ? C_TEXT : C_DIM);
+        DrawTextW(dc, label.c_str(), (int)label.size(), &tr,
+                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        RECT xr;
+        xr.left = r.right - S(22);
+        xr.right = r.right - S(6);
+        xr.top = r.top + S(2);
+        xr.bottom = r.bottom - S(2);
+        SetTextColor(dc, hover ? C_TEXT : C_DIM);
+        DrawTextW(dc, L"×", 1, &xr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+        g_tabRects.push_back(r);
+        RECT cr;
+        cr.left = r.right - S(24);
+        cr.right = r.right;
+        cr.top = r.top;
+        cr.bottom = r.bottom;
+        g_tabCloseRects.push_back(cr);
+        g_tabIndexMap.push_back(i);
+
+        x += w + S(4);
+    }
+
+    // 当前标签跑出视野时自动滚回来，新建/切换标签后不会“看不见自己”
+    {
+        int curL = INT_MAX, curR = INT_MIN;
+        for (int k = 0; k < (int)g_tabIndexMap.size(); k++) {
+            if (g_tabIndexMap[k] == g_curDoc) {
+                if (g_tabRects[k].left < curL) curL = g_tabRects[k].left;
+                if (g_tabRects[k].right > curR) curR = g_tabRects[k].right;
+            }
+        }
+        if (curL != INT_MAX) {
+            int margin = S(8);
+            bool changed = false;
+            if (curR > rc.right - margin) {
+                g_tabScroll += curR - (rc.right - margin);
+                changed = true;
+            } else if (curL < margin) {
+                g_tabScroll -= margin - curL;
+                if (g_tabScroll < 0) g_tabScroll = 0;
+                changed = true;
+            }
+            // 偏移变了：再排一次重绘让标签落到正确位置（第二次进来已对齐，不会循环）
+            if (changed && g_hTabs) InvalidateRect(g_hTabs, NULL, TRUE);
+        }
+    }
+
+    // 最后一个标签后面的「＋」：点一下直接开一个新标签（跟资源管理器一个套路）
+    {
+        int wbtn = S(30);
+        int bx = x + S(2);
+        if (bx + wbtn > rc.right - S(6)) bx = rc.right - S(6) - wbtn;  // 标签太多挤不下就贴右边，保证永远点得到
+        if (bx < S(2)) bx = S(2);
+        RECT ar;
+        ar.left = bx; ar.right = bx + wbtn; ar.top = y; ar.bottom = y + hgt;
+        g_tabAddRect = ar;
+
+        HBRUSH br = CreateSolidBrush(g_tabAddHover ? C_PANEL_HI : C_BG);
+        FillRect(dc, &ar, br);
+        DeleteObject(br);
+
+        HPEN oldPen = (HPEN)SelectObject(dc, g_penBorder);
+        HBRUSH oldBr = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, ar.left, ar.top, ar.right, ar.bottom);
+        SelectObject(dc, oldBr);
+        SelectObject(dc, oldPen);
+
+        SetTextColor(dc, g_tabAddHover ? C_TEXT : C_DIM);
+        DrawTextW(dc, L"+", 1, &ar, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    }
+
+    SelectObject(dc, oldFont);
+}
+
+static LRESULT CALLBACK TabsProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        DrawTabs(dc, rc);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+        if (g_tabAddRect.right > g_tabAddRect.left &&
+            mx >= g_tabAddRect.left && mx < g_tabAddRect.right &&
+            my >= g_tabAddRect.top && my < g_tabAddRect.bottom) {
+            SendMessageW(g_hMain, WM_COMMAND, IDM_NEW, 0);   // ＋ = 新建标签
+            return 0;
+        }
+        for (int k = 0; k < (int)g_tabRects.size(); k++) {
+            RECT r = g_tabRects[k];
+            if (mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) {
+                RECT c = g_tabCloseRects[k];
+                int idx = g_tabIndexMap[k];
+                if (mx >= c.left && mx <= c.right)
+                    SendMessageW(g_hMain, WM_APP_TAB, 2, (LPARAM)idx);
+                else
+                    SendMessageW(g_hMain, WM_APP_TAB, 1, (LPARAM)idx);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+        for (int k = 0; k < (int)g_tabRects.size(); k++) {
+            RECT r = g_tabRects[k];
+            if (mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) {
+                // 双击标签 = 重命名标签（另存为走右键菜单，别混）
+                SendMessageW(g_hMain, WM_APP_TAB, 4, (LPARAM)g_tabIndexMap[k]);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+        int idx = -1;
+        for (int k = 0; k < (int)g_tabRects.size(); k++) {
+            RECT r = g_tabRects[k];
+            if (mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) { idx = g_tabIndexMap[k]; break; }
+        }
+        HMENU m = CreatePopupMenu();
+        if (idx >= 0) {
+            AppendMenuW(m, MF_STRING, 4, L"重命名标签");
+            AppendMenuW(m, MF_STRING, 5, L"另存为...");
+            AppendMenuW(m, MF_STRING, 2, L"关闭这个标签");
+            AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(m, MF_STRING, 3, L"新建标签");
+        } else {
+            AppendMenuW(m, MF_STRING, 3, L"新建标签");
+        }
+        POINT pt;
+        GetCursorPos(&pt);
+        SetForegroundWindow(g_hMain);
+        int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hMain, NULL);
+        DestroyMenu(m);
+        if (cmd == 3) SendMessageW(g_hMain, WM_COMMAND, IDM_NEW, 0);
+        else if (cmd == 4 && idx >= 0) SendMessageW(g_hMain, WM_APP_TAB, 4, (LPARAM)idx);
+        else if (cmd == 5 && idx >= 0) SendMessageW(g_hMain, WM_APP_TAB, 3, (LPARAM)idx);
+        else if (cmd == 2 && idx >= 0) SendMessageW(g_hMain, WM_APP_TAB, 2, (LPARAM)idx);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+        int hover = -1;
+        for (int k = 0; k < (int)g_tabRects.size(); k++) {
+            RECT r = g_tabRects[k];
+            if (mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) hover = g_tabIndexMap[k];
+        }
+        bool addHover = (g_tabAddRect.right > g_tabAddRect.left &&
+                         mx >= g_tabAddRect.left && mx < g_tabAddRect.right &&
+                         my >= g_tabAddRect.top && my < g_tabAddRect.bottom);
+        if (hover != g_tabHover || addHover != g_tabAddHover) {
+            g_tabHover = hover;
+            g_tabAddHover = addHover;
+            InvalidateRect(hWnd, NULL, TRUE);
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        g_tabScroll -= ((short)HIWORD(wParam));
+        if (g_tabScroll < 0) g_tabScroll = 0;
+        InvalidateRect(hWnd, NULL, TRUE);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// ---------------- 文件 ----------------
+static bool ConfirmDiscard();
+
+static void OpenSmart(const std::wstring& path);
+
+// ══ 会话：关掉再开，标签、未保存内容、光标位置都还原 ═══════════
+static std::wstring PrefsPath();
+static void ShowPage(int p);
+
+// 每个窗口实例认领一个“槽位”。槽位用独占句柄锁住：
+// 进程一退出系统自动释放，下一个实例就能重新拿到这个槽。
+// 这样开第二个窗口是空的、关掉第一个再开又能恢复第一个的数据；
+// 安装器强杀/更新重装也不会丢——运行中每 20 秒自动落盘一次。
+static std::wstring SessDir() {
+    std::wstring p = PrefsPath();
+    size_t k = p.find_last_of(L'\\');
+    if (k != std::wstring::npos) p = p.substr(0, k);
+    return p;
+}
+static std::wstring SlotDataPath(int i) {
+    return SessDir() + L"\\sess-" + std::to_wstring(i) + L".dat";
+}
+static std::wstring SlotLockPath(int i) {
+    return SessDir() + L"\\sess-" + std::to_wstring(i) + L".lock";
+}
+
+static int    g_sessSlot = 0;      // 本实例占的槽号，0 = 没占到
+static HANDLE g_sessLock = NULL;   // 独占句柄，故意不关，进程结束由系统释放
+static std::string g_sessLast;     // 上次落盘的内容，内容没变就不写盘
+
+static int ClaimSessionSlot() {
+    for (int i = 1; i <= 9; i++) {
+        HANDLE h = CreateFileW(SlotLockPath(i).c_str(), GENERIC_WRITE, 0, NULL,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;   // 被别的实例占着
+        g_sessLock = h;
+        return i;
+    }
+    return 0;
+}
+
+// 老版本的 session.txt 迁移到 1 号槽，升级后第一次打开还能接上上次的现场
+static void MigrateLegacySession() {
+    std::wstring oldP = SessDir() + L"\\session.txt";
+    if (!PathFileExistsW(oldP.c_str())) return;
+    if (!PathFileExistsW(SlotDataPath(1).c_str())) CopyFileW(oldP.c_str(), SlotDataPath(1).c_str(), FALSE);
+    DeleteFileW(oldP.c_str());
+    DeleteFileW((SessDir() + L"\\clean.flag").c_str());
+}
+
+static void SaveSession(bool force = false) {
+    SyncCurrentTab();
+    std::string out = "PYEDSESSION1\n";
+    char buf[192];
+    sprintf(buf, "cur=%d\npage=%d\nn=%d\n", g_curDoc, (g_page == 1 ? 1 : 0), (int)g_docs.size());
+    out += buf;
+    for (size_t i = 0; i < g_docs.size(); i++) {
+        Doc& d = g_docs[i];
+        std::string p8 = WideToUtf8(d.path);
+        std::string n8 = WideToUtf8(d.name);
+        std::string t8 = WideToUtf8(d.text);
+        if (t8.size() > 4u * 1024 * 1024) t8.clear();   // 超大文件只记路径
+        sprintf(buf, "path=%d\n", (int)p8.size()); out += buf; out += p8 + "\n";
+        sprintf(buf, "name=%d\n", (int)n8.size()); out += buf; out += n8 + "\n";
+        sprintf(buf, "dirty=%d\nsel=%d,%d\n", d.modified ? 1 : 0, (int)d.selStart, (int)d.selEnd);
+        out += buf;
+        sprintf(buf, "textlen=%d\n", (int)t8.size()); out += buf; out += t8 + "\n";
+    }
+    if (g_sessSlot <= 0) return;
+    std::wstring dst = SlotDataPath(g_sessSlot);
+
+    // 只有一个空白未命名标签：没什么可恢复的，别在磁盘上留垃圾
+    {
+        bool trivial = g_docs.size() == 1 && g_docs[0].path.empty() &&
+                       !g_docs[0].modified && g_docs[0].text.empty();
+        if (trivial) { DeleteFileW(dst.c_str()); g_sessLast.clear(); return; }
+    }
+    // 定时落盘：内容没变就不写，省 IO
+    if (!force && out == g_sessLast) return;
+    g_sessLast = out;
+    WriteWholeFile(dst, out);
+    SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_HIDDEN);
+}
+
+static int SessInt(const std::string& line, const char* key, int dv) {
+    std::string k = std::string(key) + "=";
+    if (line.rfind(k, 0) != 0) return dv;
+    return atoi(line.c_str() + k.size());
+}
+
+static bool RestoreSession() {
+    std::string raw;
+    if (!ReadWholeFile(SlotDataPath(g_sessSlot), raw)) return false;
+    if (raw.compare(0, 12, "PYEDSESSION1") != 0) return false;
+    size_t pos = raw.find('\n');
+    if (pos == std::string::npos) return false;
+    pos++;
+    auto line = [&](std::string& o) -> bool {
+        if (pos >= raw.size()) return false;
+        size_t e = raw.find('\n', pos);
+        if (e == std::string::npos) return false;
+        o = raw.substr(pos, e - pos);
+        if (!o.empty() && o.back() == '\r') o.pop_back();
+        pos = e + 1;
+        return true;
+    };
+    auto blob = [&](int n, std::string& o) -> bool {
+        if (n < 0 || pos + (size_t)n > raw.size()) return false;
+        o = raw.substr(pos, (size_t)n);
+        pos += (size_t)n;
+        if (pos < raw.size() && raw[pos] == '\n') pos++;
+        return true;
+    };
+    std::string l;
+    int cur = 0, page = 0, n = 0;
+    if (!line(l)) return false; cur = SessInt(l, "cur", 0);
+    if (!line(l)) return false; page = SessInt(l, "page", 0);
+    if (!line(l)) return false; n = SessInt(l, "n", 0);
+    if (n <= 0 || n > 200) return false;
+
+    bool bad = false;
+    for (int i = 0; i < n && !bad; i++) {
+        std::string p8, nm8, s8, t8;
+        int plen = 0, nlen = 0, dirty = 0, ss = 0, se = 0, tlen = 0;
+        if (!line(l)) { bad = true; break; } plen = SessInt(l, "path", 0);
+        if (!blob(plen, p8)) { bad = true; break; }
+        if (!line(l)) { bad = true; break; } nlen = SessInt(l, "name", 0);
+        if (!blob(nlen, nm8)) { bad = true; break; }
+        if (!line(l)) { bad = true; break; } dirty = SessInt(l, "dirty", 0);
+        if (!line(l)) { bad = true; break; }
+        {
+            std::string k = "sel=";
+            if (l.rfind(k, 0) == 0) {
+                sscanf_s(l.c_str() + k.size(), "%d,%d", &ss, &se);
+            }
+        }
+        if (!line(l)) { bad = true; break; } tlen = SessInt(l, "textlen", 0);
+        if (!blob(tlen, t8)) { bad = true; break; }
+
+        std::wstring path = p8.empty() ? std::wstring() : BytesToWideUtf8(p8.data(), (int)p8.size());
+        std::wstring text = BytesToWideUtf8(t8.data(), (int)t8.size());
+        if (!path.empty() && dirty == 0) {
+            std::string disk;
+            if (ReadWholeFile(path, disk))
+                text = BytesToWideUtf8(disk.data(), (int)disk.size());
+        }
+        std::wstring nm = nm8.empty() ? std::wstring() : BytesToWideUtf8(nm8.data(), (int)nm8.size());
+        // 路径文件已经不在了：还保持标签，内容用内存里的
+        int idx = AddDoc(path, text, dirty != 0);
+        if (idx >= 0 && idx < (int)g_docs.size()) {
+            g_docs[idx].selStart = ss;
+            g_docs[idx].selEnd = se;
+            if (!nm.empty() && path.empty()) g_docs[idx].name = nm;
+        }
+    }
+    if (bad || g_docs.empty()) {
+        g_docs.clear();
+        g_curDoc = -1;
+        return false;
+    }
+    int k = cur < 0 ? 0 : cur;
+    if (k >= (int)g_docs.size()) k = (int)g_docs.size() - 1;
+    SwitchToDoc(k);
+    if (page == 1) ShowPage(1);
+    return true;
+}
+
+static void ShowPage(int p);
+static void LayoutAll();
+
+// ---------------- 单实例：把打开的文件交给已运行的窗口 ----------------
+#define PYE_SINGLE_MSG 0x50594731u   // WM_COPYDATA 的 dwData 标记
+
+static std::wstring TempDirPath() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring dir = std::wstring(lad) + L"\\PyEditor\\temp";
+    SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+    return dir;
+}
+
+static std::wstring SanitizeFileName(const std::wstring& name) {
+    std::wstring out = name;
+    for (size_t i = 0; i < out.size(); i++) {
+        wchar_t c = out[i];
+        if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' ||
+            c == L'"' || c == L'<' || c == L'>' || c == L'|') out[i] = L'_';
+    }
+    if (out.empty()) out = L"未命名.py";
+    return out;
+}
+
+// 把“改了但没保存”的标签静默写进临时目录，切换/多开时不打断用户
+static void BackupModifiedToTemp() {
+    if (g_curDoc >= 0) SyncCurrentTab();
+    if (g_docs.empty()) return;
+    std::wstring dir = TempDirPath();
+    int saved = 0;
+    for (int i = 0; i < (int)g_docs.size(); i++) {
+        if (!g_docs[i].modified) continue;
+        std::wstring nm = g_docs[i].name.empty() ? L"未命名.py" : g_docs[i].name;
+        nm = SanitizeFileName(nm);
+        if (nm.size() < 4 || _wcsicmp(nm.c_str() + nm.size() - 3, L".py") != 0) nm += L".py";
+        std::wstring p = dir + L"\\" + nm;
+        if (WriteWholeFile(p, WideToUtf8(g_docs[i].text))) saved++;
+    }
+    if (saved > 0 && g_hOut) {
+        AppendOutput(L"[改动已自动备份到临时目录：" + dir + L"]\n");
+    }
+}
+
+// 启动时清掉临时目录里 3 天前的旧脚本，避免越堆越多
+static void CleanOldTemp() {
+    std::wstring dir = TempDirPath();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*.py").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER u;
+    u.LowPart = now.dwLowDateTime;
+    u.HighPart = now.dwHighDateTime;
+    const ULONGLONG keep = 3ULL * 24 * 3600 * 10000000ULL;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        ULARGE_INTEGER m;
+        m.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        m.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        if (u.QuadPart > m.QuadPart && (u.QuadPart - m.QuadPart) > keep)
+            DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static bool ForwardToExisting(const std::wstring& path) {
+    HWND hPrev = FindWindowW(L"PyEditorMain", NULL);
+    if (!hPrev) return false;
+    COPYDATASTRUCT cds;
+    cds.dwData = PYE_SINGLE_MSG;
+    cds.cbData = (DWORD)((path.size() + 1) * sizeof(wchar_t));
+    cds.lpData = (void*)path.c_str();
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(hPrev, WM_COPYDATA, 0, (LPARAM)&cds, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2500, &res);
+    return true;
+}
+
+static bool LoadFileFromPath(const std::wstring& path) {
+    std::string raw;
+    if (!ReadWholeFile(path, raw)) {
+        MessageBoxW(g_hMain, L"无法读取这个文件。", L"打开失败", MB_ICONERROR);
+        return false;
+    }
+    bool wasEncrypted = IsEncryptedBytes(raw);
+    // 没有文件头但看着就是密文（旧版本加密的文件）：也走解密，绝不把乱码当源码打开
+    bool legacyEncrypted = !wasEncrypted && LooksBinary(raw);
+    std::wstring filePassword;
+    if (wasEncrypted || legacyEncrypted) {
+        std::wstring pw;
+        const wchar_t* tip = legacyEncrypted
+            ? L"这个文件不是普通文本（多半是加密过的），输入密码解密"
+            : L"这个文件已加密，输入密码";
+        if (!AskPassword(tip, pw)) return false;
+        std::string plain;
+        if (!DecryptBytesAny(raw, pw, plain)) {
+            MessageBoxW(g_hMain, L"密码不对，或者文件已经损坏，打不开。\n\n（为了防止乱码被当成代码保存、把文件彻底弄坏，这次没有打开它。）",
+                        L"解密失败", MB_ICONERROR);
+            return false;
+        }
+        raw = plain;
+        filePassword = pw;
+    }
+    std::wstring text;
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
+        text = BytesToWideUtf8(raw.data() + 3, (int)raw.size() - 3);
+    } else if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        size_t cnt = (raw.size() - 2) / 2;
+        text.resize(cnt);
+        if (cnt) memcpy(&text[0], raw.data() + 2, cnt * 2);
+    } else {
+        bool valid = true;
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            unsigned char u = (unsigned char)raw[pos];
+            int need = 0;
+            if (u < 0x80) need = 0;
+            else if (u >= 0xC2 && u <= 0xDF) need = 1;
+            else if (u >= 0xE0 && u <= 0xEF) need = 2;
+            else if (u >= 0xF0 && u <= 0xF4) need = 3;
+            else { valid = false; break; }
+            if (need > 0) {
+                if (pos + (size_t)need >= raw.size()) { valid = false; break; }
+                bool contOk = true;
+                for (int k = 1; k <= need; k++) {
+                    unsigned char c2 = (unsigned char)raw[pos + k];
+                    if (c2 < 0x80 || c2 > 0xBF) { contOk = false; break; }
+                }
+                if (!contOk) { valid = false; break; }
+            }
+            pos += need + 1;
+        }
+        if (valid) text = BytesToWideUtf8(raw.data(), (int)raw.size());
+        else text = ACPToWide(raw, 936);
+    }
+
+    std::wstring conv;
+    conv.reserve(text.size() + 32);
+    for (size_t k = 0; k < text.size(); k++) {
+        if (text[k] == L'\r') {
+            if (k + 1 < text.size() && text[k + 1] == L'\n') continue;
+            conv.push_back(L'\r');
+            conv.push_back(L'\n');
+        } else if (text[k] == L'\n') {
+            conv.push_back(L'\r');
+            conv.push_back(L'\n');
+        } else {
+            conv.push_back(text[k]);
+        }
+    }
+
+    SyncCurrentTab();
+
+    // 这个文件已经开着 → 直接切过去，避免同一个文件开两份
+    for (int i = 0; i < (int)g_docs.size(); i++) {
+        if (!g_docs[i].path.empty() && _wcsicmp(g_docs[i].path.c_str(), path.c_str()) == 0) {
+            SwitchToDoc(i);
+            return true;
+        }
+    }
+
+    // 一律新开标签，原来那个标签（哪怕还是空的）原样保留
+    AddDoc(path, conv, false);
+    if (wasEncrypted && g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) {
+        g_docs[g_curDoc].encrypted = true;
+        g_docs[g_curDoc].password = filePassword;
+    }
+    TabInvalidate();
+    return true;
+}
+
+static bool SaveToPath(const std::wstring& path) {
+    if (g_curDoc < 0) return false;
+    SyncCurrentTab();
+    g_docs[g_curDoc].path = path;
+    g_docs[g_curDoc].name = PathFindFileNameW(path.c_str());
+    return SaveDoc(g_curDoc, false);
+}
+
+static bool SaveFile(bool saveAs) {
+    if (g_curDoc < 0) return false;
+    return SaveDoc(g_curDoc, saveAs);
+}
+
+// 加密按钮：未加密 → 设密码并保存；已加密 → 确认后改回普通 .py
+static void ToggleEncryptDoc() {
+    if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
+    SyncCurrentTab();
+    Doc& d = g_docs[g_curDoc];
+    if (d.encrypted) {
+        if (MessageBoxW(g_hMain,
+                L"这个文件现在是加密的。\n\n要继续保存成普通 .py（不再加密）吗？",
+                L"取消加密", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        d.encrypted = false;
+        d.password.clear();
+        d.modified = true;
+        SaveDoc(g_curDoc, false);
+        return;
+    }
+    std::wstring pw1, pw2;
+    if (!AskPassword(L"设置加密密码", pw1)) return;
+    if (!AskPassword(L"再输入一次密码", pw2)) return;
+    if (pw1 != pw2) {
+        MessageBoxW(g_hMain, L"两次输入的密码不一样，没有加密。", L"加密", MB_ICONWARNING);
+        return;
+    }
+    if (MessageBoxW(g_hMain,
+            L"加密后文件会带一个特殊文件头，只有本编辑器输对密码才能打开。\n"
+            L"密码丢了就打不开了，确定继续吗？",
+            L"加密", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    d.password = pw1;
+    d.encrypted = true;
+    d.modified = true;
+    if (!SaveDoc(g_curDoc, false)) {
+        d.encrypted = false;
+        d.password.clear();
+    }
+}
+
+static bool ConfirmDiscard() {
+    SyncCurrentTab();
+    for (int i = 0; i < (int)g_docs.size(); i++) {
+        if (!g_docs[i].modified) continue;
+        wchar_t msg[500];
+        swprintf_s(msg, L"\u201c%s\u201d 还有没保存的修改，要保存吗？", g_docs[i].name.c_str());
+        int r = MessageBoxW(g_hMain, msg, L"提示", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDCANCEL) return false;
+        if (r == IDYES) {
+            if (!SaveDoc(i, false)) return false;
+        } else {
+            g_docs[i].modified = false;
+            if (i == g_curDoc) g_modified = false;
+        }
+    }
+    return true;
+}
+
+static void NewFile() {
+    // 当前就是一个空白的“未命名N.py”时，别再叠一个新的空标签
+    SyncCurrentTab();
+    if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) {
+        const Doc& d = g_docs[g_curDoc];
+        if (d.path.empty() && !d.modified && d.text.empty()) { SetFocus(g_hEdit); return; }
+    }
+    AddDoc(std::wstring(), std::wstring(), false);
+    SetFocus(g_hEdit);
+}
+
+static void OpenFileDlg() {
+    wchar_t path[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hMain;
+    ofn.lpstrFilter = L"Python 脚本 (*.py)\0*.py\0文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) OpenSmart(path);
+}
+
+// ---------------- 偏好（默认打开方式等） ----------------
+static std::wstring PrefsPath() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring dir = std::wstring(lad) + L"\\PyEditor";
+    SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+    return dir + L"\\prefs.ini";
+}
+
+static void LoadPrefs() {
+    g_openModeRun = false;
+    g_cmpEnabled = true;
+    std::string raw;
+    if (ReadWholeFile(PrefsPath(), raw)) {
+        std::wstring w = raw.empty() ? std::wstring() : BytesToWideUtf8(raw.data(), (int)raw.size());
+        // 按行解析、同名键以最后一行为准：以前是全文 find，文件里只要残留一行旧的
+        // openmode=run，用户把设置改成“编辑”也会被它盖掉，双击还是直接运行
+        size_t pos = 0;
+        while (pos < w.size()) {
+            size_t e = w.find(L'\n', pos);
+            std::wstring line = (e == std::wstring::npos) ? w.substr(pos) : w.substr(pos, e - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            size_t b = line.find_first_not_of(L" \t");
+            if (b != std::wstring::npos && b > 0) line = line.substr(b);
+            if (line.rfind(L"openmode=", 0) == 0) {
+                g_openModeRun = (line.substr(9) == L"run");
+            } else if (line.rfind(L"complete=", 0) == 0) {
+                g_cmpEnabled = (line.substr(9) != L"off");
+            } else if (line.rfind(L"fontsize=", 0) == 0) {
+                int v = _wtoi(line.c_str() + 9);
+                if (v >= 6 && v <= 32) g_fontPt = v;
+            }
+            if (e == std::wstring::npos) break;
+            pos = e + 1;
+        }
+    }
+}
+
+static void SavePrefs() {
+    std::wstring s = std::wstring(L"openmode=") + (g_openModeRun ? L"run" : L"edit") + L"\r\n";
+    s += std::wstring(L"fontsize=") + std::to_wstring(g_fontPt) + L"\r\n";
+    s += std::wstring(L"complete=") + (g_cmpEnabled ? L"on" : L"off") + L"\r\n";
+    // 主题键必须原样保留，否则改字号/改打开方式会把主题设置冲掉
+    int m = theme::LoadMode();
+    switch (m) {
+    case THEME_LIGHT:  s += L"theme=light\r\n"; break;
+    case THEME_DARK:   s += L"theme=dark\r\n"; break;
+    case THEME_CUSTOM: s += L"theme=custom\r\n"; break;
+    default:           s += L"theme=system\r\n"; break;
+    }
+    if (m == THEME_CUSTOM) {
+        COLORREF c = theme::LoadCustomColor();
+        wchar_t buf[32];
+        swprintf_s(buf, L"themecolor=%02X%02X%02X\r\n", GetRValue(c), GetGValue(c), GetBValue(c));
+        s += buf;
+    }
+    theme::AppendExtraKeys(s);
+    // 逐键写：只改自己认识的这几个，别的组件（设置页/库管理）写的键和用户手改的键都留着，
+    // 免得谁保存一次就把字号、补全开关这类设置冲回默认
+    {
+        std::string raw;
+        ReadWholeFile(PrefsPath(), raw);
+        std::wstring all = raw.empty() ? std::wstring()
+                                       : BytesToWideUtf8(raw.data(), (int)raw.size());
+        std::wstring merged;
+        size_t pos = 0;
+        while (pos <= all.size() && pos != std::wstring::npos) {
+            size_t e = all.find(L'\n', pos);
+            std::wstring line = (e == std::wstring::npos) ? all.substr(pos) : all.substr(pos, e - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            bool ours = false;
+            std::wstring t = line;
+            size_t nb = t.find_first_not_of(L" \t");
+            if (nb != std::wstring::npos && nb > 0) t = t.substr(nb);
+            const wchar_t* keys[] = { L"openmode=", L"fontsize=", L"complete=", L"theme=", L"themecolor=", L"accent=", L"corner=" };
+            for (int k = 0; k < 7; k++) {
+                if (t.rfind(keys[k], 0) == 0) { ours = true; break; }
+            }
+            if (!ours && !line.empty()) merged += line + L"\r\n";
+            if (e == std::wstring::npos) break;
+            pos = e + 1;
+        }
+        merged += s;
+        WriteWholeFile(PrefsPath(), WideToUtf8(merged));
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(PrefsPath().c_str(), GetFileExInfoStandard, &fad)) {
+        g_prefsStamp = fad.ftLastWriteTime;
+        g_prefsStampValid = true;
+    }
+}
+
+// ---------------- Python 检测 ----------------
+static bool CaptureCmd(const std::wstring& cmd, std::wstring& outText) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hR = NULL, hW = NULL;
+    if (!CreatePipe(&hR, &hW, &sa, 0)) return false;
+    SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hW;
+    si.hStdError = hW;
+    si.hStdInput = NULL;      // 只取输出，stdin 不需要
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+
+    std::wstring mutableCmd = cmd;
+    BOOL ok = CreateProcessW(NULL, &mutableCmd[0], NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, NULL, NULL, &si, &pi);
+    CloseHandle(hW);
+    if (!ok) { CloseHandle(hR); return false; }
+
+    char buf[8192];
+    DWORD got = 0;
+    std::string acc;
+    // 轮询读管道：子进程挂住/不给数据时最多等 3 秒，绝不把界面拖死
+    DWORD t0 = GetTickCount();
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(hR, NULL, 0, NULL, &avail, NULL) && avail) {
+            if (ReadFile(hR, buf, sizeof(buf), &got, NULL) && got > 0)
+                acc.append(buf, (size_t)got);
+            continue;
+        }
+        if (WaitForSingleObject(pi.hProcess, 60) == WAIT_OBJECT_0) {
+            while (ReadFile(hR, buf, sizeof(buf), &got, NULL) && got > 0)
+                acc.append(buf, (size_t)got);
+            break;
+        }
+        if (GetTickCount() - t0 > 3000) {
+            TerminateProcess(pi.hProcess, 0);
+            break;
+        }
+    }
+    WaitForSingleObject(pi.hProcess, 200);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hR);
+
+    outText = BytesToWideUtf8(acc.data(), (int)acc.size());
+    return true;
+}
+
+static std::wstring TrimStr(std::wstring s) {
+    while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r' || s.back() == L' ' || s.back() == L'\t'))
+        s.pop_back();
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t'))
+        s.erase(s.begin());
+    return s;
+}
+
+// 随编辑器一起装进来的 Python：<安装目录>\python\python.exe
+static std::wstring BundledPythonPath() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    wchar_t* slash = wcsrchr(self, L'\\');
+    if (slash) *slash = 0;
+    return std::wstring(self) + L"\\python\\python.exe";
+}
+// 开关文件 <安装目录>\builtin_python.txt：不在 = 开（默认用内置）；在 = 按内容（1/on/true 开，0/off/false 关）
+static bool BundledPythonEnabled() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    wchar_t* slash = wcsrchr(self, L'\\');
+    if (slash) *slash = 0;
+    std::wstring f = std::wstring(self) + L"\\builtin_python.txt";
+    if (!PathFileExistsW(f.c_str())) return true;    // 默认用内置 Python
+
+    HANDLE h = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    char buf[64];
+    ZeroMemory(buf, sizeof(buf));
+    DWORD rd = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &rd, NULL);
+    CloseHandle(h);
+
+    std::string s;
+    for (DWORD i = 0; i < rd; i++) {
+        char c = buf[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        s.push_back(c);
+    }
+    if (s.empty()) return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no" || s == "close" || s == "disable") return false;
+    return true;
+}
+
+static std::wstring FindPython() {
+    Log(L"[py] find start");
+    std::wstring bundled = BundledPythonPath();
+    bool hasBundled = PathFileExistsW(bundled.c_str());
+    // 注意顺序：系统 Python 优先。内置运行时是精简版（没有 tkinter/pip 这些），
+    // 用户机器上装了正规 Python 就用正规的，省得跑 tkinter 脚本报 ModuleNotFoundError。
+    // 系统里一个都没有才退回内置（下面第 5 步）。
+    if (hasBundled && BundledPythonEnabled()) Log(L"[py] bundled available (fallback)");
+    // 1) 注册表：HKCU / HKLM，含 32 位视图
+    const wchar_t* roots[] = {
+        L"SOFTWARE\\Python\\PythonCore",
+        L"SOFTWARE\\WOW6432Node\\Python\\PythonCore"
+    };
+    HKEY bases[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+    for (int b = 0; b < 2; b++) {
+        for (int r = 0; r < 2; r++) {
+            HKEY hk = NULL;
+            if (RegOpenKeyExW(bases[b], roots[r], 0, KEY_READ, &hk) != ERROR_SUCCESS) continue;
+            std::wstring best;
+            wchar_t name[256];
+            DWORD idx = 0;
+            for (;;) {
+                DWORD len = 256;
+                if (RegEnumKeyExW(hk, idx++, name, &len, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+                if (best.empty() || wcscmp(name, best.c_str()) > 0) best = name;
+            }
+            RegCloseKey(hk);
+            if (best.empty()) continue;
+            std::wstring key = std::wstring(roots[r]) + L"\\" + best + L"\\InstallPath";
+            HKEY hk2 = NULL;
+            if (RegOpenKeyExW(bases[b], key.c_str(), 0, KEY_READ, &hk2) != ERROR_SUCCESS) continue;
+            wchar_t val[MAX_PATH] = L"";
+            DWORD sz = sizeof(val), type = 0;
+            LONG rr = RegQueryValueExW(hk2, NULL, NULL, &type, (LPBYTE)val, &sz);
+            RegCloseKey(hk2);
+            if (rr == ERROR_SUCCESS && val[0]) {
+                std::wstring p = val;
+                if (p.back() != L'\\') p += L'\\';
+                p += L"python.exe";
+                if (PathFileExistsW(p.c_str())) return p;
+            }
+        }
+    }
+
+    Log(L"[py] reg done");
+    // 2) 常见安装目录（用环境变量，不走 COM，一定拿得到）
+    wchar_t lad[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    wchar_t pad[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"ProgramFiles", pad, MAX_PATH);
+    for (int minor = 15; minor >= 6; minor--) {
+        wchar_t p[MAX_PATH];
+        for (int maj = 13; maj >= 3; maj--) {
+            if (lad[0]) {
+                swprintf_s(p, L"%s\\Programs\\Python\\Python%d%d\\python.exe", lad, maj, minor);
+                if (PathFileExistsW(p)) return p;
+            }
+            if (pad[0]) {
+                swprintf_s(p, L"%s\\Python%d%d\\python.exe", pad, maj, minor);
+                if (PathFileExistsW(p)) return p;
+            }
+        }
+        swprintf_s(p, L"C:\\Python3%d\\python.exe", minor);
+        if (PathFileExistsW(p)) return p;
+    }
+
+    Log(L"[py] dirs done");
+    // 3) PATH
+    {
+        wchar_t p[MAX_PATH];
+        DWORD n = SearchPathW(NULL, L"python.exe", NULL, MAX_PATH, p, NULL);
+        if (n > 0 && n < MAX_PATH && PathFileExistsW(p) && wcsstr(p, L"WindowsApps") == NULL)
+            return p;
+    }
+
+    Log(L"[py] path done");
+    // 4) 最后才用 py 启动器（可能慢，前面已经覆盖了绝大多数情况）
+    {
+        std::wstring out;
+        wchar_t cmd[] = L"py -3 -c \"import sys;print(sys.executable)\"";
+        if (CaptureCmd(cmd, out)) {
+            out = TrimStr(out);
+            if (!out.empty() && PathFileExistsW(out.c_str()) &&
+                out.find(L"WindowsApps") == std::wstring::npos)
+                return out;
+        }
+    }
+    // 系统里一个都没有：退回内置运行时（装编辑器时一起装的）
+    if (hasBundled) {
+        Log(L"[py] fallback bundled");
+        return bundled;
+    }
+    return std::wstring();
+}
+
+
+static void DetectPythonCore() {
+    g_pythonPath = FindPython();
+    g_pythonVer.clear();
+    if (!g_pythonPath.empty()) {
+        std::wstring cmd = L"\"" + g_pythonPath + L"\" -c \"import sys;print(sys.version.split()[0])\"";
+        std::wstring out;
+        if (CaptureCmd(cmd, out)) g_pythonVer = TrimStr(out);
+        if (g_pythonVer.empty()) g_pythonVer = L"?";
+    }
+}
+
+static void ShowPythonInfoBox(bool found) {
+    if (!found) {
+        MessageBoxW(g_hMain,
+            L"没有检测到 Python。\n\n"
+            L"这个编辑器本身不需要安装 Python 也能打开和编辑代码，\n"
+            L"但要“运行”代码，必须先装上 Python 3。\n\n"
+            L"可以点「帮助 → 安装 / 重装 Python」自动装，\n"
+            L"或者去 python.org 下载，安装时勾选 Add Python to PATH。",
+            L"未检测到 Python", MB_ICONWARNING);
+    } else {
+        wchar_t msg[600];
+        swprintf_s(msg, L"已找到 Python：\n\n%s\n\n版本：%s",
+                   g_pythonPath.c_str(), g_pythonVer.c_str());
+        MessageBoxW(g_hMain, msg, L"Python 环境", MB_ICONINFORMATION);
+    }
+}
+
+static void DetectPython(bool verbose) {
+    DetectPythonCore();
+    UpdateStatus();
+    if (verbose) ShowPythonInfoBox(!g_pythonPath.empty());
+}
+
+// 后台检测，启动/菜单都不再阻塞主线程
+static volatile LONG g_pyBusy = 0;
+static volatile LONG g_pyAskBox = 0;
+
+static DWORD WINAPI PythonDetectThread(LPVOID) {
+    Log(L"[py] thread begin");
+    DetectPythonCore();
+    Log(L"[py] thread end path=%d", (int)g_pythonPath.size());
+    PostMessageW(g_hMain, WM_APP_PYDONE, 0, 0);
+    InterlockedExchange(&g_pyBusy, 0);
+    return 0;
+}
+
+static void StartPythonDetect(bool verbose) {
+    InterlockedExchange(&g_pyAskBox, verbose ? 1 : 0);
+    if (InterlockedCompareExchange(&g_pyBusy, 1, 0) != 0) return;
+    if (g_hStatus) { g_statusForce = true; SetWindowTextW(g_hStatus, L"正在检测 Python…"); }
+    CreateThread(NULL, 0, PythonDetectThread, NULL, 0, NULL);
+}
+
+// ---------------- 运行 ----------------
+static DWORD WINAPI ReaderThread(LPVOID param) {
+    HANDLE hRead = (HANDLE)param;
+    char buf[4096];
+    DWORD got = 0;
+    std::string acc;
+    DWORD lastPost = GetTickCount();
+
+    auto flush = [&]() {
+        if (acc.empty()) return;
+        OutPush(acc);
+        acc.clear();
+        lastPost = GetTickCount();
+    };
+
+    for (;;) {
+        BOOL ok = ReadFile(hRead, buf, sizeof(buf), &got, NULL);
+        if (!ok || got == 0) break;
+        // 不再设输出上限：脚本刷多久就收多久，界面只保留最近的一段
+        acc.append(buf, (size_t)got);
+        // 不再“一行一条消息”：最多 40ms 或 32KB 合并发一次，避免刷屏卡死界面
+        if (acc.size() >= 32u * 1024u || (GetTickCount() - lastPost) >= 40)
+            flush();
+        // 反压：界面来不及画的时候读慢一点，让管道积压、Python 自己卡在 write 上，
+        // 跟真终端一模一样；否则读线程一路猛读，内存全堆在待显示缓冲里
+        for (;;) {
+            OutLockInit();
+            EnterCriticalSection(&g_outLock);
+            size_t pend = g_outPending.size();
+            LeaveCriticalSection(&g_outLock);
+            if (pend < 256u * 1024u) break;
+            Sleep(6);
+        }
+    }
+    flush();
+    return 0;
+}
+
+static DWORD WINAPI WaiterThread(LPVOID param) {
+    HANDLE hProc = (HANDLE)param;
+    WaitForSingleObject(hProc, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(hProc, &code);
+    // 进程退出时管道里往往还剩最后一截（最后几行 print），给读线程一点时间读干净再报完成，
+    // 否则主线程一收到 DONE 就关管道，尾部输出会被截掉
+    Sleep(150);
+    PostMessageW(g_hMain, WM_APP_DONE, (WPARAM)code, 0);
+    return 0;
+}
+
+// 运行视图：整个窗口变成无边框大框，只留工具栏和输出区，切回编辑再还原
+static LONG_PTR g_runSavedStyle = 0;
+static RECT g_runSavedRect;
+static bool g_runFull = false;
+static bool g_stopBack = false;   // 手动点“停止”后，等进程收尾完自动切回编辑页
+static bool g_runWasZoomed = false;   // 进全屏前是不是最大化状态，退出时按原样还原
+
+static void EnterRunFull() {
+    if (!g_hMain) return;
+    // 运行时不再把窗口切成无边框全屏：脚本自己弹 GUI、或者你要切到浏览器看资料，
+    // 全屏会把整块屏幕占死。现在只切页面，窗口大小/标题栏一律不动。
+    if (IsIconic(g_hMain)) ShowWindow(g_hMain, SW_RESTORE);
+    g_runFull = false;
+    LayoutAll();
+    InvalidateRect(g_hMain, NULL, TRUE);
+    UpdateWindow(g_hMain);
+}
+
+static void ExitRunFull() {
+    if (!g_runFull || !g_hMain) return;
+    g_runFull = false;
+    SetWindowLongPtrW(g_hMain, GWL_STYLE, g_runSavedStyle);
+    SetWindowPos(g_hMain, NULL, g_runSavedRect.left, g_runSavedRect.top,
+                 g_runSavedRect.right - g_runSavedRect.left, g_runSavedRect.bottom - g_runSavedRect.top,
+                 SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
+    if (g_runWasZoomed) ShowWindow(g_hMain, SW_MAXIMIZE);
+    LayoutAll();
+    InvalidateRect(g_hMain, NULL, TRUE);
+    UpdateWindow(g_hMain);
+}
+
+static void SetRunningUI(bool running) {
+    g_running = running;
+    if (g_hBtns[2]) InvalidateRect(g_hBtns[2], NULL, TRUE);
+    if (g_hInput) {
+        EnableWindow(g_hInput, running);
+        // 运行时焦点先给日志区：只读 RichEdit 有焦点才会跟着滚到底；
+        // 用户想输入时点一下底部输入框就行
+        if (running) { if (g_hOut) SetFocus(g_hOut); }
+        else {
+            SetWindowTextW(g_hInput, L"");
+            // 跑完还要能把输入行重新激活，否则下次运行 input() 敲不进去
+            EnableWindow(g_hInput, TRUE);
+            // 运行视图里编辑区是隐藏的，焦点给隐藏窗口会丢掉键盘
+            if (g_runView) SetFocus(g_hMain);
+            else SetFocus(g_hEdit);
+        }
+    }
+    // 跑完了但还停在全屏大框里、而且用户已经切回编辑视图：把窗口边框还原，
+    // 否则会出现“点了切换回编辑，但窗口还是没标题栏”的情况
+    if (!running && g_runFull && !g_runView) ExitRunFull();
+}
+
+// 万一 TerminateProcess 只打到外层包装进程（解释器是它的子进程），
+// 再按 PID 连子进程树一起清一遍，保证脚本真的停了
+static void KillProcessTree(DWORD pid) {
+    if (!pid) return;
+    wchar_t args[128];
+    swprintf_s(args, L"/c taskkill /PID %lu /T /F", pid);
+    std::wstring cl = std::wstring(L"cmd.exe ") + args;
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::vector<wchar_t> buf(cl.begin(), cl.end());
+    buf.push_back(L'\0');
+    if (CreateProcessW(NULL, buf.data(), NULL, NULL, FALSE,
+                       CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 3000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+}
+
+static void StopRun(bool userStop) {
+    if (!g_running) return;
+    if (g_inWrite) { CloseHandle(g_inWrite); g_inWrite = NULL; }
+    DWORD pid = g_pi.dwProcessId;
+    TerminateProcess(g_pi.hProcess, 1);
+    KillProcessTree(pid);
+    Log(userStop ? L"[run] StopRun(userStop=1)" : L"[run] StopRun(userStop=0)");
+    if (userStop) {
+        AppendOutput(L"\n[已手动停止]\n");
+        // 不再等 WM_APP_DONE：点下去当场回编辑页，别让人盯着还在刷的日志等
+        g_stopBack = false;
+        ExitRunFull();
+        g_runView = false;
+        SetRunningUI(false);
+        ShowPage(0);
+        LayoutAll();
+    }
+}
+
+// ---------------- 运行中输入 ----------------
+static void SendInputLine() {
+    if (!g_inWrite) return;
+    wchar_t buf[2048] = L"";
+    GetWindowTextW(g_hInput, buf, 2048);
+    std::wstring line(buf);
+    line += L"\n";
+    std::string u8 = WideToUtf8(line);
+    DWORD wrote = 0;
+    WriteFile(g_inWrite, u8.c_str(), (DWORD)u8.size(), &wrote, NULL);
+    AppendOutput(L"> " + std::wstring(buf) + L"\n");
+    SetWindowTextW(g_hInput, L"");
+}
+
+static LRESULT CALLBACK InputSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                     UINT_PTR idSub, DWORD_PTR ref) {
+    (void)idSub; (void)ref;
+    if (msg == WM_KEYDOWN) {
+        if (wParam == VK_RETURN) {
+            SendInputLine();
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            SetFocus(g_hEdit);
+            return 0;
+        }
+    }
+    if (msg == WM_CHAR && wParam == L'\r') return 0;   // 避免 Edit 响铃
+    return DefSubclassProc(hWnd, msg, wParam, lParam);
+}
+
+// ══ GUI 脚本也能看到日志 ══════════════════════════════════════
+// 脚本一旦用到 tkinter / PyQt / pygame 这类界面库，直接跑的话 print 会跟着
+// 主循环一起闷掉，输出区一片空白，看起来像“什么都没发生”。
+// 命中就套一层 wrapper：stdout/stderr 同时 tee 到真正的管道，界面照常弹。
+static bool CodeUsesGui(const std::wstring& code) {
+    static const wchar_t* keys[] = {
+        L"tkinter", L"Tkinter", L"Tk(", L"PyQt", L"PySide", L"import wx", L"wx.App",
+        L"kivy", L"pygame", L"turtle", L"customtkinter", L"dearpygui", L"flet",
+        L"PySimpleGUI", L"nicegui", L"streamlit"
+    };
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        if (code.find(keys[k]) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+static const char* kGuiWrap =
+    "import sys, runpy, traceback\n"
+    "p = sys.argv[1]\n"
+    "sys.argv = [p]\n"
+    "_so, _se = sys.__stdout__, sys.__stderr__\n"
+    "class _Tee:\n"
+    "    def __init__(self, a, b):\n"
+    "        self.a, self.b = a, b\n"
+    "    def write(self, s):\n"
+    "        w = False\n"
+    "        try:\n"
+    "            if self.a is not None and self.a is not self.b:\n"
+    "                self.a.write(s); w = True\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "        try:\n"
+    "            if not w: self.b.write(s)\n"
+    "            self.b.flush()\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "        return len(s)\n"
+    "    def flush(self):\n"
+    "        try:\n"
+    "            if self.a is not None: self.a.flush()\n"
+    "        except Exception: pass\n"
+    "        try: self.b.flush()\n"
+    "        except Exception: pass\n"
+    "    def isatty(self): return False\n"
+    "sys.stdout = _Tee(sys.stdout, _so)\n"
+    "sys.stderr = _Tee(sys.stderr, _se)\n"
+    "try:\n"
+    "    runpy.run_path(p, run_name='__main__')\n"
+    "except SystemExit:\n"
+    "    pass\n"
+    "except BaseException:\n"
+    "    traceback.print_exc()\n";
+
+static void RunScript() {
+    if (g_running) {
+        // 上次跑完/停掉之后状态没复位的情况：进程其实早没了，这里直接放行重新跑，
+        // 否则用户会看到“再按运行一点反应没有、只把上一次的报错留在屏幕上”
+        bool alive = false;
+        if (g_pi.hProcess) {
+            DWORD ec = 0;
+            if (GetExitCodeProcess(g_pi.hProcess, &ec)) alive = (ec == STILL_ACTIVE);
+        }
+        if (alive) {
+            StopRun(false);          // 真在跑：先停，停完接着重跑这一份
+            for (int i = 0; i < 80 && g_running; i++) { PumpUI(); Sleep(40); }
+        } else {
+            SetRunningUI(false);
+        }
+        if (g_running) {
+            AppendOutput(L"\n[正在运行中，请先停止]\n");
+            return;
+        }
+    }
+    // 一个字都没有：不进解释器，但也切到运行视图，明明白白告诉用户“没代码可跑”
+    {
+        std::wstring code = GetEditText();
+        bool blank = true;
+        for (size_t i = 0; i < code.size(); i++) {
+            wchar_t c = code[i];
+            if (c != L' ' && c != L'\t' && c != L'\r' && c != L'\n') { blank = false; break; }
+        }
+        if (blank) {
+            if (!g_runView) { g_runView = true; ShowPage(0); LayoutAll(); }
+            EnterRunFull();
+            SetWindowTextW(g_hOut, L"");
+            g_outAll.clear();
+            AppendOutput(L"[没有代码，未执行]\n");
+            return;
+        }
+    }
+    if (g_pythonPath.empty()) {
+        DetectPython(false);
+        if (g_pythonPath.empty()) {
+            int r = MessageBoxW(g_hMain,
+                L"没有检测到 Python，无法运行代码。\n\n"
+                L"要先安装 Python 3 才能运行。现在打开下载页面吗？",
+                L"缺少 Python", MB_YESNO | MB_ICONWARNING);
+            if (r == IDYES) ShellExecuteW(g_hMain, L"open", L"https://www.python.org/downloads/", NULL, NULL, SW_SHOWNORMAL);
+            return;
+        }
+    }
+    std::wstring runPath = g_filePath;
+    if (g_modified || runPath.empty()) {
+        SyncCurrentTab();
+        if (!g_filePath.empty()) {
+            // 有磁盘路径：静默存盘再跑，不打扰
+            if (!SaveDoc(g_curDoc, false)) {
+                AppendOutput(L"\n[已取消：保存失败，无法运行]\n");
+                return;
+            }
+            runPath = g_filePath;
+        } else {
+            // 未保存的新文件：不弹窗，直接静默写到临时目录再运行
+            wchar_t lad[MAX_PATH * 2] = L"";
+            GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+            std::wstring dir = std::wstring(lad) + L"\\PyEditor\\temp";
+            SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+            std::wstring nm = (g_curDoc >= 0 && g_curDoc < (int)g_docs.size())
+                            ? g_docs[g_curDoc].name : std::wstring(L"未命名1.py");
+            if (nm.size() < 4 || _wcsicmp(nm.c_str() + nm.size() - 3, L".py") != 0) nm += L".py";
+            // 多个窗口都叫“未命名1.py”时会互相覆盖对方的临时脚本，
+            // 带上进程号，各跑各的
+            runPath = dir + L"\\" + std::to_wstring(GetCurrentProcessId()) + L"_" + nm;
+            std::string utf8 = WideToUtf8(GetEditText());
+            if (!WriteWholeFile(runPath, utf8)) {
+                AppendOutput(L"\n[临时文件写入失败，无法运行]\n");
+                return;
+            }
+        }
+    }
+    if (runPath.empty()) return;
+
+    // 每次运行前清空界面输出（日志文件继续追加）
+    SetWindowTextW(g_hOut, L"");
+    g_outAll.clear();
+    g_lastRunHadError = false;
+    g_outputLimitShown = false;
+    bool caughtGui = false;
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hR = NULL, hW = NULL;
+    if (!CreatePipe(&hR, &hW, &sa, 0)) { AppendOutput(L"[创建管道失败]\n"); return; }
+    SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+
+    // 给子进程一个真正的 stdin 管道，这样脚本里的 input() 能等到用户在"输入"行回车
+    HANDLE hInR = NULL, hInW = NULL;
+    if (!CreatePipe(&hInR, &hInW, &sa, 0)) { hInR = NULL; hInW = NULL; }
+    else SetHandleInformation(hInW, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hW;
+    si.hStdError = hW;
+    si.hStdInput = hInR;
+
+    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+    SetEnvironmentVariableW(L"PYTHONUNBUFFERED", L"1");
+
+    // 代码里用了界面库：套 wrapper 跑，保证 print / 异常照样进日志
+    std::wstring cmd;
+    {
+        std::wstring code = GetEditText();
+        if (CodeUsesGui(code)) {
+            std::wstring wrapPath = TempDirPath() + L"\\_runwrap_" +
+                                    std::to_wstring(GetCurrentProcessId()) + L".py";
+            if (WriteWholeFile(wrapPath, std::string(kGuiWrap))) {
+                cmd = L"\"" + g_pythonPath + L"\" \"" + wrapPath + L"\" \"" + runPath + L"\"";
+                caughtGui = true;
+            } else {
+                cmd = L"\"" + g_pythonPath + L"\" \"" + runPath + L"\"";
+            }
+        } else {
+            cmd = L"\"" + g_pythonPath + L"\" \"" + runPath + L"\"";
+        }
+    }
+    std::wstring workDir = runPath;
+    int slash = (int)workDir.find_last_of(L'\\');
+    if (slash > 0) workDir = workDir.substr(0, (size_t)slash);
+
+    ZeroMemory(&g_pi, sizeof(g_pi));
+    BOOL ok = CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             NULL, workDir.c_str(), &si, &g_pi);
+    CloseHandle(hW);
+    if (hInR) CloseHandle(hInR);
+    if (!ok) {
+        CloseHandle(hR);
+        if (hInW) { CloseHandle(hInW); hInW = NULL; }
+        wchar_t err[300];
+        swprintf_s(err, L"[启动 Python 失败，错误码 %lu]\n", GetLastError());
+        AppendOutput(err);
+        return;
+    }
+    g_inWrite = hInW;
+    if (caughtGui) AppendOutput(L"[检测到界面库：已开启日志转发，界面和日志会同时出现]\n\n");
+
+    g_hReadPipe = hR;
+    SetRunningUI(true);
+    g_outFollowHold = 0;                      // 新一轮运行，恢复“跟着日志往下滚”
+    SetTimer(g_hMain, IDT_RUNFOLLOW, 800, NULL);
+    // 点“运行”后自动进入运行界面（日志大窗 + 输入行），并把窗口切成无边框大框
+    if (!g_runView) {
+        g_runView = true;
+        ShowPage(0);
+        LayoutAll();
+    }
+    EnterRunFull();
+
+    HANDLE hT1 = CreateThread(NULL, 0, ReaderThread, hR, 0, NULL);
+    HANDLE hT2 = CreateThread(NULL, 0, WaiterThread, g_pi.hProcess, 0, NULL);
+    if (hT1) CloseHandle(hT1);
+    if (hT2) CloseHandle(hT2);
+}
+
+// ---------------- 打开文件（按默认方式决定“编辑”还是“直接运行”） ----------------
+static void OpenSmart(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    bool emptyFile = true;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        emptyFile = (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0);
+
+    if (!LoadFileFromPath(path)) return;
+
+    // 0 字节文件没有代码可执行，永远进编辑模式
+    if (g_openModeRun && !emptyFile) {
+        if (g_running) StopRun(false);
+        g_runView = true;
+        ShowPage(0);
+        LayoutAll();
+        RunScript();
+    } else {
+        g_runView = false;
+        ShowPage(0);
+        LayoutAll();
+    }
+}
+
+// ---------------- 界面绘制 ----------------
+static void DrawToolbarButton(DRAWITEMSTRUCT* dis) {
+    int id = (int)dis->CtlID;
+    bool isRun = (id == ID_BTN_RUN);
+    bool isStop = (id == ID_BTN_STOP);
+    bool isNav = (id >= ID_NAV_FIRST && id <= ID_NAV_LAST);
+    bool hover = (g_btnHover == id);
+
+    COLORREF fill;
+    COLORREF border;
+    COLORREF textCol;
+    COLORREF backColor = C_BG;
+
+    if (isNav) {
+        bool cur = (id == ID_NAV_EDIT) && (g_page == 0);
+        fill = cur ? C_ACCENT : (hover ? C_PANEL_HI : C_PANEL);
+        textCol = cur ? RGB(255, 255, 255) : C_TEXT;
+        border = cur ? C_ACCENT : C_BORDER;
+    } else if (isRun) {
+        if (g_running) { fill = hover ? RGB(228, 96, 80) : RGB(200, 72, 58); textCol = RGB(255, 255, 255); border = fill; }
+        else { fill = hover ? C_ACCENT_HI : C_ACCENT; textCol = RGB(255, 255, 255); border = fill; }
+    } else if (isStop) {
+        if (!g_running) { fill = C_PANEL; textCol = RGB(88, 92, 104); border = C_BORDER; }
+        else { fill = hover ? RGB(228, 96, 80) : RGB(200, 72, 58); textCol = RGB(255, 255, 255); border = fill; }
+    } else {
+        fill = hover ? C_PANEL_HI : C_PANEL;
+        textCol = C_TEXT;
+        border = C_BORDER;
+    }
+
+    HDC dc = dis->hDC;
+    // 先整块擦成背景色：圆角裁掉的那四个角就不会留下系统按钮色（黑主题下的"四角异色"）
+    FillRect(dc, &dis->rcItem, g_brBg);
+    HBRUSH b = CreateSolidBrush(fill);
+    int rr = theme::LoadRound() ? S(8) : 0;
+    HRGN rgn = CreateRoundRectRgn(0, 0, dis->rcItem.right + 1, dis->rcItem.bottom + 1, rr, rr);
+    SelectClipRgn(dc, rgn);
+    FillRect(dc, &dis->rcItem, b);
+    DeleteObject(b);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(rgn);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, 0, 0, dis->rcItem.right, dis->rcItem.bottom, rr, rr);
+    SelectObject(dc, oldBr);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    wchar_t label[64];
+    GetWindowTextW(dis->hwndItem, label, 64);
+    if (isRun) wcscpy_s(label, g_running ? L"停止" : L"运行");
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, textCol);
+    HGDIOBJ oldFont = SelectObject(dc, g_fontUI);
+    DrawTextW(dc, label, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, oldFont);
+    (void)backColor;
+}
+
+static void PaintToolbarBg(HDC dc, RECT rc) {
+    HBRUSH b = CreateSolidBrush(C_PANEL);
+    FillRect(dc, &rc, b);
+    DeleteObject(b);
+    HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, 0, rc.bottom - 1, NULL);
+    LineTo(dc, rc.right, rc.bottom - 1);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+// ══ 自绘菜单条（深色主题下不再出现系统白条）══════════════════
+static int MenuH() { return S(30); }
+
+struct MEntry { const wchar_t* text; int cmd; bool sep; };
+
+static const MEntry kFileItems[] = {
+    { L"新建标签",       IDM_NEW,      false },
+    { L"打开到新标签…", IDM_OPEN,     false },
+    { L"关闭当前标签",   IDM_CLOSETAB, false },
+    { L"",               0,            true  },
+    { L"保存",           IDM_SAVE,     false },
+    { L"另存为…",       IDM_SAVEAS,   false },
+    { L"",               0,            true  },
+    { L"退出",           IDM_EXIT,     false },
+};
+static const MEntry kEditItems[] = {
+    { L"撤销",     IDM_UNDO,      false },
+    { L"重做",     IDM_REDO,      false },
+    { L"",         0,             true  },
+    { L"剪切",     IDM_CUT,       false },
+    { L"复制",     IDM_COPY,      false },
+    { L"粘贴",     IDM_PASTE,     false },
+    { L"全选",     IDM_SELECTALL, false },
+    { L"",         0,             true  },
+    { L"放大字号", IDM_FONT_BIG,  false },
+    { L"缩小字号", IDM_FONT_SMALL,false },
+};
+static const MEntry kRunItems[] = {
+    { L"运行代码",   IDM_RUN,      false },
+    { L"停止运行",   IDM_STOP,     false },
+    { L"清空输出",   IDM_CLEAROUT, false },
+    { L"变量归类到开头", IDM_TIDYVARS, false },
+    { L"",           0,            true  },
+    { L"打包为 EXE…", IDM_PACK,   false },
+};
+static const MEntry kViewItems[] = {
+    { L"编辑器", IDM_PAGE_EDIT, false },
+    { L"库",     IDM_PAGE_LIB,  false },
+    { L"设置",   IDM_PAGE_SET,  false },
+};
+static const MEntry kHelpItems[] = {
+    { L"检测 Python 环境",       IDM_PYTHON,    false },
+    { L"安装 / 重装 Python…",    IDM_INSTALLPY, false },
+    { L"Python 版本管理…",       IDM_PYVER,    false },
+    { L"",                       0,             true  },
+    { L"关于",                   IDM_ABOUT,     false },
+};
+struct MTop { const wchar_t* label; const MEntry* items; int n; };
+static const MTop kTops[] = {
+    { L"文件", kFileItems, (int)(sizeof(kFileItems)/sizeof(kFileItems[0])) },
+    { L"编辑", kEditItems, (int)(sizeof(kEditItems)/sizeof(kEditItems[0])) },
+    { L"运行", kRunItems,  (int)(sizeof(kRunItems)/sizeof(kRunItems[0])) },
+    { L"视图", kViewItems, (int)(sizeof(kViewItems)/sizeof(kViewItems[0])) },
+    { L"帮助", kHelpItems, (int)(sizeof(kHelpItems)/sizeof(kHelpItems[0])) },
+};
+static RECT g_topRc[5];
+static int  g_topHot = -1;
+
+
+static void PaintMenuStrip(HDC dc, int W) {
+    RECT all = { 0, 0, W, MenuH() };
+    HBRUSH b = CreateSolidBrush(C_PANEL);
+    FillRect(dc, &all, b);
+    DeleteObject(b);
+    HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, 0, MenuH() - 1, NULL);
+    LineTo(dc, W, MenuH() - 1);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(dc, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+    int x = S(10);
+    for (int i = 0; i < 5; i++) {
+        SIZE sz = { 0, 0 };
+        GetTextExtentPoint32W(dc, kTops[i].label, (int)wcslen(kTops[i].label), &sz);
+        int w = sz.cx + S(22);
+        RECT r = { x, S(2), x + w, MenuH() - S(2) };
+        g_topRc[i] = RECT{ x, 0, x + w, MenuH() };
+        if (i == g_topHot) {
+            HBRUSH hb = CreateSolidBrush(C_PANEL_HI);
+            FillRect(dc, &r, hb);
+            DeleteObject(hb);
+        }
+        SetTextColor(dc, i == g_topHot ? C_ACCENT : C_TEXT);
+        DrawTextW(dc, kTops[i].label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        x += w + S(2);
+    }
+    SelectObject(dc, of);
+}
+
+static void PaintGutter(HDC dc, RECT rc) {
+    HBRUSH b = CreateSolidBrush(C_GUTTER);
+    FillRect(dc, &rc, b);
+    DeleteObject(b);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, rc.right - 1, 0, NULL);
+    LineTo(dc, rc.right - 1, rc.bottom);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+
+    if (!g_hEdit) return;
+
+    int firstVisible = (int)SendMessageW(g_hEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (firstVisible < 0) firstVisible = 0;
+    int totalLines = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
+    if (firstVisible >= totalLines) firstVisible = 0;
+
+    int li0 = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)firstVisible, 0);
+    int li1 = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)(firstVisible + 1), 0);
+    POINTL p0;
+    POINTL p1;
+    ZeroMemory(&p0, sizeof(p0));
+    ZeroMemory(&p1, sizeof(p1));
+
+    int lineH = 0;
+    if (li0 >= 0) {
+        SendMessageW(g_hEdit, EM_POSFROMCHAR, (WPARAM)&p0, (LPARAM)li0);
+        if (li1 > 0) {
+            SendMessageW(g_hEdit, EM_POSFROMCHAR, (WPARAM)&p1, (LPARAM)li1);
+            lineH = p1.y - p0.y;
+        }
+    }
+    if (lineH <= 0) lineH = S(18);
+
+    // 当前行：用 EM_EXGETSEL 取 32 位偏移。EM_GETSEL 的老式指针写法在长文档上
+    // 会读错位置，行号高亮就跳到别的行去
+    CHARRANGE crSel;
+    crSel.cpMin = 0;
+    crSel.cpMax = 0;
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&crSel);
+    int curLine = (int)SendMessageW(g_hEdit, EM_EXLINEFROMCHAR, 0, (LPARAM)crSel.cpMin);
+
+    SetBkMode(dc, TRANSPARENT);
+    // 行号用和正文同样的字体，字号不同会导致数字越往下越偏
+    HGDIOBJ oldFont = SelectObject(dc, g_fontEditor ? g_fontEditor : g_fontGutter);
+
+    for (int i = firstVisible; i < totalLines; i++) {
+        int li = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)i, 0);
+        if (li < 0) break;
+        POINTL pt;
+        ZeroMemory(&pt, sizeof(pt));
+        if (SendMessageW(g_hEdit, EM_POSFROMCHAR, (WPARAM)&pt, (LPARAM)li) == -1) {
+            pt.y = p0.y + (i - firstVisible) * lineH;
+        }
+        int y = pt.y;
+        if (y > rc.bottom) break;
+        if (y + lineH <= 0) continue;
+        wchar_t num[16];
+        swprintf_s(num, L"%d", i + 1);
+        RECT r;
+        r.left = 0;
+        r.right = rc.right - S(8);
+        r.top = y;
+        r.bottom = y + lineH;
+        SetTextColor(dc, (i == curLine) ? C_ACCENT : C_DIM);
+        DrawTextW(dc, num, -1, &r, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+
+    SelectObject(dc, oldFont);
+}
+
+static void LayoutPageChildren();
+
+static void LayoutAll() {
+    if (!g_hMain) return;
+    RECT rc;
+    GetClientRect(g_hMain, &rc);
+    int W = rc.right, H = rc.bottom;
+    static bool loggedOnce = false;
+    if (!loggedOnce) {
+        loggedOnce = true;
+        RECT wr;
+        GetWindowRect(g_hMain, &wr);
+        Log(L"[layout] dpi=%d client=%dx%d win=%dx%d", g_dpi, W, H,
+            wr.right - wr.left, wr.bottom - wr.top);
+    }
+
+    // 运行视图是无边框大框：菜单条整条不要，工具栏直接顶到窗口最上面
+    int menuH = g_runView ? 0 : MenuH();
+    int toolbarH = menuH + S(52);
+    int tabsH = S(38);
+    int statusH = S(28);
+    int inputH = S(30);
+    int outH = S(g_outHeight);
+    int splitH = S(7);
+    int gutterW = S(58);
+
+    if (g_hTabs) MoveWindow(g_hTabs, 0, toolbarH, W, tabsH, TRUE);
+    int editTop = toolbarH + tabsH;
+    int editBottom = H - statusH - inputH - outH - splitH;
+    if (editBottom < editTop + S(120)) editBottom = editTop + S(120);
+    int editH = editBottom - editTop;
+
+    // 工具栏按钮
+    int bh = S(32);
+    int by = menuH + (S(52) - bh) / 2;
+    int bx = S(12);
+    for (int i = 0; i < 9; i++) {
+        if (!g_hBtns[i]) continue;
+        // 运行视图只留“运行/停止”“切换回编辑”“复制日志”“复制错误日志”
+        if (g_runView && i != 2 && i != 5 && i != 7 && i != 8) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
+        // 编辑视图里不显示「切换回编辑 / 复制日志 / 复制错误日志」，只有运行视图才用得上
+        if (!g_runView && (i == 5 || i == 7 || i == 8)) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
+        if (!IsWindowVisible(g_hBtns[i])) ShowWindow(g_hBtns[i], SW_SHOW);
+        // 刚 Show 出来的按钮不会自己走 WM_DRAWITEM，必须让它重画一遍，
+        // 否则显示成品系统灰底空块（运行视图里那两个浅色方块就是这么来的）
+        InvalidateRect(g_hBtns[i], NULL, TRUE);
+        int bw = S(72);
+        if (i == 2) bw = S(78);
+        else if (i == 3) bw = S(82);
+        else if (i == 5) bw = S(104);
+        else if (i == 6) bw = S(76);
+        else if (i == 7) bw = S(88);
+        else if (i == 8) bw = S(104);
+        MoveWindow(g_hBtns[i], bx, by, bw, bh, TRUE);
+        bx += bw + S(8);
+    }
+
+    // 右上角：页面导航（编辑器 / 库 / 设置）；运行视图里整块让位给“运行/停止 + 切换回编辑”
+    {
+        int navW = S(58), navH = S(30), navGap = S(6);
+        int navY = menuH + (S(52) - navH) / 2;
+        int navRight = W - S(12);
+        for (int i = 2; i >= 0; i--) {
+            if (!g_hNav[i]) continue;
+            if (g_runView) { ShowWindow(g_hNav[i], SW_HIDE); continue; }
+            ShowWindow(g_hNav[i], SW_SHOW);
+            int x = navRight - navW;
+            MoveWindow(g_hNav[i], x, navY, navW, navH, TRUE);
+            navRight = x - navGap;
+        }
+    }
+
+    // 运行视图：上半日志，下半输入行（代码在后台跑，不显示编辑区）
+    if (g_runView) {
+        if (g_hCmp) ShowWindow(g_hCmp, SW_HIDE);
+        if (g_hTabs) ShowWindow(g_hTabs, SW_HIDE);
+        if (g_hGutter) ShowWindow(g_hGutter, SW_HIDE);
+        if (g_hEdit) ShowWindow(g_hEdit, SW_HIDE);
+        if (g_hSplit) ShowWindow(g_hSplit, SW_HIDE);
+        int inH = S(36);
+        int top = toolbarH + S(6);
+        int outBottom = H - statusH - inH - S(6);
+        if (outBottom < top + S(80)) outBottom = top + S(80);
+        if (g_hOut) {
+            ShowWindow(g_hOut, SW_SHOW);
+            MoveWindow(g_hOut, 0, top, W, outBottom - top, TRUE);
+        }
+        if (g_hInput) {
+            ShowWindow(g_hInput, SW_SHOW);
+            MoveWindow(g_hInput, 0, outBottom + S(6), W, inH, TRUE);
+        }
+        if (g_hStatus) MoveWindow(g_hStatus, 0, H - statusH, W, statusH, TRUE);
+        InvalidateRect(g_hMain, NULL, FALSE);
+        return;
+    }
+    if (g_hTabs) ShowWindow(g_hTabs, SW_SHOW);
+    if (g_hGutter) ShowWindow(g_hGutter, SW_SHOW);
+    if (g_hEdit) ShowWindow(g_hEdit, SW_SHOW);
+    if (g_hSplit) ShowWindow(g_hSplit, SW_SHOW);
+
+    if (g_page != 0) {
+        if (g_hCmp) ShowWindow(g_hCmp, SW_HIDE);
+        int top = toolbarH + S(10);
+        int bot = H - statusH - S(6);
+        if (bot < top + S(120)) bot = top + S(120);
+        HWND pages[3] = {g_hPgHome, g_hPgLib, g_hPgSet};
+        for (int i = 0; i < 3; i++)
+            if (pages[i]) MoveWindow(pages[i], 0, top, W, bot - top, TRUE);
+        LayoutPageChildren();
+        InvalidateRect(g_hMain, NULL, FALSE);
+        return;
+    }
+
+    if (g_hCmp) {
+        // 补全面板现在是浮在光标下面的小窗，不再挤占右侧一整条
+        if (g_cmpOpen) {
+            ShowWindow(g_hCmp, SW_SHOW);
+            CmpReposition();
+            SetWindowPos(g_hCmp, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            InvalidateRect(g_hCmp, NULL, TRUE);
+        } else {
+            ShowWindow(g_hCmp, SW_HIDE);
+        }
+    }
+    MoveWindow(g_hGutter, 0, editTop, gutterW, editH, TRUE);
+    MoveWindow(g_hEdit, gutterW, editTop, W - gutterW, editH, TRUE);
+    MoveWindow(g_hSplit, 0, editBottom, W, splitH, TRUE);
+    MoveWindow(g_hOut, 0, editBottom + splitH, W, outH, TRUE);
+    MoveWindow(g_hInput, 0, editBottom + splitH + outH, W, inputH, TRUE);
+    MoveWindow(g_hStatus, 0, H - statusH, W, statusH, TRUE);
+
+    InvalidateRect(g_hMain, NULL, FALSE);
+}
+
+// ================= 页面：首页 / 库 / 设置 =================
+static void LayoutPageChildren();
+static void HandlePageCommand(int id);
+static std::wstring GetWindowTextStr(HWND h);
+static void ApplyEditTheme(HWND hEdit, bool output);
+static LRESULT CALLBACK BtnSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                   UINT_PTR idSubclass, DWORD_PTR refData);
+
+static HFONT PageBigFont() {
+    static HFONT f = NULL;
+    if (!f) f = MakeFont(20, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    return f;
+}
+static HFONT PageTitleFont() {
+    static HFONT f = NULL;
+    if (!f) f = MakeFont(14, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    return f;
+}
+static HFONT PageMonoFont() {
+    static HFONT f = NULL;
+    if (!f) f = MakeFont(10, FW_NORMAL, L"Consolas");
+    return f;
+}
+
+static std::wstring AppDirPath() {
+    wchar_t exe[MAX_PATH * 2] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH * 2);
+    std::wstring p = exe;
+    size_t pos = p.find_last_of(L'\\');
+    if (pos != std::wstring::npos) p = p.substr(0, pos);
+    return p;
+}
+
+static std::wstring LogFolderPath() {
+    if (!g_logPath.empty()) {
+        std::wstring p = g_logPath;
+        size_t pos = p.find_last_of(L'\\');
+        if (pos != std::wstring::npos) return p.substr(0, pos);
+    }
+    return ResolveLogDir();
+}
+
+static void LaunchTool(const wchar_t* exeName) {
+    std::wstring dir = AppDirPath();
+    std::wstring path = dir + L"\\" + exeName;
+    if (!PathFileExistsW(path.c_str())) {
+        std::wstring msg = std::wstring(L"没找到组件：") + exeName +
+                           L"\n\n它应该和 PyEditor.exe 装在一起（重新跑一遍安装包即可）。";
+        MessageBoxW(g_hMain, msg.c_str(), L"组件缺失", MB_ICONWARNING);
+        return;
+    }
+    // 把本程序版本号甩给设置程序：它自己会跟自己的资源版本核对，
+    // 不一致就当场提示“组件版本对不上，重装一遍”，省得用户看到老版设置还以为没更新
+    std::wstring arg = std::wstring(L"/ver ") + APP_VERSION;
+    ShellExecuteW(NULL, L"open", path.c_str(), arg.c_str(), dir.c_str(), SW_SHOWNORMAL);
+}
+
+static void OpenFolderPath(const std::wstring& dir) {
+    if (dir.empty()) return;
+    ShellExecuteW(NULL, L"open", dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
+}
+
+static LRESULT CALLBACK PyPageProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetBkColor(dc, C_BG);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, C_TEXT);
+        return (LRESULT)g_brBg;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_EDIT_BG);
+        if (!g_brEditPage) g_brEditPage = CreateSolidBrush(C_EDIT_BG);
+        return (LRESULT)g_brEditPage;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
+        if (dis->CtlID >= ID_PAGE_FIRST && dis->CtlID <= ID_PAGE_LAST) {
+            DrawToolbarButton(dis);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        int code = HIWORD(wParam);
+        if (code == BN_CLICKED || code == 0) HandlePageCommand(id);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static HWND MakePageButton(HWND parent, const wchar_t* text, int id) {
+    HWND b = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                             0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, g_hInst, NULL);
+    SendMessageW(b, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    SetWindowSubclass(b, BtnSubProc, (UINT_PTR)id, 0);
+    return b;
+}
+
+static HWND MakePageText(HWND parent, const wchar_t* text, bool title, bool mono) {
+    HWND s = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                             0, 0, 10, 10, parent, NULL, g_hInst, NULL);
+    HFONT f = title ? PageTitleFont() : (mono ? PageMonoFont() : g_fontUI);
+    SendMessageW(s, WM_SETFONT, (WPARAM)f, TRUE);
+    return s;
+}
+
+static void CreatePages(HWND hWnd) {
+    // 首页 / 库 / 设置 都拆成独立 exe 了，主程序不再创建这些页面
+    (void)hWnd;
+    return;
+
+    g_hPgHome = CreateWindowExW(0, L"PyPage", L"", WS_CHILD | WS_CLIPCHILDREN,
+                                0, 0, 10, 10, hWnd, (HMENU)ID_PAGE_HOME, g_hInst, NULL);
+    g_hPgLib = CreateWindowExW(0, L"PyPage", L"", WS_CHILD | WS_CLIPCHILDREN,
+                               0, 0, 10, 10, hWnd, (HMENU)ID_PAGE_LIB, g_hInst, NULL);
+    g_hPgSet = CreateWindowExW(0, L"PyPage", L"", WS_CHILD | WS_CLIPCHILDREN,
+                               0, 0, 10, 10, hWnd, (HMENU)ID_PAGE_SET, g_hInst, NULL);
+
+    // 首页
+    if (g_hPgHome) {
+        g_hHomeTitle = MakePageText(g_hPgHome, L"Python 编辑器", true, false);
+        SendMessageW(g_hHomeTitle, WM_SETFONT, (WPARAM)PageBigFont(), TRUE);
+        g_hHomeSub = MakePageText(g_hPgHome, L"", false, false);
+        g_hHomeDesc = MakePageText(g_hPgHome,
+            L"纯 C++ 写的原生 Win32 编辑器：多标签、实时语法高亮、行号、一键运行、PyInstaller 打包。\r\n"
+            L"不需要浏览器，也不依赖任何运行时，只用系统自带的 RichEdit 组件。", false, false);
+        g_hHomeEnv = MakePageText(g_hPgHome, L"", false, true);
+        g_hHomeBtns[0] = MakePageButton(g_hPgHome, L"新建文件", ID_HOME_NEW);
+        g_hHomeBtns[1] = MakePageButton(g_hPgHome, L"打开文件", ID_HOME_OPEN);
+        g_hHomeBtns[2] = MakePageButton(g_hPgHome, L"打包成 EXE", ID_HOME_PACK);
+        g_hHomeBtns[3] = MakePageButton(g_hPgHome, L"检测 Python", ID_HOME_PY);
+    }
+
+    // 库
+    if (g_hPgLib) {
+        g_hLibHint = MakePageText(g_hPgLib, L"已安装的库（来自当前 Python 的 pip list）", true, false);
+        g_hLibList = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
+            0, 0, 10, 10, g_hPgLib, (HMENU)ID_LIB_LIST, g_hInst, NULL);
+        ApplyEditTheme(g_hLibList, true);
+        g_hLibName = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            0, 0, 10, 10, g_hPgLib, (HMENU)ID_LIB_NAME, g_hInst, NULL);
+        SendMessageW(g_hLibName, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(g_hLibName, EM_SETCUEBANNER, TRUE, (LPARAM)L"输入要安装的库名，例如 requests");
+        g_hLibBtns[0] = MakePageButton(g_hPgLib, L"安装", ID_LIB_INSTALL);
+        g_hLibBtns[1] = MakePageButton(g_hPgLib, L"刷新", ID_LIB_REFRESH);
+    }
+
+    // 设置
+    if (g_hPgSet) {
+        g_hSetInfo = MakePageText(g_hPgSet, L"", true, false);
+        g_hSetBtns[0] = MakePageButton(g_hPgSet, L"重新检测 Python", ID_SET_DETECT);
+        g_hSetBtns[1] = MakePageButton(g_hPgSet, L"安装 / 重装 Python", ID_SET_PY);
+        g_hSetBtns[2] = MakePageButton(g_hPgSet, L"打开程序目录", ID_SET_OPENAPP);
+        g_hSetBtns[3] = MakePageButton(g_hPgSet, L"打开日志目录", ID_SET_OPENLOG);
+        g_hSetBtns[4] = MakePageButton(g_hPgSet, L"字号 +", ID_SET_BIG);
+        g_hSetBtns[5] = MakePageButton(g_hPgSet, L"字号 -", ID_SET_SMALL);
+        g_hSetBtns[6] = MakePageButton(g_hPgSet, L"默认打开方式：编辑", ID_SET_MODE);
+    }
+}
+
+static void LayoutPageChildren() {
+    RECT prc;
+    int W = 0, H = 0;
+    HWND cur = (g_page == 1) ? g_hPgHome : (g_page == 2) ? g_hPgLib : g_hPgSet;
+    if (cur) {
+        GetClientRect(cur, &prc);
+        W = prc.right;
+        H = prc.bottom;
+    }
+    int pad = S(36);
+    int bh = S(34);
+
+    if (g_page == 1 && g_hPgHome) {
+        int wide = W - pad * 2;
+        MoveWindow(g_hHomeTitle, pad, S(22), wide, S(38), TRUE);
+        MoveWindow(g_hHomeSub, pad, S(64), wide, S(22), TRUE);
+        MoveWindow(g_hHomeDesc, pad, S(104), wide, S(56), TRUE);
+        MoveWindow(g_hHomeEnv, pad, S(172), wide, S(52), TRUE);
+        int y = S(238);
+        int bw = S(128), gap = S(10);
+        int total = bw * 4 + gap * 3;
+        if (total > wide) { bw = (wide - gap * 3) / 4; total = bw * 4 + gap * 3; }
+        int x = pad;
+        for (int i = 0; i < 4; i++) {
+            if (g_hHomeBtns[i]) MoveWindow(g_hHomeBtns[i], x, y, bw, bh, TRUE);
+            x += bw + gap;
+        }
+        return;
+    }
+
+    if (g_page == 2 && g_hPgLib) {
+        int wide = W - pad * 2;
+        MoveWindow(g_hLibHint, pad, S(16), wide, S(26), TRUE);
+        int bottomRow = H - S(14) - bh;
+        int listTop = S(48);
+        int listH = bottomRow - S(10) - listTop;
+        if (listH < S(80)) listH = S(80);
+        if (g_hLibList) MoveWindow(g_hLibList, pad, listTop, wide, listH, TRUE);
+        int inputW = wide - S(100) * 2 - S(20) - S(8);
+        if (inputW < S(120)) inputW = wide - S(220);
+        if (g_hLibName) MoveWindow(g_hLibName, pad, bottomRow, inputW, bh, TRUE);
+        int bx = pad + inputW + S(8);
+        if (g_hLibBtns[0]) MoveWindow(g_hLibBtns[0], bx, bottomRow, S(96), bh, TRUE);
+        if (g_hLibBtns[1]) MoveWindow(g_hLibBtns[1], bx + S(104), bottomRow, S(96), bh, TRUE);
+        return;
+    }
+
+    if (g_page == 3 && g_hPgSet) {
+        int wide = W - pad * 2;
+        MoveWindow(g_hSetInfo, pad, S(16), wide, S(150), TRUE);
+        int y = S(180);
+        int bw = S(150), gap = S(10);
+        for (int i = 0; i < 4; i++) {
+            if (g_hSetBtns[i]) MoveWindow(g_hSetBtns[i], pad + (i % 2) * (bw + gap), y + (i / 2) * (bh + S(10)), bw, bh, TRUE);
+        }
+        int y2 = y + (bh + S(10)) * 2 + S(6);
+        for (int i = 4; i < 6; i++) {
+            if (g_hSetBtns[i]) MoveWindow(g_hSetBtns[i], pad + (i - 4) * (S(96) + gap), y2, S(96), bh, TRUE);
+        }
+        int y3 = y2 + bh + S(10);
+        if (g_hSetBtns[6]) MoveWindow(g_hSetBtns[6], pad, y3, S(202), bh, TRUE);
+        (void)wide;
+        return;
+    }
+}
+
+static void RefreshHomeInfo() {
+    if (g_hHomeSub) {
+        std::wstring s = std::wstring(APP_VERSION_LABEL) + L"　·　单 EXE，零依赖运行时";
+        SetWindowTextW(g_hHomeSub, s.c_str());
+    }
+    if (g_hHomeEnv) {
+        std::wstring s;
+        if (g_pythonPath.empty()) {
+            s = L"Python：未检测到\r\n（点“检测 Python”或在「设置」里安装 Python）";
+        } else {
+            s = L"Python：" + g_pythonVer + L"\r\n" + g_pythonPath;
+        }
+        SetWindowTextW(g_hHomeEnv, s.c_str());
+    }
+}
+
+static void RefreshSetInfo() {
+    if (!g_hSetInfo) return;
+    std::wstring s;
+    s += L"版本：" + std::wstring(APP_VERSION_LABEL) + L"\r\n";
+    if (g_pythonPath.empty()) s += L"Python：未检测到\r\n";
+    else s += L"Python：" + g_pythonVer + L"\r\n解释器：" + g_pythonPath + L"\r\n";
+    s += L"安装目录：" + AppDirPath() + L"\r\n";
+    s += L"日志目录：" + LogFolderPath() + L"\r\n";
+    s += L"当前字号：" + std::to_wstring(g_fontPt) + L" pt\r\n";
+    s += L"默认打开方式：" + std::wstring(g_openModeRun ? L"直接运行（上半日志 / 下半输入）" : L"编辑代码");
+    SetWindowTextW(g_hSetInfo, s.c_str());
+    if (g_hSetBtns[6]) SetWindowTextW(g_hSetBtns[6], g_openModeRun ? L"默认打开方式：运行" : L"默认打开方式：编辑");
+}
+
+// ---- 库列表 / 安装（后台线程跑 pip） ----
+static void LibPostText(const std::wstring& s) {
+    if (!g_hMain) return;
+    PostMessageW(g_hMain, WM_APP_LIBTEXT, 0, (LPARAM)new std::wstring(s));
+}
+
+static DWORD WINAPI LibThreadProc(LPVOID) {
+    std::wstring out;
+    if (g_pythonPath.empty()) {
+        LibPostText(L"未检测到 Python，无法读取库列表。\r\n请先在「设置」里安装或检测 Python。\r\n");
+    } else {
+        std::wstring cmd;
+        if (g_libMore == 2) {
+            cmd = L"\"" + g_pythonPath + L"\" -m pip install " + g_libPending + L" --disable-pip-version-check";
+        } else {
+            cmd = L"\"" + g_pythonPath + L"\" -m pip list --disable-pip-version-check";
+        }
+        std::wstring res;
+        if (!CaptureCmd(cmd, res)) res = L"（命令执行失败，请检查 Python 与 pip 是否可用）\r\n";
+        LibPostText(res);
+    }
+    PostMessageW(g_hMain, WM_APP_LIBDONE, (WPARAM)((g_libMore == 2) ? 1 : 0), 0);
+    return 0;
+}
+
+static void RefreshLibList() {
+    if (!g_hLibList) return;
+    if (InterlockedExchange(&g_libBusy, 1) != 0) return;
+    g_libMore = 1;
+    g_libPending.clear();
+    SetWindowTextW(g_hLibList, L"正在读取已安装的库…\r\n");
+    CreateThread(NULL, 0, LibThreadProc, NULL, 0, NULL);
+}
+
+static void LibInstallNow() {
+    if (InterlockedCompareExchange(&g_libBusy, 0, 0) != 0) return;
+    if (g_pythonPath.empty()) {
+        MessageBoxW(g_hMain, L"未检测到 Python，无法安装库。\n请先在「设置」里安装或重新检测 Python。",
+                    L"无法安装", MB_ICONWARNING);
+        return;
+    }
+    wchar_t name[128] = L"";
+    GetWindowTextW(g_hLibName, name, 128);
+    std::wstring s = name;
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+    if (s.empty()) {
+        MessageBoxW(g_hMain, L"请先在输入框里填要安装的库名，例如 requests。", L"提示", MB_ICONINFORMATION);
+        return;
+    }
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        bool ok = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                  c == L'-' || c == L'_' || c == L'.' || c == L'=';
+        if (!ok) {
+            MessageBoxW(g_hMain, L"库名只能包含字母、数字和 - _ . = 这些符号。", L"库名不合法", MB_ICONWARNING);
+            return;
+        }
+    }
+    if (InterlockedExchange(&g_libBusy, 1) != 0) return;
+    g_libMore = 2;
+    g_libPending = s;
+    std::wstring note = L"\r\n> pip install " + s + L"\r\n";
+    std::wstring all = GetWindowTextStr(g_hLibList) + note;
+    SetWindowTextW(g_hLibList, all.c_str());
+    CreateThread(NULL, 0, LibThreadProc, NULL, 0, NULL);
+}
+
+// 取控件文本的小工具
+static std::wstring GetWindowTextStr(HWND h) {
+    if (!h) return std::wstring();
+    int n = (int)SendMessageW(h, WM_GETTEXTLENGTH, 0, 0);
+    std::wstring s;
+    s.resize(n + 1);
+    GetWindowTextW(h, (wchar_t*)s.data(), n + 1);
+    s.resize(n);
+    return s;
+}
+
+static void ShowPage(int p) {
+    if (p == 1) p = 0;
+    if (p == 2) { LaunchTool(L"PyLibMgr.exe"); return; }
+    if (p == 3) { LaunchTool(L"PySettings.exe"); return; }
+    if (p < 0 || p > 3) p = 0;
+    g_page = p;
+    Log(L"[page] switch -> %d", p);
+    bool edit = (p == 0) && !g_runView;
+    HWND eds[] = {g_hTabs, g_hGutter, g_hEdit, g_hSplit, g_hOut};
+    for (int i = 0; i < 5; i++)
+        if (eds[i]) ShowWindow(eds[i], edit ? SW_SHOW : SW_HIDE);
+    if (g_hInput) ShowWindow(g_hInput, (edit && g_running) ? SW_SHOW : SW_HIDE);
+    if (g_hPgHome) ShowWindow(g_hPgHome, (p == 1) ? SW_SHOW : SW_HIDE);
+    if (g_hPgLib) ShowWindow(g_hPgLib, (p == 2) ? SW_SHOW : SW_HIDE);
+    if (g_hPgSet) ShowWindow(g_hPgSet, (p == 3) ? SW_SHOW : SW_HIDE);
+
+    for (int i = 0; i < 3; i++)
+        if (g_hNav[i]) InvalidateRect(g_hNav[i], NULL, TRUE);
+
+    LayoutAll();
+    if (p == 1) RefreshHomeInfo();
+    if (p == 3) RefreshSetInfo();
+    if (p == 2) {
+        if (!g_libLoaded) RefreshLibList();
+    }
+    if (edit) SetFocus(g_hEdit);
+}
+
+// ---------------- 编辑框子类化：让行号栏跟着滚 ----------------
+static void GutterFollowScroll(HWND hEdit, bool force) {
+    static int lastFirst = -1;
+    int first = (int)SendMessageW(hEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (!force && first == lastFirst) return;
+    lastFirst = first;
+    if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+}
+
+static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // 代码补全：Ctrl+空格 展开/收起，ESC 收起（键盘触发也必须手动挑一行才会插入）
+    if (msg == WM_CHAR && g_cmpSkipSpace) {
+        g_cmpSkipSpace = false;
+        if (wParam == L' ') return 0;   // TranslateMessage 已经排好一个空格，这里拦掉
+    }
+    if (msg == WM_KEYDOWN) {
+        // 补全面板开着时按 F5：先收起面板，再让 F5 正常去跑程序
+        if (wParam == VK_F5 && g_cmpOpen) {
+            CmpSetOpen(false);
+        }
+        if (wParam == VK_SPACE && (GetKeyState(VK_CONTROL) & 0x8000) && g_cmpEnabled) {
+            g_cmpSkipSpace = true;
+            CmpSetOpen(!g_cmpOpen);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE && g_cmpOpen) {
+            CmpSetOpen(false);
+            SetFocus(g_hEdit);
+            return 0;
+        }
+        if (g_cmpOpen) {
+            // Tab 在面板开着时用来往下挑，不再当缩进用（要缩进先 Esc 收面板）
+            if (wParam == VK_TAB && g_cmpCount > 0) {
+                CmpMoveSel((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
+                return 0;
+            }
+            if (wParam == VK_RETURN || wParam == VK_TAB) {
+                // 面板自动弹出时用户没动过上下键：回车就按普通换行，不能硬插候选
+                if (g_cmpUserNav && g_cmpCount > 0) { CmpInsertSelected(); CmpSetOpen(false); return 0; }
+                CmpSetOpen(false);
+                // 不拦回车/Tab，交给 RichEdit 正常换行
+            } else if (wParam == VK_UP)   { CmpMoveSel(-1); return 0; }
+            else if (wParam == VK_DOWN) { CmpMoveSel(1);  return 0; }
+        }
+    }
+    // 编辑区右键菜单：只放编辑动作，不要混进"保存/另存为"这类文件菜单
+    if (msg == WM_CONTEXTMENU && (HWND)wParam == hWnd) {
+        HMENU m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, 1, L"剪切\tCtrl+X");
+        AppendMenuW(m, MF_STRING, 2, L"复制\tCtrl+C");
+        AppendMenuW(m, MF_STRING, 3, L"粘贴\tCtrl+V");
+        AppendMenuW(m, MF_STRING, 4, L"删除\tDel");
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(m, MF_STRING, 5, L"全选\tCtrl+A");
+        POINT pt; GetCursorPos(&pt);
+        SetForegroundWindow(g_hMain);
+        int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hMain, NULL);
+        DestroyMenu(m);
+        if (cmd == 1) SendMessageW(hWnd, WM_CUT, 0, 0);
+        else if (cmd == 2) SendMessageW(hWnd, WM_COPY, 0, 0);
+        else if (cmd == 3) SendMessageW(hWnd, WM_PASTE, 0, 0);
+        else if (cmd == 4) SendMessageW(hWnd, WM_CLEAR, 0, 0);
+        else if (cmd == 5) SendMessageW(hWnd, EM_SETSEL, 0, -1);
+        PostMessageW(g_hMain, WM_NULL, 0, 0);
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN && g_cmpOpen) CmpSetOpen(false);   // 点编辑区就收面板
+    LRESULT r = CallWindowProcW(g_oldEditProc, hWnd, msg, wParam, lParam);
+    switch (msg) {
+    case WM_VSCROLL:
+    case WM_MOUSEWHEEL:
+        // 日志区滚动会留下上一帧的残影：滚完强制整块重画一次（只输出区这么做，编辑区打字不能这么刷）
+        if (hWnd == g_hOut) {
+            InvalidateRect(hWnd, NULL, TRUE);
+            UpdateWindow(hWnd);
+        }
+        GutterFollowScroll(hWnd, false);
+        break;
+    case WM_PAINT:
+        // 滚动时每帧都会走这里；只有可视首行变了才刷行号栏，否则长文件一滑就卡
+        GutterFollowScroll(hWnd, false);
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_KEYDOWN:
+    case WM_CHAR:
+    case WM_LBUTTONUP:
+        GutterFollowScroll(hWnd, true);
+        break;
+    default:
+        break;
+    }
+    if (msg == WM_KEYUP || msg == WM_LBUTTONUP || msg == WM_CHAR)
+        UpdateStatus();
+    // 打字自动弹补全：面板没开、刚敲了一个字母/数字/下划线，就按当前词弹出候选（只弹不插）
+    if (msg == WM_KILLFOCUS && g_cmpOpen) {
+        // 焦点跑出编辑框（点工具栏、点输出区、切窗口）就把面板收起来；
+        // 但点在面板自己身上不算，否则点候选会先被关掉
+        HWND to = (HWND)wParam;
+        POINT cur;
+        GetCursorPos(&cur);
+        RECT pr = {0, 0, 0, 0};
+        if (g_hCmp) GetWindowRect(g_hCmp, &pr);
+        bool onPanel = g_hCmp && PtInRect(&pr, cur);
+        if (to != g_hCmp && !onPanel) CmpSetOpen(false);
+    }
+    if (msg == WM_CHAR && !g_cmpOpen && g_cmpEnabled &&
+        (iswalnum((wint_t)wParam) || wParam == L'_'))
+        CmpSetOpen(true);
+    // 面板开着的时候，边打字边筛；删字也重新筛
+    if (g_cmpOpen && (msg == WM_CHAR || msg == WM_KEYDOWN) &&
+        (msg == WM_CHAR || wParam == VK_BACK || wParam == VK_DELETE))
+        CmpRefresh();
+    return r;
+}
+
+static void ApplyEditTheme(HWND hEdit, bool output) {
+    CHARRANGE selSave; POINTL scrollSave;
+    ZeroMemory(&selSave, sizeof(selSave));
+    ZeroMemory(&scrollSave, sizeof(scrollSave));
+    SendMessageW(hEdit, EM_EXGETSEL, 0, (LPARAM)&selSave);
+    SendMessageW(hEdit, EM_GETSCROLLPOS, 0, (LPARAM)&scrollSave);
+    theme::ApplyDarkTitle(hEdit, !theme::EffectiveLight(theme::LoadMode()));
+    SendMessageW(hEdit, EM_SETBKGNDCOLOR, 0, output ? C_OUT_BG : C_EDIT_BG);
+    SendMessageW(hEdit, EM_SETTARGETDEVICE, 0, 0);  // 关闭自动换行
+
+    CHARFORMAT2W cf;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR;
+    wcsncpy_s(cf.szFaceName, L"Consolas", _TRUNCATE);
+    cf.yHeight = output ? (LONG)(9 * 20) : (LONG)(g_fontPt * 20);
+    cf.crTextColor = output ? C_OUT_TEXT : C_TEXT;
+    SendMessageW(hEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+    // 输出区也必须压默认格式：否则后续 EM_REPLACESEL 追加的日志会回到黑字
+    if (output) {
+        CHARRANGE zero;
+        zero.cpMin = 0;
+        zero.cpMax = 0;
+        SendMessageW(hEdit, EM_EXSETSEL, 0, (LPARAM)&zero);
+        SendMessageW(hEdit, EM_SETCHARFORMAT, SCF_SELECTION | SCF_DEFAULT, (LPARAM)&cf);
+        // 输出区若已有内容，SCF_ALL 之后光标回到末尾
+        long len = (long)SendMessageW(hEdit, WM_GETTEXTLENGTH, 0, 0);
+        CHARRANGE end;
+        end.cpMin = len;
+        end.cpMax = len;
+        SendMessageW(hEdit, EM_EXSETSEL, 0, (LPARAM)&end);
+    }
+
+    if (!output) {
+        // 让后续输入的字符也使用这套字体/颜色
+        CHARRANGE zero;
+        zero.cpMin = 0;
+        zero.cpMax = 0;
+        SendMessageW(hEdit, EM_EXSETSEL, 0, (LPARAM)&zero);
+        SendMessageW(hEdit, EM_SETCHARFORMAT, SCF_SELECTION | SCF_DEFAULT, (LPARAM)&cf);
+        ApplyBaseFormat();
+    }
+    // 主题/字号重设后把原来的光标位置和滚动位置还回去
+    SendMessageW(hEdit, EM_EXSETSEL, 0, (LPARAM)&selSave);
+    SendMessageW(hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
+}
+
+// 字号变了：重建编辑器等宽字体，并回写到编辑区/日志区
+static void RefreshEditorFont() {
+    if (g_fontEditor) { DeleteObject(g_fontEditor); g_fontEditor = NULL; }
+    g_fontEditor = MakeFont(g_fontPt, FW_NORMAL, L"Consolas");
+    if (g_hEdit) {
+        SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_fontEditor, TRUE);
+        ApplyEditTheme(g_hEdit, false);
+        // Tab 停靠位按 4 个字符宽算：RichEdit 默认是 8 格，写 Python 时按一下 Tab
+        // 直接飞出老远，缩进根本对不齐
+        // 16 dialog units = 4 个字符宽；这个单位本身跟字体走，别再乘 DPI 倍率
+        DWORD tabStops[1] = { 16 };
+        SendMessageW(g_hEdit, EM_SETTABSTOPS, 1, (LPARAM)tabStops);
+    }
+    if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+}
+
+// ---------------- prefs 热重载：设置里改主题/字号，编辑器不用重启 ----------------
+
+static bool ReadPrefsStamp(FILETIME& out) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(PrefsPath().c_str(), GetFileExInfoStandard, &fad)) return false;
+    out = fad.ftLastWriteTime;
+    return true;
+}
+
+static bool SameStamp(const FILETIME& a, const FILETIME& b) {
+    return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
+}
+
+// 按新的 prefs 重算配色并重画整个窗口（画刷、画笔、RichEdit 背景都要重建）
+static void ApplyMenuTheme(HMENU root);
+
+static void ReloadPrefsAndTheme() {
+    int oldFontPt = g_fontPt;
+    LoadPrefs();
+    ApplyThemeColors();
+
+    HBRUSH nb = CreateSolidBrush(C_BG);
+    HBRUSH ob = g_brBg;
+    g_brBg = nb;
+    if (g_hMain) SetClassLongPtrW(g_hMain, GCLP_HBRBACKGROUND, (LONG_PTR)nb);
+    if (ob) DeleteObject(ob);
+
+    if (g_penBorder) { DeleteObject(g_penBorder); g_penBorder = CreatePen(PS_SOLID, 1, C_BORDER); }
+    if (g_brEditMain) { DeleteObject(g_brEditMain); g_brEditMain = NULL; }
+    if (g_brEditPage) { DeleteObject(g_brEditPage); g_brEditPage = NULL; }
+    if (g_brPromptBg) { DeleteObject(g_brPromptBg); g_brPromptBg = NULL; }
+    if (g_brPromptEdit) { DeleteObject(g_brPromptEdit); g_brPromptEdit = NULL; }
+
+    if (oldFontPt != g_fontPt) RefreshEditorFont();
+    if (g_hEdit) ApplyEditTheme(g_hEdit, false);
+    if (g_hOut)  ApplyEditTheme(g_hOut, true);
+    if (g_hLibList) ApplyEditTheme(g_hLibList, true);
+
+    theme::ApplyDarkTitle(g_hMain, !theme::EffectiveLight(theme::LoadMode()));
+    if (g_hMenu) ApplyMenuTheme(g_hMenu);
+    Highlight();
+    UpdateStatus();
+    InvalidateRect(g_hMain, NULL, TRUE);
+    for (int i = 0; i < 9; i++) if (g_hBtns[i]) InvalidateRect(g_hBtns[i], NULL, TRUE);
+    for (int i = 0; i < 3; i++) if (g_hNav[i]) InvalidateRect(g_hNav[i], NULL, TRUE);
+    if (g_hTabs) InvalidateRect(g_hTabs, NULL, TRUE);
+    if (g_hGutter) InvalidateRect(g_hGutter, NULL, TRUE);
+    if (g_hStatus) InvalidateRect(g_hStatus, NULL, TRUE);
+    if (g_hPgLib) InvalidateRect(g_hPgLib, NULL, TRUE);
+    if (g_hPgSet) InvalidateRect(g_hPgSet, NULL, TRUE);
+    RedrawWindow(g_hMain, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+// ---------------- 菜单 / 快捷键 ----------------
+// ══ 自绘菜单项（深色下不再出现白菜单）═══════════════════════
+static std::vector<std::wstring*> g_menuPool;
+static HBRUSH g_menuBr = NULL;
+static int g_menuItemW = 0;
+
+static std::wstring* MenuStr(const wchar_t* t) {
+    std::wstring* p = new std::wstring(t ? t : L"");
+    g_menuPool.push_back(p);
+    return p;
+}
+static void AddMenuStr(HMENU m, UINT id, const wchar_t* text) {
+    AppendMenuW(m, MF_OWNERDRAW, id, (LPCWSTR)MenuStr(text));
+}
+static void AddMenuSep(HMENU m) {
+    AppendMenuW(m, MF_OWNERDRAW, 0, (LPCWSTR)MenuStr(L""));
+}
+static void ApplyMenuTheme(HMENU root) {
+    if (!root) return;
+    // 先建新的、设上去，再删旧的：反过来的话菜单会有一瞬间拿着已经销毁的画刷
+    HBRUSH nb = CreateSolidBrush(C_PANEL);
+    MENUINFO mi = { 0 };
+    mi.cbSize = sizeof(mi);
+    mi.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
+    mi.hbrBack = nb;
+    SetMenuInfo(root, &mi);
+    if (g_menuBr) DeleteObject(g_menuBr);
+    g_menuBr = nb;
+}
+static void DrawMenuItem(DRAWITEMSTRUCT* di) {
+    HDC dc = di->hDC;
+    RECT r = di->rcItem;
+    const wchar_t* t = di->itemData ? ((const std::wstring*)di->itemData)->c_str() : NULL;
+    bool sep = (!t || !*t);
+    bool sel = (di->itemState & ODS_SELECTED) != 0;
+    HBRUSH bg = CreateSolidBrush(sep ? C_PANEL : (sel ? C_PANEL_HI : C_PANEL));
+    FillRect(dc, &r, bg);
+    DeleteObject(bg);
+    if (sep) {
+        HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+        HGDIOBJ op = SelectObject(dc, pen);
+        int y = (r.top + r.bottom) / 2;
+        MoveToEx(dc, r.left + S(10), y, NULL);
+        LineTo(dc, r.right - S(10), y);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        return;
+    }
+    std::wstring full = t;
+    std::wstring label = full, acc;
+    size_t tab = full.find(L'\t');
+    if (tab != std::wstring::npos) { label = full.substr(0, tab); acc = full.substr(tab + 1); }
+
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(dc, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+    SetTextColor(dc, sel ? C_ACCENT : C_TEXT);
+    RECT lr = r; lr.left += S(14);
+    if (!acc.empty()) lr.right -= S(80);
+    DrawTextW(dc, label.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (!acc.empty()) {
+        SetTextColor(dc, C_DIM);
+        RECT ar = r; ar.right -= S(12);
+        DrawTextW(dc, acc.c_str(), -1, &ar, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    SelectObject(dc, of);
+}
+
+static HMENU BuildMenu() {
+    HMENU hMain = CreateMenu();
+
+    HMENU hFile = CreatePopupMenu();
+    AddMenuStr(hFile, IDM_NEW, L"新建标签\tCtrl+N");
+    AddMenuStr(hFile, IDM_OPEN, L"打开到新标签...\tCtrl+O");
+    AddMenuStr(hFile, IDM_CLOSETAB, L"关闭当前标签\tCtrl+W");
+    AddMenuSep(hFile);
+    AddMenuStr(hFile, IDM_SAVE, L"保存\tCtrl+S");
+    AddMenuStr(hFile, IDM_SAVEAS, L"另存为...\tCtrl+Shift+S");
+    AddMenuSep(hFile);
+    AddMenuStr(hFile, IDM_ENCTOGGLE, L"加密文档 / 解密文档...");
+    AddMenuSep(hFile);
+    AddMenuStr(hFile, IDM_EXIT, L"退出\tAlt+F4");
+    AppendMenuW(hMain, MF_POPUP, (UINT_PTR)hFile, L"文件");
+
+    HMENU hEdit = CreatePopupMenu();
+    AddMenuStr(hEdit, IDM_UNDO, L"撤销\tCtrl+Z");
+    AddMenuStr(hEdit, IDM_REDO, L"重做\tCtrl+Y");
+    AddMenuSep(hEdit);
+    AddMenuStr(hEdit, IDM_CUT, L"剪切\tCtrl+X");
+    AddMenuStr(hEdit, IDM_COPY, L"复制\tCtrl+C");
+    AddMenuStr(hEdit, IDM_PASTE, L"粘贴\tCtrl+V");
+    AddMenuStr(hEdit, IDM_SELECTALL, L"全选\tCtrl+A");
+    AddMenuSep(hEdit);
+    AddMenuStr(hEdit, IDM_FONT_BIG, L"放大字号\tCtrl++");
+    AddMenuStr(hEdit, IDM_FONT_SMALL, L"缩小字号\tCtrl+-");
+    AddMenuSep(hEdit);
+    AddMenuStr(hEdit, IDM_CMP, L"代码补全（手动选择）\tCtrl+空格");
+    AppendMenuW(hMain, MF_POPUP, (UINT_PTR)hEdit, L"编辑");
+
+    HMENU hRun = CreatePopupMenu();
+    AddMenuStr(hRun, IDM_RUN, L"运行代码\tF5");
+    AddMenuStr(hRun, IDM_STOP, L"停止运行\tShift+F5");
+    AddMenuStr(hRun, IDM_CLEAROUT, L"清空输出");
+    AddMenuSep(hRun);
+    AddMenuStr(hRun, IDM_PACK, L"打包为 EXE...");
+    AppendMenuW(hMain, MF_POPUP, (UINT_PTR)hRun, L"运行");
+
+    HMENU hView = CreatePopupMenu();
+    AddMenuStr(hView, IDM_PAGE_EDIT, L"编辑器");
+    AddMenuStr(hView, IDM_PAGE_LIB, L"库");
+    AddMenuStr(hView, IDM_PAGE_SET, L"设置\tCtrl+,");
+    AppendMenuW(hMain, MF_POPUP, (UINT_PTR)hView, L"视图");
+
+    HMENU hHelp = CreatePopupMenu();
+    AddMenuStr(hHelp, IDM_PYTHON, L"检测 Python 环境");
+    AddMenuStr(hHelp, IDM_INSTALLPY, L"安装 / 重装 Python（含 PyInstaller）");
+    AddMenuStr(hHelp, IDM_PYVER, L"Python 版本管理（只留两个）");
+    AddMenuStr(hHelp, IDM_ABOUT, L"关于");
+    AppendMenuW(hMain, MF_POPUP, (UINT_PTR)hHelp, L"帮助");
+
+    ApplyMenuTheme(hMain);
+    return hMain;
+}
+
+static HACCEL BuildAccel() {
+    ACCEL acc[16];
+    int n = 0;
+    acc[n].fVirt = FVIRTKEY | FCONTROL; acc[n].key = 'N'; acc[n].cmd = IDM_NEW; n++;
+    acc[n].fVirt = FVIRTKEY | FCONTROL; acc[n].key = 'O'; acc[n].cmd = IDM_OPEN; n++;
+    acc[n].fVirt = FVIRTKEY | FCONTROL; acc[n].key = 'S'; acc[n].cmd = IDM_SAVE; n++;
+    acc[n].fVirt = FVIRTKEY | FCONTROL | FSHIFT; acc[n].key = 'S'; acc[n].cmd = IDM_SAVEAS; n++;
+    acc[n].fVirt = FVIRTKEY | FCONTROL; acc[n].key = 'W'; acc[n].cmd = IDM_CLOSETAB; n++;
+    acc[n].fVirt = FVIRTKEY | FCONTROL; acc[n].key = VK_TAB; acc[n].cmd = IDM_NEXTAB; n++;
+
+    acc[n].fVirt = FVIRTKEY | FSHIFT; acc[n].key = VK_F5; acc[n].cmd = IDM_STOP; n++;
+    acc[n].fVirt = FVIRTKEY | FCONTROL; acc[n].key = VK_OEM_COMMA; acc[n].cmd = IDM_PAGE_SET; n++;
+    return CreateAcceleratorTableW(acc, n);
+}
+
+// ---------------- 自截图（仅用于自检，不影响正常使用） ----------------
+static std::wstring g_shotPath;
+static HWND g_hAnnounce = NULL;
+static int g_annCountdown = 0;
+static int g_annScroll = 0;       // 公告内容滚动偏移（内容多时可以上下翻）
+static int g_annMaxScroll = 0;
+// ── 公告正文：以后只改 Gitee 上的那个 Markdown 文件，程序启动时联网读 ──
+// 填 Gitee 上 Markdown 文件的 raw 地址，例如
+//   https://gitee.com/你的用户名/仓库名/raw/master/公告.md
+static const wchar_t* kAnnounceUrl = L"";
+// 给人看的网页地址（公告里显示“已转移至……”用）
+static const wchar_t* kAnnouncePageUrl = L"";
+static std::wstring g_annText;    // 当前要画的公告正文（Markdown 原文）
+static std::wstring g_annUrl;     // 实际去拉的地址（prefs 里 announceurl= 可以覆盖）
+static void LoadAnnounceText();
+static void PaintAnnouncement(HDC dc, const RECT& rc, int W);
+static void CloseAnnouncement();
+static void AnnCloseRect(RECT& r, int W);
+
+static bool SaveWindowBmp(HWND hwnd, const std::wstring& path) {
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return false;
+
+    HDC hScreen = GetDC(NULL);
+    HDC hMem = CreateCompatibleDC(hScreen);
+    HBITMAP hBmp = CreateCompatibleBitmap(hScreen, w, h);
+    HGDIOBJ oldBmp = SelectObject(hMem, hBmp);
+
+    SendMessageW(hwnd, WM_PRINT, (WPARAM)hMem,
+                PRF_CHECKVISIBLE | PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN | PRF_OWNED);
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<unsigned char> bits((size_t)w * h * 4);
+    GetDIBits(hMem, hBmp, 0, (UINT)h, bits.data(), &bi, DIB_RGB_COLORS);
+
+    SelectObject(hMem, oldBmp);
+    DeleteObject(hBmp);
+    DeleteDC(hMem);
+    ReleaseDC(NULL, hScreen);
+
+    // 写 32 位 BMP
+    BITMAPFILEHEADER fh;
+    ZeroMemory(&fh, sizeof(fh));
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize = fh.bfOffBits + (DWORD)bits.size();
+
+    FILE* f = NULL;
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
+    fwrite(&fh, sizeof(fh), 1, f);
+    fwrite(&bi.bmiHeader, sizeof(BITMAPINFOHEADER), 1, f);
+    fwrite(bits.data(), bits.size(), 1, f);
+    fclose(f);
+    return true;
+}
+
+// ── 变量归类：把顶层的「name = 纯数字 / 纯字符串」挪到文件开头并按类型分组 ──
+static bool TV_IsIdentStart(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || c == L'_' || c >= 0x80;
+}
+static bool TV_IsIdentChar(wchar_t c) {
+    return TV_IsIdentStart(c) || (c >= L'0' && c <= L'9');
+}
+static std::wstring TV_Trim(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r')) a++;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r')) b--;
+    return s.substr(a, b - a);
+}
+static bool TV_IsNumber(const std::wstring& v) {
+    if (v.empty()) return false;
+    size_t i = 0;
+    if (v[i] == L'+' || v[i] == L'-') i++;
+    bool digit = false, dot = false;
+    for (; i < v.size(); i++) {
+        wchar_t c = v[i];
+        if (c >= L'0' && c <= L'9') { digit = true; continue; }
+        if (c == L'_') continue;
+        if (c == L'.' && !dot) { dot = true; continue; }
+        if ((c == L'e' || c == L'E') && digit) {
+            i++;
+            if (i < v.size() && (v[i] == L'+' || v[i] == L'-')) i++;
+            size_t e0 = i;
+            while (i < v.size() && v[i] >= L'0' && v[i] <= L'9') i++;
+            return i == v.size() && i > e0;
+        }
+        return false;
+    }
+    return digit;
+}
+static bool TV_IsString(const std::wstring& v) {
+    if (v.size() < 2) return false;
+    wchar_t q = v[0];
+    if (q != L'"' && q != L'\'') return false;
+    if (v.size() >= 3 && v[1] == q && v[2] == q) return false;   // 三引号不处理
+    for (size_t i = 1; i < v.size(); i++) {
+        if (v[i] == L'\\') { i++; continue; }
+        if (v[i] == q) {
+            for (size_t j = i + 1; j < v.size(); j++)
+                if (v[j] != L' ' && v[j] != L'\t') return false;
+            return true;
+        }
+    }
+    return false;
+}
+static std::wstring TV_StripComment(const std::wstring& v) {
+    bool inq = false; wchar_t q = 0;
+    for (size_t k = 0; k < v.size(); k++) {
+        wchar_t c = v[k];
+        if (inq) {
+            if (c == L'\\') k++;
+            else if (c == q) inq = false;
+        } else if (c == L'"' || c == L'\'') {
+            inq = true; q = c;
+        } else if (c == L'#') {
+            return TV_Trim(v.substr(0, k));
+        }
+    }
+    return v;
+}
+static bool TV_ParseAssign(const std::wstring& raw, std::wstring& name, int& type) {
+    if (!raw.empty() && (raw[0] == L' ' || raw[0] == L'\t')) return false;   // 只认顶格
+    std::wstring t = TV_Trim(raw);
+    if (t.empty() || t[0] == L'#') return false;
+    size_t eq = t.find(L'=');
+    if (eq == std::wstring::npos || eq == 0 || eq + 1 >= t.size()) return false;
+    if (t[eq + 1] == L'=') return false;
+    wchar_t p = t[eq - 1];
+    if (p == L'=' || p == L'!' || p == L'<' || p == L'>' ||
+        p == L'+' || p == L'-' || p == L'*' || p == L'/' ||
+        p == L'%' || p == L'&' || p == L'|' || p == L'^' || p == L':') return false;
+    std::wstring nm = TV_Trim(t.substr(0, eq));
+    if (nm.empty() || !TV_IsIdentStart(nm[0])) return false;
+    for (size_t k = 0; k < nm.size(); k++)
+        if (!TV_IsIdentChar(nm[k])) return false;
+    std::wstring val = TV_Trim(t.substr(eq + 1));
+    if (val.empty()) return false;
+    if (TV_IsString(val)) { name = nm; type = 2; return true; }
+    std::wstring val2 = TV_StripComment(val);
+    if (TV_IsString(val2)) { name = nm; type = 2; return true; }
+    if (TV_IsNumber(val2)) { name = nm; type = 1; return true; }
+    return false;
+}
+static const wchar_t* kTvHead = L"# ===== 变量归类（自动整理）=====";
+static const wchar_t* kTvTail = L"# ===== 变量归类结束 =====";
+
+static void TidyVarsToFront() {
+    if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
+    if (g_docs[g_curDoc].encrypted) {
+        MessageBoxW(g_hMain, L"加密文件不能自动整理，先解密再整理。", L"变量归类", MB_ICONINFORMATION);
+        return;
+    }
+    std::wstring text = GetEditText();
+    std::vector<std::wstring> lines;
+    {
+        // RichEdit 内部用 \r 分段，外部文本可能是 \r\n，两种都要认
+        std::wstring cur;
+        for (size_t i = 0; i < text.size(); i++) {
+            wchar_t c = text[i];
+            if (c == L'\r' || c == L'\n') {
+                lines.push_back(cur);
+                cur.clear();
+                if (c == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') i++;
+            } else {
+                cur.push_back(c);
+            }
+        }
+        lines.push_back(cur);
+    }
+    int n = (int)lines.size();
+
+    // 上一次整理留下的块，先记下来整块重建，避免反复点越堆越多
+    int oldStart = -1, oldEnd = -1;
+    for (int i = 0; i < n; i++) {
+        std::wstring t = TV_Trim(lines[i]);
+        if (oldStart < 0 && t == kTvHead) oldStart = i;
+        else if (oldStart >= 0 && t == kTvTail) { oldEnd = i; break; }
+    }
+    std::vector<bool> drop(n, false);
+    if (oldStart >= 0 && oldEnd > oldStart)
+        for (int i = oldStart; i <= oldEnd; i++) {
+            std::wstring t = TV_Trim(lines[i]);
+            if (t.empty() || t[0] == L'#') drop[i] = true;
+        }
+
+    // 三引号块内的行不动
+    std::vector<bool> inStr(n, false);
+    {
+        bool open = false; wchar_t q = 0;
+        for (int i = 0; i < n; i++) {
+            const std::wstring& L0 = lines[i];
+            inStr[i] = open;
+            for (size_t k = 0; k + 2 < L0.size(); k++) {
+                wchar_t c = L0[k];
+                if (!open) {
+                    if ((c == L'"' || c == L'\'') && L0[k + 1] == c && L0[k + 2] == c) { open = true; q = c; k += 2; }
+                } else if (c == q && L0[k + 1] == q && L0[k + 2] == q) { open = false; k += 2; }
+            }
+        }
+    }
+
+    struct Cand { int idx; int type; std::wstring name; };
+    std::vector<Cand> cands;
+    for (int i = 0; i < n; i++) {
+        if (drop[i] || inStr[i]) continue;
+        std::wstring nm; int ty = 0;
+        if (TV_ParseAssign(lines[i], nm, ty)) { Cand c; c.idx = i; c.type = ty; c.name = nm; cands.push_back(c); }
+    }
+    // 同一个变量在文件里被赋值多次就跳过（可能是有状态、被改写的）
+    std::vector<Cand> keep;
+    for (size_t c = 0; c < cands.size(); c++) {
+        int cnt = 0;
+        for (int i = 0; i < n; i++) {
+            if (i == cands[c].idx || inStr[i]) continue;
+            std::wstring t = TV_Trim(lines[i]);
+            size_t eq = t.find(L'=');
+            if (eq == std::wstring::npos) continue;
+            if (TV_Trim(t.substr(0, eq)) == cands[c].name) cnt++;
+        }
+        if (cnt == 0) keep.push_back(cands[c]);
+    }
+    if (keep.empty()) {
+        MessageBoxW(g_hMain,
+            L"没找到能整理的变量。\n\n只处理顶格的 name = 数字 或 name = \"文字\"，\n同一个变量在文件里被赋值多次的会跳过。",
+            L"变量归类", MB_ICONINFORMATION);
+        return;
+    }
+
+    wchar_t qbuf[256];
+    swprintf_s(qbuf, L"找到 %d 个顶层变量，会把它们挪到文件开头并按「数字 / 文字」分组。\n\n会改写当前文档，之后可以用 Ctrl+Z 撤销。继续吗？",
+               (int)keep.size());
+    if (MessageBoxW(g_hMain, qbuf, L"变量归类", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+    std::vector<std::wstring> nums, strs;
+    for (size_t c = 0; c < keep.size(); c++) {
+        std::wstring line = lines[keep[c].idx];
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        size_t a = 0;
+        while (a < line.size() && (line[a] == L' ' || line[a] == L'\t')) a++;
+        line = line.substr(a);
+        drop[keep[c].idx] = true;
+        if (keep[c].type == 1) nums.push_back(line); else strs.push_back(line);
+    }
+
+    // 插入点放到 shebang / 编码声明之后
+    int ins = 0;
+    while (ins < n) {
+        std::wstring t = TV_Trim(lines[ins]);
+        if (t.size() >= 2 && t[0] == L'#' && t[1] == L'!') { ins++; continue; }
+        if (!t.empty() && t[0] == L'#' && t.find(L"coding") != std::wstring::npos) { ins++; continue; }
+        break;
+    }
+
+    std::vector<std::wstring> out;
+    for (int i = 0; i < ins; i++) out.push_back(lines[i]);
+    out.push_back(kTvHead);
+    if (!nums.empty()) {
+        out.push_back(L"# -- 数字变量 --");
+        for (size_t k = 0; k < nums.size(); k++) out.push_back(nums[k]);
+        out.push_back(L"");
+    }
+    if (!strs.empty()) {
+        out.push_back(L"# -- 文字变量 --");
+        for (size_t k = 0; k < strs.size(); k++) out.push_back(strs[k]);
+        out.push_back(L"");
+    }
+    out.push_back(kTvTail);
+    out.push_back(L"");
+    for (int i = ins; i < n; i++)
+        if (!drop[i]) out.push_back(lines[i]);
+
+    std::wstring nt;
+    for (size_t k = 0; k < out.size(); k++) {
+        if (k) nt += L"\r";
+        nt += out[k];
+    }
+    SendMessageW(g_hEdit, EM_SETSEL, 0, -1);
+    SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)nt.c_str());
+    Highlight();
+    UpdateStatus();
+}
+
+// ---------------- 主窗口过程 ----------------
+static void StartPackTask();
+static void OfferInstallPython(HWND owner);
+
+static void HandleCommand(int id) {
+    switch (id) {
+    case IDM_NEW: NewFile(); break;
+    case IDM_CLOSETAB: CloseDoc(g_curDoc); break;
+    case IDM_NEXTAB:
+        if (g_docs.size() > 1) SwitchToDoc((g_curDoc + 1) % (int)g_docs.size());
+        break;
+    case IDM_OPEN: OpenFileDlg(); break;
+    case IDM_SAVE: SaveFile(false); break;
+    case IDM_SAVEAS: SaveFile(true); break;
+    case IDM_EXIT:
+        if (ConfirmDiscard()) DestroyWindow(g_hMain);
+        break;
+    case IDM_RUN:
+        if (g_cmpOpen) CmpSetOpen(false);   // F5 走加速键，不经过 WM_KEYDOWN，这里也要收面板
+        RunScript();
+        break;
+    case IDM_STOP: StopRun(true); break;
+    case IDM_CLEAROUT: SetWindowTextW(g_hOut, L""); g_outAll.clear(); break;
+    case IDM_PYTHON: StartPythonDetect(true); break;
+    case IDM_PACK: StartPackTask(); break;
+    case IDM_INSTALLPY: OfferInstallPython(g_hMain); break;
+    case IDM_PYVER: PyTrimOld(g_hMain, true); break;
+    case IDM_CMP: CmpSetOpen(!g_cmpOpen); break;
+    case IDM_TIDYVARS: TidyVarsToFront(); break;
+    case IDM_ENCTOGGLE: ToggleEncryptDoc(); break;
+    case IDM_PAGE_EDIT: g_runView = false; ShowPage(0); LayoutAll(); break;
+    case IDM_PAGE_LIB: ShowPage(2); break;
+    case IDM_PAGE_SET: ShowPage(3); break;
+    case IDM_ABOUT:
+        MessageBoxW(g_hMain,
+            L"Python 编辑器  " APP_VERSION_FULL APP_VERSION_TAG L"\n\n"
+            L"一个纯 C++ 写的轻量 Python 代码编辑器：\n"
+            L"· 语法高亮 / 行号 / 拖入文件\n"
+            L"· 一键运行当前脚本，输出显示在下方\n"
+            L"· 需要系统已安装 Python 3 才能“运行”\n\n"
+            L"不修改 .py 文件的图标和关联，安装前后保持一致。",
+            L"关于", MB_ICONINFORMATION);
+        break;
+    case IDM_UNDO: SendMessageW(g_hEdit, EM_UNDO, 0, 0); SetFocus(g_hEdit); break;
+    case IDM_REDO: SendMessageW(g_hEdit, EM_REDO, 0, 0); SetFocus(g_hEdit); break;
+    case IDM_CUT: SendMessageW(g_hEdit, WM_CUT, 0, 0); SetFocus(g_hEdit); break;
+    case IDM_COPY: SendMessageW(g_hEdit, WM_COPY, 0, 0); SetFocus(g_hEdit); break;
+    case IDM_PASTE: SendMessageW(g_hEdit, WM_PASTE, 0, 0); SetFocus(g_hEdit); break;
+    case IDM_SELECTALL: SendMessageW(g_hEdit, EM_SETSEL, 0, -1); SetFocus(g_hEdit); break;
+    case IDM_FONT_BIG:
+        if (g_fontPt < 32) { g_fontPt += 1; RefreshEditorFont(); Highlight(); UpdateStatus(); SavePrefs(); }
+        break;
+    case IDM_FONT_SMALL:
+        if (g_fontPt > 6) { g_fontPt -= 1; RefreshEditorFont(); Highlight(); UpdateStatus(); SavePrefs(); }
+        break;
+    default:
+        if (id >= ID_BTN_FIRST && id <= ID_BTN_LAST) {
+            switch (id) {
+            case ID_BTN_NEW: NewFile(); break;
+            case ID_BTN_OPEN: OpenFileDlg(); break;
+            case ID_BTN_SAVE: SaveFile(false); break;
+            case ID_BTN_RUN: if (g_running) StopRun(true); else RunScript(); break;
+            case ID_BTN_STOP: StopRun(true); break;
+            case ID_BTN_CLEAR: SetWindowTextW(g_hOut, L""); g_outAll.clear(); break;
+            case ID_BTN_COPYLOG: CopyOutputText(false); break;
+            case ID_BTN_COPYERR:
+                if (!CopyOutputText(true))
+                    MessageBoxW(g_hMain, L"这次运行没有报错输出。", L"复制错误日志",
+                                MB_OK | MB_ICONINFORMATION);
+                break;
+            case ID_BTN_PACK: StartPackTask(); break;
+            case ID_BTN_CMP: CmpSetOpen(!g_cmpOpen); break;
+            case ID_BTN_ENC: ToggleEncryptDoc(); break;
+            case ID_BTN_TOEDIT: {
+                // 先停掉脚本再回去：否则人已经回编辑页了，后台还在狂刷输出
+                if (g_running) StopRun(false);
+                g_stopBack = false;
+                ExitRunFull();
+                g_runView = false;
+                ShowPage(0);
+                LayoutAll();
+                if (g_hEdit) SetFocus(g_hEdit);
+                break;
+            }
+            }
+        }
+        break;
+    }
+}
+
+// ---------------- 页面按钮命令 ----------------
+static void HandlePageCommand(int id) {
+    switch (id) {
+    case ID_NAV_EDIT: ShowPage(0); return;
+    case ID_NAV_LIB: LaunchTool(L"PyLibMgr.exe"); return;
+    case ID_NAV_SET: LaunchTool(L"PySettings.exe"); return;
+
+    case ID_HOME_NEW: ShowPage(0); NewFile(); return;
+    case ID_HOME_OPEN: ShowPage(0); OpenFileDlg(); return;
+    case ID_HOME_PACK: StartPackTask(); return;
+    case ID_HOME_PY: StartPythonDetect(true); return;
+
+    case ID_LIB_REFRESH: RefreshLibList(); return;
+    case ID_LIB_INSTALL: LibInstallNow(); return;
+
+    case ID_SET_DETECT: StartPythonDetect(true); return;
+    case ID_SET_PY: OfferInstallPython(g_hMain); return;
+    case ID_SET_OPENAPP: OpenFolderPath(AppDirPath()); return;
+    case ID_SET_OPENLOG: OpenFolderPath(LogFolderPath()); return;
+    case ID_SET_BIG:
+        if (g_fontPt < 32) { g_fontPt += 1; RefreshEditorFont(); Highlight(); UpdateStatus(); SavePrefs(); RefreshSetInfo(); }
+        return;
+    case ID_SET_MODE:
+        g_openModeRun = !g_openModeRun;
+        SavePrefs();
+        RefreshSetInfo();
+        return;
+    case ID_SET_SMALL:
+        if (g_fontPt > 6) { g_fontPt -= 1; RefreshEditorFont(); Highlight(); UpdateStatus(); SavePrefs(); RefreshSetInfo(); }
+        return;
+    default:
+        return;
+    }
+}
+
+static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
+        if (dis->CtlID == ID_ANNOUNCE) {
+            PaintAnnouncement(dis->hDC, dis->rcItem, dis->rcItem.right);
+            return TRUE;
+        }
+        if (dis->CtlType == ODT_MENU) { DrawMenuItem(dis); return TRUE; }
+        if ((dis->CtlID >= ID_BTN_FIRST && dis->CtlID <= ID_BTN_LAST) ||
+            (dis->CtlID >= ID_NAV_FIRST && dis->CtlID <= ID_NAV_LAST)) {
+            DrawToolbarButton(dis);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+        if (mis->CtlType == ODT_MENU) {
+            const wchar_t* t = mis->itemData ? ((const std::wstring*)mis->itemData)->c_str() : NULL;
+            bool sep = (!t || !*t);
+            mis->itemHeight = sep ? S(9) : S(30);
+            if (sep) { mis->itemWidth = S(160); return TRUE; }
+            // 按这条文字的真实宽度算菜单宽，中文/长项不会再被切掉
+            std::wstring full = t;
+            size_t tab = full.find(L'\t');
+            std::wstring label = (tab == std::wstring::npos) ? full : full.substr(0, tab);
+            HDC dc = GetDC(NULL);
+            HGDIOBJ of = SelectObject(dc, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+            SIZE sz = { 0, 0 };
+            GetTextExtentPoint32W(dc, label.c_str(), (int)label.size(), &sz);
+            SelectObject(dc, of);
+            ReleaseDC(NULL, dc);
+            mis->itemWidth = sz.cx + S(tab == std::wstring::npos ? 40 : 110);
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        HWND h = (HWND)lParam;
+        SetTextColor(dc, C_DIM);
+        SetBkColor(dc, C_BG);
+        if (h == g_hStatus) {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, C_DIM);
+        }
+        return (LRESULT)g_brBg;
+    }
+
+    case WM_PRINTCLIENT: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        if (!g_runView) {
+            PaintMenuStrip(dc, rc.right);
+            RECT tb = {0, MenuH(), rc.right, MenuH() + S(52)};
+            PaintToolbarBg(dc, tb);
+        } else {
+            PaintToolbarBg(dc, RECT{0, 0, rc.right, S(52)});
+        }
+        return 0;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ ob = SelectObject(mem, bmp);
+        FillRect(mem, &rc, g_brBg);
+        if (!g_runView) {
+            PaintMenuStrip(mem, rc.right);
+            PaintToolbarBg(mem, RECT{0, MenuH(), rc.right, MenuH() + S(52)});
+        } else {
+            PaintToolbarBg(mem, RECT{0, 0, rc.right, S(52)});
+        }
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, ob);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+        if (!g_runView && my >= 0 && my < MenuH()) {
+            for (int i = 0; i < 5; i++) {
+                if (mx >= g_topRc[i].left && mx < g_topRc[i].right) {
+                    HMENU sub = g_hMenu ? GetSubMenu(g_hMenu, i) : NULL;
+                    if (sub) {
+                        POINT pt = { g_topRc[i].left, MenuH() };
+                        ClientToScreen(hWnd, &pt);
+                        SetForegroundWindow(hWnd);
+                        TrackPopupMenu(sub, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON,
+                                       pt.x, pt.y, 0, hWnd, NULL);
+                        PostMessageW(hWnd, WM_NULL, 0, 0);
+                    }
+                    break;
+                }
+            }
+            return 0;
+        }
+        break;
+    }
+
+    case WM_MOUSEMOVE: {
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+        int hot = -1;
+        if (!g_runView && my >= 0 && my < MenuH()) {
+            for (int i = 0; i < 5; i++)
+                if (mx >= g_topRc[i].left && mx < g_topRc[i].right) { hot = i; break; }
+        }
+        if (hot != g_topHot) { g_topHot = hot; InvalidateRect(hWnd, NULL, FALSE); }
+        return 0;
+    }
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_EDIT_BG);
+        if (!g_brEditMain) g_brEditMain = CreateSolidBrush(C_EDIT_BG);
+        return (LRESULT)g_brEditMain;
+    }
+
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        int code = HIWORD(wParam);
+        if ((code == EN_CHANGE || code == EN_UPDATE) && (HWND)lParam == g_hEdit) {
+            OnEditorChanged();
+            return 0;
+        }
+        if (id == ID_ANNOUNCE) {
+            if (g_hAnnounce) {
+                RECT cr;
+                GetClientRect(g_hAnnounce, &cr);
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(g_hAnnounce, &pt);
+                RECT xr; AnnCloseRect(xr, cr.right);
+                if (PtInRect(&xr, pt)) CloseAnnouncement();
+            }
+            return 0;
+        }
+        if (code == BN_CLICKED || code == 0) {
+            if (id >= ID_NAV_FIRST && id <= ID_NAV_LAST) HandlePageCommand(id);
+            else HandleCommand(id);
+        }
+        return 0;
+    }
+
+    case WM_NOTIFY: {
+        LPNMHDR nh = (LPNMHDR)lParam;
+        if (nh->hwndFrom == g_hEdit) {
+            if (nh->code == EN_CHANGE && !g_loading) {
+                OnEditorChanged();
+            }
+        }
+        return 0;
+    }
+
+    case WM_TIMER:
+        if (wParam == IDT_HIGHLIGHT) {
+            KillTimer(hWnd, IDT_HIGHLIGHT);
+            Highlight();
+            UpdateStatus();
+        } else if (wParam == IDT_PREFS) {
+            FILETIME st;
+            if (ReadPrefsStamp(st) && (!g_prefsStampValid || !SameStamp(st, g_prefsStamp))) {
+                g_prefsStamp = st;
+                g_prefsStampValid = true;
+                ReloadPrefsAndTheme();
+            }
+        } else if (wParam == IDT_OUTFLUSH) {
+            DrainOutput();
+        } else if (wParam == IDT_RUNFOLLOW) {
+            // 兜底：有的 RichEdit 追加完根本不跟着滚，干脆定时把它钉在底部
+            OutFollowTick();
+        } else if (wParam == IDT_SESS) {
+            // 每 20 秒瞄一眼：内容有变才写盘。安装器强杀/更新重装都不丢进度
+            if (g_hEdit) SyncCurrentTab();
+            SaveSession(false);
+        } else if (wParam == 4 && g_hAnnounce) {
+            // 公告不再倒计时自动关：没看完就被关掉太坑，只认 ✕ 和 Esc
+        } else if (wParam == 3 && !g_shotPath.empty()) {
+            KillTimer(hWnd, 3);
+            SaveWindowBmp(hWnd, g_shotPath);
+            DestroyWindow(hWnd);
+        }
+        return 0;
+
+    case WM_APP_PYDONE: {
+        UpdateStatus();
+        if (InterlockedExchange(&g_pyAskBox, 0)) ShowPythonInfoBox(!g_pythonPath.empty());
+        return 0;
+    }
+
+    case WM_APP_CLEANMOD: {
+        int cidx = (int)wParam;
+        if (cidx >= 0 && cidx < (int)g_docs.size() && cidx == g_curDoc) {
+            std::wstring cur = GetEditText();
+            if (true) {
+                g_docs[cidx].modified = false;
+                g_modified = false;
+                SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
+                UpdateStatus();
+                TabInvalidate();
+            }
+        }
+        return 0;
+    }
+
+    case WM_APP_HILITE: {
+        g_hlPending = false;
+        // 去抖：连续输入时等手停下来再重上色，避免逐字符全文 setCharFormat 造成卡顿
+        SetTimer(hWnd, IDT_HIGHLIGHT, 120, NULL);
+        return 0;
+    }
+
+    case WM_APP_LIBTEXT: {
+        std::wstring* s = (std::wstring*)lParam;
+        if (s) {
+            if (g_hLibList) {
+                std::wstring old = GetWindowTextStr(g_hLibList);
+                if (old.size() > 200000) old.clear();
+                SetWindowTextW(g_hLibList, (old + *s).c_str());
+                SendMessageW(g_hLibList, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+            }
+            delete s;
+        }
+        return 0;
+    }
+
+    case WM_APP_LIBDONE: {
+        InterlockedExchange(&g_libBusy, 0);
+        if ((int)wParam == 1) {
+            g_libLoaded = false;
+            if (g_hLibList) {
+                std::wstring old = GetWindowTextStr(g_hLibList);
+                SetWindowTextW(g_hLibList, (old + L"\r\n[完成] 已执行安装命令，点「刷新列表」查看最新库列表。\r\n").c_str());
+            }
+        } else {
+            g_libLoaded = true;
+        }
+        return 0;
+    }
+
+    case WM_APP_TAB: {
+        if (wParam == 1) SwitchToDoc((int)lParam);
+        else if (wParam == 2) CloseDoc((int)lParam);
+        else if (wParam == 3) RenameDoc((int)lParam);   // 另存为
+        else if (wParam == 4) RenameTab((int)lParam);   // 只改标签名/文件名
+        return 0;
+    }
+
+    case WM_APP_OUTPUT: {
+        // 这里以前每次都 InvalidateRect 复制按钮，脚本一刷屏整窗跟着闪
+        DrainOutput();
+        return 0;
+    }
+
+    case WM_APP_DONE: {
+        DrainOutput();
+        KillTimer(hWnd, IDT_RUNFOLLOW);
+        SetRunningUI(false);
+        if (g_inWrite) { CloseHandle(g_inWrite); g_inWrite = NULL; }
+        CloseHandle(g_pi.hProcess);
+        CloseHandle(g_pi.hThread);
+        ZeroMemory(&g_pi, sizeof(g_pi));
+        if (g_hReadPipe) { CloseHandle(g_hReadPipe); g_hReadPipe = NULL; }
+        // 正常退出不打印“进程结束/返回码”，只有 Traceback 才显示错误段
+        g_lastRunHadError = MarkRuntimeErrors();
+        if (g_hBtns[8]) {
+            InvalidateRect(g_hBtns[8], NULL, TRUE);
+            LayoutAll();
+        }
+        Log(g_stopBack ? L"[run] stopBack=1 -> back to edit" : L"[run] stopBack=0 stay in run view");
+        if (g_stopBack) {
+            g_stopBack = false;
+            ExitRunFull();
+            g_runView = false;
+            ShowPage(0);
+            LayoutAll();
+            if (g_hEdit) SetFocus(g_hEdit);
+        }
+        return 0;
+    }
+
+    case WM_SIZE:
+        LayoutAll();
+        return 0;
+
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+        mmi->ptMinTrackSize.x = S(780);
+        mmi->ptMinTrackSize.y = S(500);
+        return 0;
+    }
+
+    case WM_SETFOCUS:
+        if (g_runView && g_page == 0) {
+            if (g_hInput && g_running) SetFocus(g_hInput);
+        } else {
+            SetFocus(g_hEdit);
+        }
+        return 0;
+
+    case WM_CLOSE:
+        // 顺序很关键：先存现场，再停脚本。
+        // 以前是先 StopRun（要 taskkill 整棵进程树，慢的时候好几秒），
+        // 安装器等不及强杀，正好把没保存的内容和会话一起带走。
+        SavePrefs();          // 退出前把当前字号/补全开关落盘，别只留在内存里
+        if (g_hEdit) SyncCurrentTab();
+        SaveSession(true);    // 存进本实例的槽位，下次打开同一个槽还能接上
+        if (g_running) StopRun(false);
+        DestroyWindow(hWnd);
+        return 0;
+
+    case WM_COPYDATA: {
+        COPYDATASTRUCT* cds = (COPYDATASTRUCT*)lParam;
+        if (cds && cds->dwData == PYE_SINGLE_MSG && cds->lpData &&
+            cds->cbData >= sizeof(wchar_t)) {
+            std::wstring path((const wchar_t*)cds->lpData);
+            if (PathFileExistsW(path.c_str()) && !PathIsDirectoryW(path.c_str())) {
+                // 已有窗口收到新文件：先备份没保存的改动，再新开标签页
+                BackupModifiedToTemp();
+                if (g_running) {
+                    // 比如正在跑脚本，别打断：只开标签页看代码
+                    g_runView = false;
+                    LoadFileFromPath(path);
+                    ShowPage(0);
+                    LayoutAll();
+                } else {
+                    OpenSmart(path);
+                }
+                if (IsIconic(g_hMain)) ShowWindow(g_hMain, SW_RESTORE);
+                SetForegroundWindow(g_hMain);
+            }
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    case WM_DROPFILES: {
+        HDROP drop = (HDROP)wParam;
+        wchar_t path[MAX_PATH] = L"";
+        if (DragQueryFileW(drop, 0, path, MAX_PATH)) {
+            OpenSmart(path);
+        }
+        DragFinish(drop);
+        return 0;
+    }
+
+    case WM_DESTROY:
+        if (g_logFile != INVALID_HANDLE_VALUE) {
+            LogText(L"========== 退出 ==========");
+            CloseHandle(g_logFile);
+            g_logFile = INVALID_HANDLE_VALUE;
+        }
+        KillTimer(hWnd, IDT_HIGHLIGHT);
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// ---------------- 子窗口：分隔条 ----------------
+static LRESULT CALLBACK SplitProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static bool dragging = false;
+    static int startY = 0;
+    static int startH = 0;
+
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        // 先铺底色：否则启动/重绘时这条 7px 的分隔带会露出系统白底
+        FillRect(dc, &rc, g_brBg);
+        int cy = rc.bottom / 2;
+        HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, S(20), cy, NULL);
+        LineTo(dc, rc.right - S(20), cy);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        int cy = rc.bottom / 2;
+        HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, S(20), cy, NULL);
+        LineTo(dc, rc.right - S(20), cy);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        return 0;
+    }
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(NULL, IDC_SIZENS));
+        return TRUE;
+    case WM_LBUTTONDOWN: {
+        dragging = true;
+        startH = g_outHeight;
+        POINT pt;
+        GetCursorPos(&pt);
+        startY = pt.y;
+        SetCapture(hWnd);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!dragging) break;
+        POINT pt;
+        GetCursorPos(&pt);
+        int dy = pt.y - startY;
+        int newH = startH - MulDiv(dy, 96, g_dpi);
+        if (newH < 80) newH = 80;
+        // 上限跟着窗口实际高度走，不能固定 600：窗口小/拖过头会让上下两块重叠，画出来就是花的
+        RECT prc;
+        HWND parent = GetParent(hWnd);
+        GetClientRect(parent ? parent : hWnd, &prc);
+        int maxH = prc.bottom - S(220);
+        if (maxH < 80) maxH = 80;
+        if (newH > maxH) newH = maxH;
+        g_outHeight = newH;
+        LayoutAll();
+        // 拖动分隔线时整窗连同子窗口一起重画，否则改过尺寸的 RichEdit 留旧像素，表现为拖影
+        // 只失效重画，不要 RDW_ERASE：擦背景会在拖动时多擦出一条底色带，看起来像多出一格
+        RedrawWindow(parent, NULL, NULL,
+                     RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (dragging) {
+            dragging = false;
+            ReleaseCapture();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// ---------------- 子窗口：行号栏 ----------------
+static LRESULT CALLBACK GutterProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        // 双缓冲，避免“先擦背景再画字”中间出现空白闪一下
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right > 0 ? rc.right : 1, rc.bottom > 0 ? rc.bottom : 1);
+        if (mem && bmp) {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            PaintGutter(mem, rc);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        } else {
+            PaintGutter(dc, rc);
+        }
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT: {
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        PaintGutter((HDC)wParam, rc);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// ---------------- 创建控件 ----------------
+static LRESULT CALLBACK BtnSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                   UINT_PTR idSubclass, DWORD_PTR refData) {
+    (void)idSubclass;
+    (void)refData;
+    int id = GetDlgCtrlID(hWnd);
+    switch (msg) {
+    case WM_MOUSEMOVE: {
+        if (g_btnHover != id) {
+            g_btnHover = id;
+            // 直接同步重画：只 InvalidateRect 的话要等下一次 WM_PAINT，
+            // 鼠标一轮快速划过时按钮会闪成背景色（像“一碰就消失”）
+            RedrawWindow(hWnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+            TRACKMOUSEEVENT tme;
+            ZeroMemory(&tme, sizeof(tme));
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hWnd;
+            TrackMouseEvent(&tme);
+        }
+        break;
+    }
+    case WM_MOUSELEAVE:
+        if (g_btnHover == id) {
+            g_btnHover = 0;
+            RedrawWindow(hWnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hWnd, BtnSubProc, idSubclass);
+        break;
+    }
+    return DefSubclassProc(hWnd, msg, wParam, lParam);
+}
+
+
+// ================ 通用任务窗口（打包 / 安装 Python） ================
+#include <urlmon.h>
+
+#define IDBW_HEAD   5001
+#define IDBW_LOG    5002
+#define IDBW_BAR    5003
+#define IDBW_STOP   5004
+#define IDBW_CLOSE  5005
+#define WM_TASK_LOG (WM_APP + 20)
+#define WM_TASK_DONE (WM_APP + 21)
+
+static HWND g_hTask = NULL;
+static HWND g_hTaskLog = NULL;
+static HWND g_hTaskBar = NULL;
+static HWND g_hTaskHead = NULL;
+static HWND g_hTaskStopBtn = NULL;
+static HWND g_hTaskCloseBtn = NULL;
+static int  g_taskAutoSec = -1;
+#define TASK_TIMER_ID 77
+static volatile LONG g_taskStop = 0;
+static bool g_taskRunning = false;
+static std::wstring g_taskLogPath;
+static std::wstring g_taskCmds[4];
+static std::wstring g_taskCwd;
+static int g_taskCmdCount = 0;
+static bool g_taskReloadPython = false;
+static HBRUSH g_brTaskBg = NULL;
+static volatile LONG g_taskPct = 0;
+static bool g_taskMarquee = true;
+
+static void TaskSetPct(int pct) {
+    if (!g_hTaskBar) return;
+    if (pct > 100) pct = 100;
+    if (pct < 0) pct = 0;
+    if ((int)g_taskPct >= pct) return;
+    InterlockedExchange(&g_taskPct, pct);
+    if (g_taskMarquee) {
+        g_taskMarquee = false;
+        SendMessageW(g_hTaskBar, PBM_SETMARQUEE, FALSE, 0);
+        SendMessageW(g_hTaskBar, PBM_SETRANGE32, 0, 100);
+    }
+    SendMessageW(g_hTaskBar, PBM_SETPOS, (WPARAM)pct, 0);
+}
+
+static void TaskMatchProgress(const std::wstring& s) {
+    struct { const wchar_t* key; int pct; } k[] = {
+        {L"Collecting ", 10}, {L"Installing collected packages", 16},
+        {L"Successfully installed", 24}, {L"Analyzing ", 30},
+        {L"Processing standard module", 34}, {L"Looking for dynamic libraries", 46},
+        {L"Building PYZ", 52}, {L"Building PKG", 64}, {L"Building EXE", 76},
+        {L"Building COLLECT", 86}, {L"Completed successfully", 100}
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+        if (s.find(k[i].key) != std::wstring::npos) { TaskSetPct(k[i].pct); return; }
+}
+
+static void TaskPostLog(const std::wstring& s) {
+    if (!g_hTask) return;
+    std::wstring* p = new std::wstring(s);
+    if (!PostMessageW(g_hTask, WM_TASK_LOG, 0, (LPARAM)p)) delete p;
+}
+
+static void TaskAppendLog(const std::wstring& s) {
+    if (!g_hTaskLog) return;
+    long len = (long)SendMessageW(g_hTaskLog, WM_GETTEXTLENGTH, 0, 0);
+    CHARRANGE cr;
+    cr.cpMin = len;
+    cr.cpMax = len;
+    SendMessageW(g_hTaskLog, EM_EXSETSEL, 0, (LPARAM)&cr);
+    SendMessageW(g_hTaskLog, EM_REPLACESEL, FALSE, (LPARAM)s.c_str());
+    SendMessageW(g_hTaskLog, EM_SCROLLCARET, 0, 0);
+    // 只读 RichEdit 在没焦点的时候 EM_SCROLLCARET 经常不认账：
+    // 新行已经追加进去了，但视图停在原地，看起来就像“不打字/不点一下就不显示”。
+    // 这里直接按滚动条把它压到底，再强制刷这一帧（60ms 节流，刷屏时也不卡）。
+    SendMessageW(g_hTaskLog, WM_VSCROLL, SB_BOTTOM, 0);
+    {
+        static DWORD lastFlush = 0;
+        DWORD now = GetTickCount();
+        InvalidateRect(g_hTaskLog, NULL, FALSE);
+        if (now - lastFlush > 60) {
+            lastFlush = now;
+            UpdateWindow(g_hTaskLog);
+        }
+    }
+    if (!g_taskLogPath.empty()) {
+        FILE* f = NULL;
+        if (_wfopen_s(&f, g_taskLogPath.c_str(), L"a, ccs=UTF-8") == 0 && f) {
+            fwprintf(f, L"%s", s.c_str());
+            fclose(f);
+        }
+    }
+}
+
+static int RunOneCmd(const std::wstring& cmd, const std::wstring& cwd) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE hR = NULL, hW = NULL;
+    if (!CreatePipe(&hR, &hW, &sa, 0)) return -1;
+    SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hW;
+    si.hStdError = hW;
+    si.hStdInput = NULL;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring c = cmd;
+    BOOL ok = CreateProcessW(NULL, &c[0], NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             NULL, cwd.empty() ? NULL : cwd.c_str(), &si, &pi);
+    CloseHandle(hW);
+    if (!ok) {
+        CloseHandle(hR);
+        TaskPostLog(L"[启动失败] " + cmd + L"\n");
+        return -1;
+    }
+    {
+        char buf[4096];
+        DWORD got = 0;
+        std::string acc;
+        while (ReadFile(hR, buf, sizeof(buf) - 1, &got, NULL) && got > 0) {
+            buf[got] = 0;
+            acc.append(buf, got);
+            // 按行切分，逐行输出
+            size_t pos = 0, nl;
+            std::wstring chunk;
+            while ((nl = acc.find('\n', pos)) != std::string::npos) {
+                chunk = BytesToWideUtf8(acc.substr(pos, nl - pos).c_str(), (int)(nl - pos));
+                if (!chunk.empty() && chunk.back() == L'\r') chunk.pop_back();
+                TaskPostLog(chunk + L"\n");
+                pos = nl + 1;
+            }
+            if (pos > 0) acc.erase(0, pos);
+            if (g_taskStop) break;
+        }
+        if (!acc.empty()) TaskPostLog(BytesToWideUtf8(acc.c_str(), (int)acc.size()));
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hR);
+    return (int)code;
+}
+
+static DWORD WINAPI TaskThread(LPVOID) {
+    for (int i = 0; i < g_taskCmdCount; i++) {
+        if (g_taskStop) break;
+        TaskPostLog(L"\n>> " + g_taskCmds[i] + L"\n");
+        int rc = RunOneCmd(g_taskCmds[i], g_taskCwd);
+        wchar_t t[64];
+        swprintf_s(t, L"[返回码 %d]\n", rc);
+        TaskPostLog(t);
+        if (g_taskStop) break;
+    }
+    if (g_taskReloadPython) {
+        Sleep(500);
+        DetectPython(false);
+    }
+    PostMessageW(g_hTask, WM_TASK_DONE, 0, 0);
+    return 0;
+}
+
+static void TaskStart() {
+    if (!g_hTask || g_taskRunning) return;
+    g_taskRunning = true;
+    g_taskStop = 0;
+    g_taskAutoSec = -1;
+    KillTimer(g_hTask, TASK_TIMER_ID);
+    ShowWindow(g_hTaskStopBtn, SW_SHOW);
+    SetWindowTextW(g_hTaskCloseBtn, L"确定");
+    EnableWindow(g_hTaskStopBtn, TRUE);
+    EnableWindow(g_hTaskCloseBtn, FALSE);
+    g_taskMarquee = true;
+    InterlockedExchange(&g_taskPct, 0);
+    SendMessageW(g_hTaskBar, PBM_SETMARQUEE, FALSE, 0);
+    SendMessageW(g_hTaskBar, PBM_SETRANGE32, 0, 100);
+    SendMessageW(g_hTaskBar, PBM_SETPOS, 0, 0);
+    CreateThread(NULL, 0, TaskThread, NULL, 0, NULL);
+}
+
+static void DrawTaskButton(DRAWITEMSTRUCT* di) {
+    HDC dc = di->hDC;
+    RECT r = di->rcItem;
+    bool enabled = IsWindowEnabled(di->hwndItem) != 0;
+    bool primary = (di->CtlID == IDBW_CLOSE);
+    bool sel  = (di->itemState & ODS_SELECTED) != 0 || (di->itemState & ODS_FOCUS) != 0;
+    COLORREF bg = !enabled ? C_PANEL
+                 : (primary ? (sel ? C_ACCENT_HI : C_ACCENT) : (sel ? C_BORDER : C_PANEL_HI));
+    HBRUSH b = CreateSolidBrush(bg);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+    HPEN pen = CreatePen(PS_SOLID, 1, primary ? C_ACCENT : C_BORDER);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, r.left, r.top, r.right, r.bottom);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+    wchar_t txt[64] = { 0 };
+    GetWindowTextW(di->hwndItem, txt, 64);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, !enabled ? C_DIM : (primary ? RGB(255, 255, 255) : C_TEXT));
+    HGDIOBJ of = SelectObject(dc, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+    RECT tr = r;
+    DrawTextW(dc, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, of);
+}
+
+static void TaskApplyTheme() {
+    if (g_hTaskBar) {
+        SendMessageW(g_hTaskBar, PBM_SETBKCOLOR, 0, (LPARAM)C_EDIT_BG);
+        SendMessageW(g_hTaskBar, PBM_SETBARCOLOR, 0, (LPARAM)C_ACCENT);
+    }
+    if (g_hTaskLog) ApplyEditTheme(g_hTaskLog, true);
+    if (g_hTask) {
+        if (g_brTaskBg) DeleteObject(g_brTaskBg);
+        g_brTaskBg = CreateSolidBrush(C_BG);
+        InvalidateRect(g_hTask, NULL, TRUE);
+    }
+}
+
+static void TaskLayout(HWND hWnd) {
+    RECT rc;
+    GetClientRect(hWnd, &rc);
+    int pad = S(14);
+    int headH = S(30);
+    int btnH = S(34);
+    int barH = S(14);
+    MoveWindow(g_hTaskHead, pad, pad, rc.right - pad * 2, headH, TRUE);
+    MoveWindow(g_hTaskBar, pad, pad + headH + S(4), rc.right - pad * 2, barH, TRUE);
+    int logTop = pad + headH + S(4) + barH + S(8);
+    int logH = rc.bottom - logTop - pad - btnH - S(10);
+    if (logH < S(80)) logH = S(80);
+    MoveWindow(g_hTaskLog, pad, logTop, rc.right - pad * 2, logH, TRUE);
+    int by = rc.bottom - pad - btnH;
+    MoveWindow(g_hTaskCloseBtn, rc.right - pad - S(96), by, S(96), btnH, TRUE);
+    MoveWindow(g_hTaskStopBtn, rc.right - pad - S(96) - S(104), by, S(96), btnH, TRUE);
+}
+
+static LRESULT CALLBACK TaskWinProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brTaskBg);
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brTaskBg);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_CREATE: {
+        HFONT f = g_fontUI ? g_fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        g_hTaskHead = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
+            0, 0, 10, 10, hWnd, (HMENU)IDBW_HEAD, g_hInst, NULL);
+        SendMessageW(g_hTaskHead, WM_SETFONT, (WPARAM)f, TRUE);
+        g_hTaskBar = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE,
+            0, 0, 10, 10, hWnd, (HMENU)IDBW_BAR, g_hInst, NULL);
+        SendMessageW(g_hTaskBar, PBM_SETMARQUEE, TRUE, 40);
+        g_hTaskLog = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
+            0, 0, 10, 10, hWnd, (HMENU)IDBW_LOG, g_hInst, NULL);
+        SendMessageW(g_hTaskLog, WM_SETFONT, (WPARAM)g_fontEditor, TRUE);
+        ApplyEditTheme(g_hTaskLog, true);
+        g_hTaskStopBtn = CreateWindowExW(0, L"BUTTON", L"停止",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, hWnd,
+            (HMENU)IDBW_STOP, g_hInst, NULL);
+        g_hTaskCloseBtn = CreateWindowExW(0, L"BUTTON", L"确定",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, hWnd,
+            (HMENU)IDBW_CLOSE, g_hInst, NULL);
+        SendMessageW(g_hTaskStopBtn, WM_SETFONT, (WPARAM)f, TRUE);
+        SendMessageW(g_hTaskCloseBtn, WM_SETFONT, (WPARAM)f, TRUE);
+        EnableWindow(g_hTaskCloseBtn, FALSE);
+        TaskLayout(hWnd);
+        TaskApplyTheme();
+        return 0;
+    }
+    case WM_SIZE:
+        TaskLayout(hWnd);
+        return 0;
+    case WM_TASK_LOG: {
+        std::wstring* p = (std::wstring*)lParam;
+        if (p) { TaskMatchProgress(*p); TaskAppendLog(*p); delete p; }
+        return 0;
+    }
+    case WM_TASK_DONE: {
+        g_taskRunning = false;
+        TaskSetPct(100);
+        EnableWindow(g_hTaskStopBtn, FALSE);
+        ShowWindow(g_hTaskStopBtn, SW_HIDE);
+        EnableWindow(g_hTaskCloseBtn, TRUE);
+        ShowWindow(g_hTaskCloseBtn, SW_SHOW);
+        SetWindowTextW(g_hTaskCloseBtn, L"确定");
+        TaskAppendLog(L"\n=== 已完成，点“确定”关闭 ===\n");
+        if (g_hTaskHead) SetWindowTextW(g_hTaskHead, L"任务已完成");
+        g_taskAutoSec = 60;
+        SetTimer(hWnd, TASK_TIMER_ID, 1000, NULL);
+        InvalidateRect(g_hTaskCloseBtn, NULL, TRUE);
+        TaskAppendLog(L"60 秒内未点确定将自动关闭。\n");
+        if (g_taskReloadPython) {
+            g_taskReloadPython = false;
+            TaskAppendLog(g_pythonPath.empty() ? L"仍未检测到 Python，请手动安装。\n"
+                                               : (L"已检测到 Python：" + g_pythonPath + L"\n"));
+            UpdateStatus();
+            PyTrimOld(hWnd, true);   // 装完顺手清理，最多留两个版本
+        }
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* di = (DRAWITEMSTRUCT*)lParam;
+        if (di->CtlID == IDBW_STOP || di->CtlID == IDBW_CLOSE) {
+            DrawTaskButton(di);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_TIMER: {
+        if (wParam == TASK_TIMER_ID && g_taskAutoSec > 0) {
+            g_taskAutoSec--;
+            wchar_t buf[128];
+            swprintf_s(buf, L"任务已完成 · %d 秒后自动关闭", g_taskAutoSec);
+            if (g_hTaskHead) SetWindowTextW(g_hTaskHead, buf);
+            if (g_taskAutoSec <= 0) {
+                KillTimer(hWnd, TASK_TIMER_ID);
+                DestroyWindow(hWnd);
+            }
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_BG);
+        return (LRESULT)g_brTaskBg;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (id == IDBW_STOP) {
+            g_taskStop = 1;
+            TaskAppendLog(L"\n[已请求停止…]\n");
+            return 0;
+        }
+        if (id == IDBW_CLOSE) {
+            KillTimer(hWnd, TASK_TIMER_ID);
+            DestroyWindow(hWnd);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (g_taskRunning) {
+            if (MessageBoxW(hWnd, L"任务还在跑，确定要关掉吗？", L"打包", MB_YESNO | MB_ICONQUESTION) != IDYES)
+                return 0;
+            g_taskStop = 1;
+        }
+        DestroyWindow(hWnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hWnd, TASK_TIMER_ID);
+        g_taskAutoSec = -1;
+        g_hTask = NULL;
+        g_hTaskLog = NULL;
+        g_hTaskBar = NULL;
+        g_hTaskHead = NULL;
+        g_hTaskStopBtn = NULL;
+        g_hTaskCloseBtn = NULL;
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static bool TaskWindowCreate(const std::wstring& title, const std::wstring& head) {
+    static bool clsReg = false;
+    if (!clsReg) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = TaskWinProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(1));
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"PyTaskWin";
+        RegisterClassExW(&wc);
+        clsReg = true;
+        if (!g_brTaskBg) g_brTaskBg = CreateSolidBrush(C_BG);
+    }
+    if (g_hTask) { SetForegroundWindow(g_hTask); return true; }
+
+    // 日志文件
+    std::wstring dir = ResolveLogDir();
+    if (!dir.empty()) {
+        CreateDirectoryW(dir.c_str(), NULL);
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t nm[128];
+        swprintf_s(nm, L"task-%04d%02d%02d-%02d%02d%02d.log", st.wYear, st.wMonth, st.wDay,
+                   st.wHour, st.wMinute, st.wSecond);
+        g_taskLogPath = dir + L"\\" + nm;
+        FILE* f = NULL;
+        if (_wfopen_s(&f, g_taskLogPath.c_str(), L"w, ccs=UTF-8") == 0 && f) fclose(f);
+    } else {
+        g_taskLogPath.clear();
+    }
+
+    int w = S(820), h = S(560);
+    RECT rc = {0, 0, w, h};
+    AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
+    g_hTask = CreateWindowExW(0, L"PyTaskWin", title.c_str(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+        g_hMain, NULL, g_hInst, NULL);
+    if (!g_hTask) return false;
+    SetWindowTextW(g_hTaskHead, head.c_str());
+    ShowWindow(g_hTask, SW_SHOW);
+    UpdateWindow(g_hTask);
+    TaskAppendLog(L"日志写入：" + (g_taskLogPath.empty() ? std::wstring(L"(无)") : g_taskLogPath) + L"\n");
+    return true;
+}
+
+static void TaskLaunch(HWND owner, const std::wstring& title, const std::wstring& head) {
+    if (TaskWindowCreate(title, head)) TaskStart();
+    (void)owner;
+}
+
+// ---------------- Python 自动安装 ----------------
+static std::wstring HttpGetText(const std::wstring& url) {
+    wchar_t tmp[MAX_PATH] = L"";
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring f = std::wstring(tmp) + L"pyedit_http.tmp";
+    DeleteFileW(f.c_str());
+    if (FAILED(URLDownloadToFileW(NULL, url.c_str(), f.c_str(), 0, NULL))) return std::wstring();
+    std::string data;
+    FILE* fp = NULL;
+    if (_wfopen_s(&fp, f.c_str(), L"rb") == 0 && fp) {
+        char buf[8192];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) data.append(buf, n);
+        fclose(fp);
+    }
+    DeleteFileW(f.c_str());
+    return BytesToWideUtf8(data.c_str(), (int)data.size());
+}
+
+static bool VersionGreater(const std::wstring& a, const std::wstring& b) {
+    int a1 = 0, a2 = 0, a3 = 0, b1 = 0, b2 = 0, b3 = 0;
+    swscanf_s(a.c_str(), L"%d.%d.%d", &a1, &a2, &a3);
+    swscanf_s(b.c_str(), L"%d.%d.%d", &b1, &b2, &b3);
+    if (a1 != b1) return a1 > b1;
+    if (a2 != b2) return a2 > b2;
+    return a3 > b3;
+}
+
+static std::wstring LatestPythonVersion() {
+    std::wstring html = HttpGetText(L"https://www.python.org/downloads/windows/");
+    if (html.empty()) return std::wstring();
+    std::wstring best;
+    size_t pos = 0;
+    while ((pos = html.find(L"python-3.", pos)) != std::wstring::npos) {
+        size_t e = pos + 8;
+        std::wstring v = L"3.";
+        int dots = 0;
+        while (e < html.size() && (iswdigit(html[e]) || html[e] == L'.')) {
+            if (html[e] == L'.') dots++;
+            if (dots > 2) break;
+            v += html[e];
+            e++;
+        }
+        // 只要完整 x.y.z
+        int d = 0;
+        for (wchar_t ch : v) if (ch == L'.') d++;
+        if (d == 2 && v.size() > 4) {
+            if (VersionGreater(v, best)) best = v;
+        }
+        pos = e;
+    }
+    return best;
+}
+
+static bool ScriptNeedsGui(const std::wstring& text) {
+    static const wchar_t* keys[] = {
+        L"tkinter", L"import tk", L"PyQt", L"PySide", L"import wx", L"wx.App",
+        L"kivy", L"pygame", L"turtle", L"streamlit", L"gradio", L"customtkinter",
+        L"dearpygui", L"pyglet", L"arcade", L"import flet", L"PySimpleGUI", L"easygui"
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        if (text.find(keys[i]) != std::wstring::npos) return true;
+    return false;
+}
+
+static bool HasPyInstaller() {
+    if (g_pythonPath.empty()) return false;
+    std::wstring out;
+    std::wstring cmd = L"\"" + g_pythonPath + L"\" -c \"import PyInstaller,sys;print(PyInstaller.__version__)\"";
+    if (!CaptureCmd(cmd, out)) return false;
+    out = TrimStr(out);
+    return !out.empty() && iswdigit(out[0]);
+}
+
+static void OfferInstallPython(HWND owner) {
+    int r = MessageBoxW(owner,
+        L"没有检测到 Python，脚本跑不起来。\n\n是否现在自动下载并安装官网最新版 Python？\n（安装时会顺便装好 PyInstaller 打包库）",
+        L"未检测到 Python", MB_YESNO | MB_ICONQUESTION);
+    if (r != IDYES) return;
+
+    std::wstring ver = LatestPythonVersion();
+    if (ver.empty()) {
+        MessageBoxW(owner, L"拉取 Python 版本号失败，可能没有网络。\n请手动到 python.org 下载安装，装完再点“帮助 → 检测 Python”。",
+                    L"自动安装失败", MB_ICONERROR);
+        return;
+    }
+    wchar_t tmp[MAX_PATH] = L"";
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring setup = std::wstring(tmp) + L"python-" + ver + L"-amd64.exe";
+    std::wstring url = L"https://www.python.org/ftp/python/" + ver + L"/python-" + ver + L"-amd64.exe";
+
+    g_taskCmdCount = 0;
+    g_taskCmds[g_taskCmdCount++] = L"curl.exe -L --fail -o \"" + setup + L"\" \"" + url + L"\"";
+    g_taskCmds[g_taskCmdCount++] = L"\"" + setup + L"\" /quiet InstallAllUsers=0 PrependPath=1 Include_pip=1 Include_test=0 Shortcuts=0";
+    g_taskCwd.clear();
+    g_taskReloadPython = true;
+    TaskLaunch(owner, L"安装 Python " + ver,
+               L"正在下载并安装 Python " + ver + L"，装好后会顺便装 PyInstaller。");
+}
+
+
+// ---------------- Python 多版本管理（最多保留两个） ----------------
+struct PyVerInst {
+    std::wstring ver;      // 3.12.4
+    std::wstring dir;      // C:\\...\\Python312
+    std::wstring uninstCmd; // 静默卸载命令行
+};
+
+static std::wstring PathAddSlash(std::wstring d) {
+    if (!d.empty() && d.back() != L'\\' && d.back() != L'/') d += L'\\';
+    return d;
+}
+
+static std::wstring FileVerTriple(const std::wstring& exe) {
+    DWORD sz = GetFileVersionInfoSizeW(exe.c_str(), NULL);
+    if (!sz) return std::wstring();
+    std::vector<BYTE> buf(sz);
+    if (!GetFileVersionInfoW(exe.c_str(), 0, sz, buf.data())) return std::wstring();
+    VS_FIXEDFILEINFO* fi = NULL;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", (void**)&fi, &len) || !fi) return std::wstring();
+    wchar_t v[64];
+    swprintf_s(v, L"%u.%u.%u",
+               (unsigned)(fi->dwFileVersionMS >> 16), (unsigned)(fi->dwFileVersionMS & 0xFFFF),
+               (unsigned)(fi->dwFileVersionLS >> 16));
+    return v;
+}
+
+static void PyCollect(HKEY root, const std::wstring& base, std::vector<PyVerInst>& out, DWORD wow) {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(root, base.c_str(), 0, KEY_READ | wow, &k) != ERROR_SUCCESS) return;
+    for (DWORD i = 0; ; i++) {
+        wchar_t sub[128] = L""; DWORD cl = 128;
+        if (RegEnumKeyExW(k, i, sub, &cl, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        std::wstring ip = base + L"\\" + sub + L"\\InstallPath";
+        HKEY ik = NULL;
+        if (RegOpenKeyExW(root, ip.c_str(), 0, KEY_READ | wow, &ik) != ERROR_SUCCESS) continue;
+        wchar_t val[512] = L""; DWORD vl = sizeof(val) - sizeof(wchar_t); DWORD vt = 0;
+        LONG rr = RegQueryValueExW(ik, NULL, NULL, &vt, (LPBYTE)val, &vl);
+        RegCloseKey(ik);
+        if (rr != ERROR_SUCCESS || vt != REG_SZ) continue;
+        std::wstring dir = TrimStr(val);
+        while (!dir.empty() && dir.front() == L'"') dir.erase(dir.begin());
+        while (!dir.empty() && dir.back() == L'"') dir.pop_back();
+        if (dir.empty()) continue;
+        std::wstring exe = PathAddSlash(dir) + L"python.exe";
+        if (!PathFileExistsW(exe.c_str())) continue;
+        std::wstring ver = FileVerTriple(exe);
+        if (ver.empty()) continue;
+        bool dup = false;
+        for (size_t j = 0; j < out.size(); j++)
+            if (out[j].ver == ver && _wcsicmp(out[j].dir.c_str(), PathAddSlash(dir).c_str()) == 0) dup = true;
+        if (dup) continue;
+        PyVerInst e;
+        e.ver = ver;
+        e.dir = PathAddSlash(dir);
+        out.push_back(e);
+    }
+    RegCloseKey(k);
+}
+
+static void PyFindUninstall(HKEY root, const std::wstring& base, std::vector<PyVerInst>& list, DWORD wow) {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(root, base.c_str(), 0, KEY_READ | wow, &k) != ERROR_SUCCESS) return;
+    for (DWORD i = 0; ; i++) {
+        wchar_t sub[256] = L""; DWORD cl = 256;
+        if (RegEnumKeyExW(k, i, sub, &cl, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        std::wstring sp = base + L"\\" + sub;
+        HKEY ik = NULL;
+        if (RegOpenKeyExW(root, sp.c_str(), 0, KEY_READ | wow, &ik) != ERROR_SUCCESS) continue;
+        auto getv = [&](const wchar_t* n, std::wstring& o) {
+            wchar_t buf[1024]; buf[0] = 0;
+            DWORD sz = sizeof(buf) - sizeof(wchar_t); DWORD t = 0;
+            if (RegQueryValueExW(ik, n, NULL, &t, (LPBYTE)buf, &sz) == ERROR_SUCCESS && t == REG_SZ) o = buf;
+            else o.clear();
+        };
+        std::wstring name, loc, quiet, plain;
+        getv(L"DisplayName", name);
+        getv(L"InstallLocation", loc);
+        getv(L"QuietUninstallString", quiet);
+        getv(L"UninstallString", plain);
+        RegCloseKey(ik);
+        if (name.find(L"Python") == std::wstring::npos) continue;
+        std::wstring l = TrimStr(loc);
+        while (!l.empty() && (l.back() == L'\\' || l.back() == L'/')) l.pop_back();
+        if (l.empty()) continue;
+        for (size_t j = 0; j < list.size(); j++) {
+            std::wstring d = list[j].dir;
+            while (!d.empty() && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+            if (_wcsicmp(d.c_str(), l.c_str()) == 0 && list[j].uninstCmd.empty()) {
+                list[j].uninstCmd = quiet.empty() ? plain : quiet;
+            }
+        }
+    }
+    RegCloseKey(k);
+}
+
+static void PyScanInstalls(std::vector<PyVerInst>& list) {
+    list.clear();
+    PyCollect(HKEY_CURRENT_USER, L"Software\\Python\\PythonCore", list, 0);
+    PyCollect(HKEY_LOCAL_MACHINE, L"Software\\Python\\PythonCore", list, KEY_WOW64_64KEY);
+    PyCollect(HKEY_LOCAL_MACHINE, L"Software\\WOW6432Node\\Python\\PythonCore", list, KEY_WOW64_64KEY);
+    std::sort(list.begin(), list.end(), [](const PyVerInst& a, const PyVerInst& b) {
+        return VersionGreater(a.ver, b.ver);
+    });
+    PyFindUninstall(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", list, 0);
+    PyFindUninstall(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", list, KEY_WOW64_64KEY);
+    PyFindUninstall(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", list, KEY_WOW64_32KEY);
+    PyFindUninstall(HKEY_LOCAL_MACHINE, L"Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", list, KEY_WOW64_64KEY);
+}
+
+// 把“除了最新两个之外”的 Python 卸载掉。ask=true 时先让用户确认。
+static void PyTrimOld(HWND owner, bool ask) {
+    std::vector<PyVerInst> list;
+    PyScanInstalls(list);
+    if (list.size() <= 2) {
+        if (ask)
+        {
+            std::wstring m = L"当前只检测到 " + std::to_wstring(list.size()) +
+                             L" 个 Python，已经不超过两个，不需要清理。";
+            MessageBoxW(owner, m.c_str(), L"Python 版本", MB_ICONINFORMATION);
+        }
+        return;
+    }
+
+    std::wstring msg = L"检测到 " + std::to_wstring(list.size()) + L" 个 Python：\n";
+    int del = 0;
+    for (size_t i = 0; i < list.size() && i < 12; i++) {
+        msg += L"  " + std::to_wstring(i + 1) + L". " + list[i].ver + L"   " + list[i].dir + L"\n";
+        if (i >= 2) del++;
+    }
+    if (list.size() > 12) msg += L"  ...\n";
+    msg += L"\n规则：只保留最新的两个，旧的自动清掉。\n";
+    msg += del > 4 ? L"\n（一次最多卸载 4 个，剩下的下次再清）\n" : L"\n";
+    msg += L"现在卸载较旧的 " + std::to_wstring(del > 4 ? 4 : del) + L" 个吗？\n（只删 Python 本体，不动你的 .py 文件和装过的库目录上的其它文件）";
+
+    if (ask) {
+        int r = MessageBoxW(owner, msg.c_str(), L"Python 版本管理", MB_YESNO | MB_ICONQUESTION);
+        if (r != IDYES) return;
+    }
+
+    g_taskCmdCount = 0;
+    for (size_t i = 2; i < list.size() && g_taskCmdCount < 4; i++) {
+        if (list[i].uninstCmd.empty()) continue;
+        g_taskCmds[g_taskCmdCount++] = list[i].uninstCmd;
+    }
+    if (g_taskCmdCount == 0) {
+        MessageBoxW(owner, L"这几个旧版本没找到卸载入口，可能被手动删过目录。\n可以直接删掉对应文件夹，或到“设置 → 应用”里卸载。",
+                    L"无法自动卸载", MB_ICONWARNING);
+        return;
+    }
+    g_taskCwd.clear();
+    g_taskReloadPython = true;
+    TaskLaunch(owner, L"清理旧版 Python", L"正在卸载超出两个的旧版 Python，完成后会重新检测。");
+}
+
+static void StartPackTask() {
+    if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
+    if (g_docs[g_curDoc].path.empty()) {
+        if (!SaveDoc(g_curDoc, true)) return;
+    }
+    if (g_pythonPath.empty()) DetectPython(false);
+    if (g_pythonPath.empty()) { OfferInstallPython(g_hMain); return; }
+
+    std::wstring script = g_docs[g_curDoc].path;
+    std::wstring dir = DirNameOf(script);
+    std::wstring name = g_docs[g_curDoc].name;
+    size_t dot = name.find_last_of(L'.');
+    std::wstring base = (dot == std::wstring::npos) ? name : name.substr(0, dot);
+    std::wstring distDir = dir + L"\\" + base + L"_打包";
+    std::wstring workDir = dir + L"\\" + base + L"_打包\\_build";
+
+    bool hasPi = HasPyInstaller();
+    if (!hasPi) {
+        int r = MessageBoxW(g_hMain,
+            L"打包需要 PyInstaller 库，当前没检测到。\n\n现在自动安装（pip install pyinstaller）吗？\n\n点“否”＝不装，打包功能暂时不可用。",
+            L"缺少 PyInstaller", MB_YESNO | MB_ICONQUESTION);
+        if (r != IDYES) {
+            std::wstring msg = L"打包功能不可用：缺少 PyInstaller 库。\n\n手动安装命令（复制到命令行执行）：\n\""
+                               + g_pythonPath + L"\" -m pip install pyinstaller";
+            MessageBoxW(g_hMain, msg.c_str(), L"无法打包", MB_ICONWARNING);
+            AppendOutput(L"[打包] 缺少 PyInstaller，打包不可用。手动安装：\"" + g_pythonPath + L"\" -m pip install pyinstaller\n");
+            return;
+        }
+    }
+
+    std::wstring src;
+    if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) src = g_docs[g_curDoc].text;
+    bool gui = ScriptNeedsGui(src);
+
+    g_taskCmdCount = 0;
+    if (!hasPi)
+        g_taskCmds[g_taskCmdCount++] = L"\"" + g_pythonPath + L"\" -m pip install --upgrade pyinstaller";
+    // 单文件 EXE（内部自带 python 运行库/DLL）；脚本里有 tkinter/pygame 之类界面库才隐藏控制台
+    g_taskCmds[g_taskCmdCount++] =
+        L"\"" + g_pythonPath + L"\" -m PyInstaller --noconfirm --onefile " + (gui ? L"--windowed " : L"") +
+        L"--distpath \"" + distDir + L"\" --workpath \"" + workDir + L"\" --specpath \"" + workDir +
+        L"\" \"" + script + L"\"";
+    AppendOutput(gui ? L"[打包] 检测到界面库 → 生成不带控制台的单文件 EXE\n"
+                     : L"[打包] 纯脚本 → 保留控制台的单文件 EXE\n");
+    g_taskCwd = dir;
+    g_taskReloadPython = false;
+    TaskLaunch(g_hMain, L"打包为 EXE", L"正在打包 “" + name + L"” → 输出目录：" + distDir);
+}
+
+// ================= 代码补全（手动选择） =================
+// 规则：只有用户自己点某一行 / 回车选定，才会插进编辑区；
+//       片段是完整可运行的 Python，名字只在光标左边有标识符时才替换那个词。
+struct CmpItem { const wchar_t* label; const wchar_t* text; };
+
+static const CmpItem kCmpSnips[] = {
+    { L"print 输出",        L"print(\"你好\")" },
+    { L"input 输入",        L"name = input(\"请输入：\")" },
+    { L"for 循环",          L"for i in range(10):\n    print(i)" },
+    { L"while 循环",        L"while True:\n    print(\"循环一次\")\n    break" },
+    { L"if 判断",           L"if x > 0:\n    print(\"正数\")\nelse:\n    print(\"不是正数\")" },
+    { L"定义函数",          L"def greet(name):\n    return \"你好，\" + name" },
+    { L"try 异常处理",      L"try:\n    pass\nexcept Exception as e:\n    print(\"出错：\", e)" },
+    { L"列表 list",         L"nums = [1, 2, 3]\nprint(nums)" },
+    { L"字典 dict",         L"info = {\"名字\": \"小明\", \"年龄\": 12}\nprint(info[\"名字\"])" },
+    { L"类 class",          L"class Dog:\n    def __init__(self, name):\n        self.name = name\n\n    def bark(self):\n        print(self.name + \"：汪汪\")" },
+    { L"读文件",            L"with open(\"test.txt\", \"r\", encoding=\"utf-8\") as f:\n    print(f.read())" },
+    { L"写文件",            L"with open(\"test.txt\", \"w\", encoding=\"utf-8\") as f:\n    f.write(\"你好\")" },
+    { L"随机数 random",     L"import random\nprint(random.randint(1, 10))" },
+    { L"当前时间",          L"from datetime import datetime\nprint(datetime.now())" },
+    { L"tkinter 窗口",      L"import tkinter as tk\nroot = tk.Tk()\nroot.title(\"小窗口\")\nroot.geometry(\"400x300\")\nroot.mainloop()" },
+};
+static const wchar_t* kCmpNames[] = {
+    L"print", L"input", L"len", L"range", L"str", L"int", L"float", L"bool",
+    L"list", L"dict", L"set", L"tuple", L"sum", L"min", L"max", L"abs",
+    L"sorted", L"enumerate", L"zip", L"open", L"isinstance", L"type",
+    L"random", L"math", L"time", L"os", L"sys", L"json", L"datetime", L"tkinter",
+};
+static bool IsWordChar(wchar_t c) {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+           (c >= L'0' && c <= L'9') || c == L'_';
+}
+
+// 过滤状态：面板打开后，打什么字就筛什么，回车/点击才插入
+static std::wstring g_cmpFilter;
+static int g_cmpList[64];
+static int g_cmpSel = 0;
+// g_cmpUserNav 定义在文件前部：只有用户按过 ↑/↓ 才让回车/Tab 插入
+
+static int CmpRawCount() {
+    return g_cmpTab == 0 ? (int)(sizeof(kCmpSnips) / sizeof(kCmpSnips[0]))
+                         : (int)(sizeof(kCmpNames) / sizeof(kCmpNames[0]));
+}
+static const wchar_t* CmpRawLabel(int i) {
+    return g_cmpTab == 0 ? kCmpSnips[i].label : kCmpNames[i];
+}
+static const wchar_t* CmpRawText(int i) {
+    return g_cmpTab == 0 ? kCmpSnips[i].text : kCmpNames[i];
+}
+
+// 取光标左边正在打的词（英文标识符 / 汉字串，遇空白和标点就停）
+static std::wstring CmpWordBeforeCaret() {
+    if (!g_hEdit) return std::wstring();
+    std::wstring all = GetEditText();
+    CHARRANGE cr;
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&cr);
+    int caret = (int)cr.cpMin;
+    if (caret > (int)all.size()) caret = (int)all.size();
+    int from = caret;
+    while (from > 0 && caret - from < 24) {
+        wchar_t c = all[from - 1];
+        if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') break;
+        if (c < 0x4E00 && !IsWordChar(c)) break;      // 标点/符号直接停
+        from--;
+    }
+    std::wstring w = all.substr((size_t)from, (size_t)(caret - from));
+    return w;
+}
+
+static void CmpBuildList() {
+    std::wstring f = g_cmpFilter;
+    for (size_t i = 0; i < f.size(); i++) f[i] = towlower(f[i]);
+    g_cmpCount = 0;
+    for (int i = 0; i < CmpRawCount() && g_cmpCount < 64; i++) {
+        std::wstring hay = CmpRawLabel(i);
+        hay += L" ";
+        hay += CmpRawText(i);
+        for (size_t k = 0; k < hay.size(); k++) hay[k] = towlower(hay[k]);
+        if (f.empty() || hay.find(f) != std::wstring::npos)
+            g_cmpList[g_cmpCount++] = i;
+    }
+    if (g_cmpCount == 0) {                 // 没匹配就当没过滤，别留个空面板
+        for (int i = 0; i < CmpRawCount() && g_cmpCount < 64; i++) g_cmpList[g_cmpCount++] = i;
+    }
+    if (g_cmpSel >= g_cmpCount) g_cmpSel = g_cmpCount - 1;
+    if (g_cmpSel < 0) g_cmpSel = 0;
+    if (g_cmpScroll < 0) g_cmpScroll = 0;
+}
+
+static int CmpRowH();
+static int CmpListTop();
+static int CmpVisRowsAll(HWND h) {
+    RECT rc; GetClientRect(h, &rc);
+    int vis = (rc.bottom - CmpListTop() - S(8)) / CmpRowH();
+    return vis < 1 ? 1 : vis;
+}
+
+// 输入框里打了字 / 删了字，面板跟着重新筛一遍
+static void CmpRefresh() {
+    if (!g_cmpOpen) return;
+    g_cmpFilter = CmpWordBeforeCaret();
+    CmpBuildList();
+    int vis = g_hCmp ? CmpVisRowsAll(g_hCmp) : 6;
+    if (g_cmpSel < g_cmpScroll) g_cmpScroll = g_cmpSel;
+    if (g_cmpSel >= g_cmpScroll + vis) g_cmpScroll = g_cmpSel - vis + 1;
+    if (g_hCmp) {
+        CmpReposition();
+        InvalidateRect(g_hCmp, NULL, FALSE);
+    }
+}
+
+// 把一段文本插到光标处；replaceWord=true 时替换光标左边那个标识符
+static void CmpInsertText(const wchar_t* raw, bool replaceWord) {
+    if (!g_hEdit || !raw) return;
+    SetFocus(g_hEdit);
+    std::wstring all = GetEditText();
+    CHARRANGE cr;
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&cr);
+    int caret = (int)cr.cpMin;
+    if (caret < 0) caret = 0;
+    if (caret > (int)all.size()) caret = (int)all.size();
+
+    int lineStart = caret;
+    while (lineStart > 0 && all[lineStart - 1] != L'\n') lineStart--;
+    std::wstring indent;
+    for (int i = lineStart; i < caret; i++) {
+        if (all[i] == L' ' || all[i] == L'\t') indent += all[i];
+        else break;
+    }
+
+    int from = caret, to = (int)cr.cpMax;
+    bool hasSel = (to > caret);
+    if (replaceWord && !hasSel) {
+        from = caret;
+        while (from > lineStart && IsWordChar(all[from - 1])) from--;
+    }
+    if (hasSel && replaceWord) from = caret;
+
+    std::wstring out;
+    size_t pos = 0, len = wcslen(raw);
+    bool firstLine = true;
+    while (pos <= len) {
+        size_t nl = std::wstring(raw).find(L'\n', pos);
+        std::wstring line = (nl == std::wstring::npos)
+                                ? std::wstring(raw).substr(pos)
+                                : std::wstring(raw).substr(pos, nl - pos);
+        if (!firstLine) out += L"\r\n" + indent;
+        out += line;
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+        firstLine = false;
+    }
+
+    if (!replaceWord && !hasSel && from > 0) {
+        wchar_t prev = all[from - 1];
+        if (IsWordChar(prev) || prev == L'.' || prev == L'"' || prev == L'\'') {
+            out = L"\r\n" + indent + out;
+        }
+    }
+
+    SendMessageW(g_hEdit, EM_SETSEL, (WPARAM)from, (LPARAM)(hasSel ? to : caret));
+    SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)out.c_str());
+
+    Highlight();
+    UpdateStatus();
+    SetFocus(g_hEdit);
+    InvalidateRect(g_hEdit, NULL, TRUE);
+}
+
+static void CmpInsertSelected() {
+    if (g_cmpCount <= 0 || g_cmpSel < 0 || g_cmpSel >= g_cmpCount) return;
+    int idx = g_cmpList[g_cmpSel];
+    CmpInsertText(CmpRawText(idx), g_cmpTab == 1);
+}
+
+static void CmpMoveSel(int delta) {
+    g_cmpUserNav = true;
+    if (!g_cmpOpen || g_cmpCount <= 0) return;
+    g_cmpSel += delta;
+    if (g_cmpSel < 0) g_cmpSel = 0;
+    if (g_cmpSel > g_cmpCount - 1) g_cmpSel = g_cmpCount - 1;
+    int vis = g_hCmp ? CmpVisRowsAll(g_hCmp) : 6;
+    if (g_cmpSel < g_cmpScroll) g_cmpScroll = g_cmpSel;
+    if (g_cmpSel >= g_cmpScroll + vis) g_cmpScroll = g_cmpSel - vis + 1;
+    if (g_hCmp) InvalidateRect(g_hCmp, NULL, FALSE);
+}
+
+static void CmpSetOpen(bool open) {
+    g_cmpOpen = open;
+    if (open) {
+        g_cmpTab = 0; g_cmpScroll = 0; g_cmpHot = -1; g_cmpSel = 0;
+        g_cmpUserNav = false;
+        g_cmpFilter = CmpWordBeforeCaret();
+        CmpBuildList();
+    }
+    LayoutAll();
+    if (g_hCmp && open) {
+        CmpReposition();
+        SetWindowPos(g_hCmp, HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        InvalidateRect(g_hCmp, NULL, TRUE);
+    }
+}
+
+static RECT CmpTabRc(int W) {
+    RECT r = { S(10), S(34), W - S(10), S(34) + S(26) };
+    return r;
+}
+static int CmpRowH() { return S(26); }
+static int CmpListTop() { return S(34) + S(26) + S(6); }
+
+// 面板贴在光标下面弹出来（下面放不下就翻到上面），像个正常的补全浮层
+static void CmpReposition() {
+    if (!g_cmpOpen || !g_hCmp || !g_hEdit || !g_hMain) return;
+    CHARRANGE cr;
+    cr.cpMin = 0;
+    cr.cpMax = 0;
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&cr);
+    POINTL ptl;
+    ZeroMemory(&ptl, sizeof(ptl));
+    LRESULT r = SendMessageW(g_hEdit, EM_POSFROMCHAR, (WPARAM)&ptl, (LPARAM)cr.cpMin);
+    if ((LONG)r == -1) { ptl.x = S(60); ptl.y = S(20); }
+    POINT pt;
+    pt.x = ptl.x;
+    pt.y = ptl.y;
+    ClientToScreen(g_hEdit, &pt);
+    ScreenToClient(g_hMain, &pt);
+
+    int rows = g_cmpCount > 0 ? g_cmpCount : 1;
+    if (rows > 8) rows = 8;
+    int w = S(262);
+    int h = CmpListTop() + rows * CmpRowH() + S(30);
+
+    RECT mr;
+    GetClientRect(g_hMain, &mr);
+    int x = pt.x;
+    if (x + w > mr.right - S(8)) x = mr.right - S(8) - w;
+    if (x < S(8)) x = S(8);
+    int y = pt.y + CmpRowH();                 // 光标所在行的下一行
+    if (y + h > mr.bottom - S(8)) {
+        y = pt.y - h;                          // 下面放不下就往上弹
+        if (y < S(8)) y = S(8);
+    }
+    MoveWindow(g_hCmp, x, y, w, h, TRUE);
+}
+
+static void CmpPaint(HWND h, HDC dc) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int W = rc.right, H = rc.bottom;
+
+    HBRUSH b = CreateSolidBrush(C_PANEL);
+    FillRect(dc, &rc, b);
+    DeleteObject(b);
+    HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, 0, 0, NULL); LineTo(dc, 0, H);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(dc, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+
+    SetTextColor(dc, C_TEXT);
+    RECT tr = { S(10), S(7), W - S(10), S(7) + S(24) };
+    std::wstring title = L"代码补全 · 手动选择";
+    if (!g_cmpFilter.empty() && g_cmpFilter.size() <= 12) title += L"：" + g_cmpFilter;
+    DrawTextW(dc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    int half = (W - S(20)) / 2;
+    const wchar_t* tabs[2] = { L"代码片段", L"名字" };
+    for (int i = 0; i < 2; i++) {
+        RECT r = { S(10) + i * half, S(34), S(10) + (i + 1) * half, S(34) + S(26) };
+        bool cur = (g_cmpTab == i);
+        HBRUSH bb = CreateSolidBrush(cur ? C_ACCENT : C_PANEL_HI);
+        FillRect(dc, &r, bb);
+        DeleteObject(bb);
+        SetTextColor(dc, cur ? RGB(255, 255, 255) : C_TEXT);
+        DrawTextW(dc, tabs[i], -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    int rowH = CmpRowH();
+    int top = CmpListTop();
+    int vis = CmpVisRowsAll(h);
+    if (g_cmpScroll > g_cmpCount - vis) g_cmpScroll = g_cmpCount - vis;
+    if (g_cmpScroll < 0) g_cmpScroll = 0;
+
+    SelectObject(dc, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+    for (int i = 0; i < vis; i++) {
+        int vi = g_cmpScroll + i;
+        if (vi >= g_cmpCount) break;
+        RECT r = { 0, top + i * rowH, W, top + (i + 1) * rowH };
+        bool isSel = (vi == g_cmpSel);
+        if (isSel || vi == g_cmpHot) {
+            HBRUSH hb = CreateSolidBrush(isSel ? C_ACCENT : C_PANEL_HI);
+            FillRect(dc, &r, hb);
+            DeleteObject(hb);
+        }
+        SetTextColor(dc, isSel ? RGB(255, 255, 255)
+                               : (g_cmpTab == 0 ? C_TEXT : RGB(86, 182, 194)));
+        std::wstring t = CmpRawLabel(g_cmpList[vi]);
+        RECT rr = r; rr.left += S(10); rr.right -= S(8);
+        DrawTextW(dc, t.c_str(), -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    if (g_cmpCount == 0) {
+        SetTextColor(dc, C_DIM);
+        RECT rr = { S(10), top, W - S(8), top + rowH };
+        DrawTextW(dc, L"没有匹配", -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    SetTextColor(dc, C_DIM);
+    SelectObject(dc, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+    RECT br = { S(10), H - S(26), W - S(6), H - S(4) };
+    DrawTextW(dc, L"Tab 下一个 · ↑↓/滚轮 选 · 回车插入 · Esc 关", -1, &br,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    SelectObject(dc, of);
+}
+
+static int CmpHitRow(int x, int y) {
+    RECT rc;
+    GetClientRect(g_hCmp, &rc);
+    int W = rc.right;
+    int half = (W - S(20)) / 2;
+    RECT tr = CmpTabRc(W);
+    if (y >= tr.top && y < tr.bottom && x >= S(10) && x < S(10) + half * 2) {
+        return x < S(10) + half ? -1 : -2;
+    }
+    int top = CmpListTop(), rowH = CmpRowH();
+    if (y < top) return -99;
+    int vi = g_cmpScroll + (y - top) / rowH;
+    if (vi < 0 || vi >= g_cmpCount) return -99;
+    return vi;
+}
+
+static LRESULT CALLBACK CmpProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        CmpPaint(hWnd, dc);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int vi = CmpHitRow(((int)(short)LOWORD(lParam)), ((int)(short)HIWORD(lParam)));
+        int nh = (vi >= 0 ? vi : -1);
+        if (nh != g_cmpHot) {
+            g_cmpHot = nh;
+            // 鼠标划到哪一行就选中哪一行，跟键盘的 ↑↓ 是同一套选中状态
+            if (nh >= 0) { g_cmpSel = nh; g_cmpUserNav = true; }
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        int vi = CmpHitRow(((int)(short)LOWORD(lParam)), ((int)(short)HIWORD(lParam)));
+        if (vi == -1 && g_cmpTab != 0) { g_cmpTab = 0; g_cmpScroll = 0; g_cmpSel = 0; CmpBuildList(); InvalidateRect(hWnd, NULL, TRUE); }
+        else if (vi == -2 && g_cmpTab != 1) { g_cmpTab = 1; g_cmpScroll = 0; g_cmpSel = 0; CmpBuildList(); InvalidateRect(hWnd, NULL, TRUE); }
+        else if (vi >= 0) {
+            g_cmpSel = vi;
+            CmpInsertSelected();
+            CmpSetOpen(false);
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        int delta = ((short)HIWORD(wParam));
+        if (g_cmpCount > 0) {
+            // 滚轮一格走一行，选中项跟着滚（像下拉框那样滚动即选）
+            g_cmpSel += (delta > 0 ? -1 : 1);
+            if (g_cmpSel < 0) g_cmpSel = 0;
+            if (g_cmpSel > g_cmpCount - 1) g_cmpSel = g_cmpCount - 1;
+            g_cmpUserNav = true;
+            int vis = CmpVisRowsAll(hWnd);
+            if (g_cmpSel < g_cmpScroll) g_cmpScroll = g_cmpSel;
+            if (g_cmpSel >= g_cmpScroll + vis) g_cmpScroll = g_cmpSel - vis + 1;
+            if (g_cmpScroll < 0) g_cmpScroll = 0;
+            g_cmpHot = -1;
+        }
+        InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+    }
+    default:
+        break;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void CreateControls(HWND hWnd) {
+    static const wchar_t* btnText[9] = {L"打开", L"保存", L"运行", L"清空输出", L"打包", L"切换回编辑", L"补全", L"复制日志", L"复制错误日志"};
+    static const int btnId[9] = {ID_BTN_OPEN, ID_BTN_SAVE, ID_BTN_RUN, ID_BTN_CLEAR, ID_BTN_PACK, ID_BTN_TOEDIT, ID_BTN_CMP, ID_BTN_COPYLOG, ID_BTN_COPYERR};
+
+    for (int i = 0; i < 9; i++) {
+        g_hBtns[i] = CreateWindowExW(0, L"BUTTON", btnText[i],
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)btnId[i], g_hInst, NULL);
+        SendMessageW(g_hBtns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SetWindowSubclass(g_hBtns[i], BtnSubProc, (UINT_PTR)i, 0);
+    }
+
+    g_hTabs = CreateWindowExW(0, L"PyTabs", L"", WS_CHILD | WS_VISIBLE,
+                              0, 0, 10, 10, hWnd, (HMENU)ID_TABS, g_hInst, NULL);
+
+    g_hGutter = CreateWindowExW(0, L"PyGutter", L"", WS_CHILD | WS_VISIBLE,
+                                0, 0, 10, 10, hWnd, (HMENU)ID_GUTTER, g_hInst, NULL);
+
+    g_hEdit = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_NOHIDESEL | ES_AUTOVSCROLL,
+        0, 0, 10, 10, hWnd, (HMENU)ID_EDIT, g_hInst, NULL);
+    SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_fontEditor, TRUE);
+    // 关掉 RichEdit 的自动换行：行号按逻辑行绘制，换行会让行号和代码错位，也会让纵向滚动到不了真正的第一行
+    SendMessageW(g_hEdit, EM_SETTARGETDEVICE, 0, 0);
+    ApplyEditTheme(g_hEdit, false);
+    SendMessageW(g_hEdit, EM_SETUNDOLIMIT, 200, 0);
+    g_oldEditProc = (WNDPROC)SetWindowLongPtrW(g_hEdit, GWLP_WNDPROC, (LONG_PTR)EditSubProc);
+
+    // 代码补全面板（默认隐藏，点“补全”或 Ctrl+空格 才出来）
+    g_hCmp = CreateWindowExW(0, L"PyCmp", L"", WS_CHILD | WS_CLIPSIBLINGS,
+                             0, 0, 10, 10, hWnd, (HMENU)ID_CMPPANEL, g_hInst, NULL);
+    if (g_hCmp) ShowWindow(g_hCmp, SW_HIDE);
+
+    g_hSplit = CreateWindowExW(0, L"PySplit", L"", WS_CHILD | WS_VISIBLE,
+                               0, 0, 10, 10, hWnd, (HMENU)ID_SPLIT, g_hInst, NULL);
+
+    g_hOut = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY,
+        0, 0, 10, 10, hWnd, (HMENU)ID_OUT, g_hInst, NULL);
+    ApplyEditTheme(g_hOut, true);
+    g_oldOutProc = (WNDPROC)SetWindowLongPtrW(g_hOut, GWLP_WNDPROC, (LONG_PTR)OutSubProc);
+
+    g_hInput = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
+        0, 0, 10, 10, hWnd, (HMENU)ID_INPUT, g_hInst, NULL);
+    SendMessageW(g_hInput, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    SendMessageW(g_hInput, EM_SETCUEBANNER, TRUE,
+                 (LPARAM)L"程序运行时，在这里输入内容后按回车发送给脚本");
+    SetWindowSubclass(g_hInput, InputSubProc, (UINT_PTR)3, 0);
+    EnableWindow(g_hInput, FALSE);
+
+    g_hStatus = CreateWindowExW(0, L"STATIC", L"正在检测 Python...",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+        0, 0, 10, 10, hWnd, (HMENU)ID_STATUS, g_hInst, NULL);
+    SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+
+    // 右上角页面导航
+    {
+        static const wchar_t* navText[3] = {L"编辑器", L"库", L"设置"};
+        static const int navId[3] = {ID_NAV_EDIT, ID_NAV_LIB, ID_NAV_SET};
+        for (int i = 0; i < 3; i++) {
+            g_hNav[i] = CreateWindowExW(0, L"BUTTON", navText[i],
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)navId[i], g_hInst, NULL);
+            SendMessageW(g_hNav[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SetWindowSubclass(g_hNav[i], BtnSubProc, (UINT_PTR)(100 + i), 0);
+        }
+    }
+
+    CreatePages(hWnd);
+
+    DragAcceptFiles(hWnd, TRUE);
+}
+
+// ---------------- 入口 ----------------
+// ---------------- 启动时的“正在加载”提示窗 ----------------
+static HWND g_hSplash = NULL;
+static int g_splashStep = 0;
+static HFONT g_fontSpTitle = NULL;
+static HFONT g_fontSpSub = NULL;
+
+static void PumpUI() {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+static LRESULT CALLBACK SplashProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE:
+        SetTimer(hWnd, 11, 80, NULL);
+        return 0;
+    case WM_TIMER:
+        if (wParam == 11) {
+            g_splashStep = (g_splashStep + 1) % 8;
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        HBRUSH bg = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+        HPEN pen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_BTNSHADOW));
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+
+        if (g_hIconBig) DrawIconEx(dc, S(24), S(34), g_hIconBig, S(56), S(56), 0, NULL, DI_NORMAL);
+
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+        HGDIOBJ of = SelectObject(dc, g_fontSpTitle);
+        RECT tr = { S(96), S(30), rc.right - S(20), S(70) };
+        DrawTextW(dc, L"Python 编辑器", -1, &tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        SelectObject(dc, g_fontSpSub);
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        RECT sr = { S(96), S(68), rc.right - S(20), S(98) };
+        std::wstring subText = APP_VERSION_LABEL;
+        subText += L"   正在加载…";
+        DrawTextW(dc, subText.c_str(), -1, &sr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+        RECT hr = { S(24), S(104), rc.right - S(20), S(130) };
+        DrawTextW(dc, L"正在初始化界面，请稍候", -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+        // 右下角转圈：8 个点，亮度由亮到暗
+        int cx = rc.right - S(40), cy = rc.bottom - S(34), r = S(16), d = S(6);
+        for (int i = 0; i < 8; i++) {
+            int idx = (i + g_splashStep) % 8;
+            int shade = 235 - idx * 22;
+            if (shade < 70) shade = 70;
+            COLORREF c = RGB(shade, shade, shade + 8 > 255 ? 255 : shade + 8);
+            HBRUSH b = CreateSolidBrush(c);
+            HGDIOBJ ob2 = SelectObject(dc, b);
+            double ang = i * 3.14159265 / 4.0;
+            int px = cx + (int)(r * std::cos(ang)) - d / 2;
+            int py = cy + (int)(r * std::sin(ang)) - d / 2;
+            Ellipse(dc, px, py, px + d, py + d);
+            SelectObject(dc, ob2);
+            DeleteObject(b);
+        }
+        SelectObject(dc, of);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// 从命令行里取第一个文件参数（跳过 --shot 及其参数）
+static std::wstring FirstPathArgFromCmdLine(bool& hasShot) {
+    hasShot = false;
+    std::wstring res;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return res;
+    for (int i = 1; i < argc; i++) {
+        if (_wcsicmp(argv[i], L"--shot") == 0) { hasShot = true; i++; continue; }
+        if (argv[i][0] == L'-') continue;
+        if (res.empty()) res = argv[i];
+    }
+    LocalFree(argv);
+    return res;
+}
+
+// ---------------- 更新公告（每装一次只弹一次） ----------------
+static std::wstring AnnounceFlagPath() {
+    PWSTR lad = NULL;
+    SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, NULL, &lad);
+    std::wstring dir = std::wstring(lad ? lad : L"") + L"\\PyEditor";
+    if (lad) CoTaskMemFree(lad);
+    SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+    return dir + L"\\announce.flag";
+}
+
+// ───────────────────────── 公告正文（Markdown） ─────────────────────────
+// 正文不再是写死的几行：程序去 Gitee 上拉一个 Markdown 文件回来显示，
+// 以后要加内容只改那个文件，不用重新编译。拉不到就显示本地缓存 / 内置兜底。
+
+struct AnnLine { std::wstring text; int kind; };   // 0正文 1大标题 2小标题 3列表 4空行
+
+static std::wstring AnnCachePath() {
+    std::wstring f = AnnounceFlagPath();
+    size_t p = f.find_last_of(L"\\");
+    return (p == std::wstring::npos ? f : f.substr(0, p)) + L"\\announce.md";
+}
+
+// 去掉 Markdown 的行内标记，只留能直接画的字
+static void AnnStripInline(std::wstring& s) {
+    std::wstring o;
+    o.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c == L'*' || c == L'`' || c == L'~') continue;   // **粗体** / `代码` / ~~删除~~
+        if (c == L'_' && i + 1 < s.size() && s[i + 1] == L'_') { i++; continue; }
+        if (c == L'[') {                                     // [文字](链接) → 文字
+            size_t rb = s.find(L']', i);
+            size_t lp = (rb == std::wstring::npos) ? rb : s.find(L'(', rb);
+            if (rb != std::wstring::npos && lp != std::wstring::npos) {
+                o.append(s, i + 1, rb - i - 1);
+                size_t rp = s.find(L')', lp);
+                i = (rp == std::wstring::npos) ? rb : rp;
+                continue;
+            }
+        }
+        o.push_back(c);
+    }
+    s.swap(o);
+}
+
+static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
+    std::vector<AnnLine> out;
+    std::wstring cur;
+    bool inCode = false;
+    for (size_t i = 0; i <= md.size(); i++) {
+        if (i == md.size() || md[i] == L'\n') {
+            if (!cur.empty() && cur.back() == L'\r') cur.pop_back();
+            std::wstring line = cur;
+            cur.clear();
+
+            // 去掉行首缩进
+            size_t b = 0;
+            while (b < line.size() && (line[b] == L' ' || line[b] == L'\t')) b++;
+            line = line.substr(b);
+
+            if (line.size() >= 3 && line.compare(0, 3, L"```") == 0) { inCode = !inCode; continue; }
+            if (line.empty()) { out.push_back({L"", 4}); continue; }
+            if (line == L"---" || line == L"***") { out.push_back({L"", 4}); continue; }
+            if (inCode) { AnnStripInline(line); out.push_back({line, 0}); continue; }
+
+            AnnLine ln{L"", 0};
+            if (line.size() > 2 && line[0] == L'#' && line[1] == L'#') {
+                size_t k = 2;
+                while (k < line.size() && line[k] == L'#') k++;
+                std::wstring t = line.substr(k);
+                while (!t.empty() && t[0] == L' ') t = t.substr(1);
+                AnnStripInline(t);
+                ln.text = t;
+                ln.kind = 2;                       // ## 版本小节
+            } else if (line[0] == L'#') {
+                std::wstring t = line.substr(1);
+                while (!t.empty() && t[0] == L' ') t = t.substr(1);
+                AnnStripInline(t);
+                ln.text = t;
+                ln.kind = 1;
+            } else if (line.size() > 1 && (line[0] == L'-' || line[0] == L'*' || line[0] == L'+') &&
+                       (line[1] == L' ' || line[1] == L'\t')) {
+                std::wstring t = line.substr(2);
+                AnnStripInline(t);
+                ln.text = std::wstring(L"\u2022 ") + t;
+                ln.kind = 3;
+            } else if (line[0] == L'>') {
+                std::wstring t = line.substr(1);
+                while (!t.empty() && t[0] == L' ') t = t.substr(1);
+                AnnStripInline(t);
+                ln.text = t;
+                ln.kind = 0;
+            } else {
+                AnnStripInline(line);
+                ln.text = line;
+                ln.kind = 0;
+            }
+            if (!ln.text.empty() || ln.kind != 0) out.push_back(ln);
+            continue;
+        }
+        cur.push_back(md[i]);
+    }
+    // 头尾多余空行去掉
+    while (!out.empty() && out.back().kind == 4) out.pop_back();
+    while (!out.empty() && out.front().kind == 4) out.erase(out.begin());
+    return out;
+}
+
+static std::wstring DefaultAnnounceText() {
+    std::wstring t = L"## v" APP_VERSION L"\n";
+    t += L"- 标签栏末尾加了「＋」，点一下新建一个标签\n";
+    t += L"- 工具栏的「新建」改成「打开」，点了直接弹系统的选文件窗口\n";
+    if (kAnnouncePageUrl[0])
+        t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
+    else
+        t += L"- 公告以后统一放在 Gitee 上，这边只显示最新的那一份\n";
+    return t;
+}
+
+// 单独一个临时文件名，免得跟“下载 Python”抢同一个中转文件
+static std::wstring HttpGetTextTo(const std::wstring& url, const wchar_t* tmpName) {
+    wchar_t tmp[MAX_PATH] = L"";
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring f = std::wstring(tmp) + tmpName;
+    DeleteFileW(f.c_str());
+    if (FAILED(URLDownloadToFileW(NULL, url.c_str(), f.c_str(), 0, NULL))) return std::wstring();
+    std::string data;
+    FILE* fp = NULL;
+    if (_wfopen_s(&fp, f.c_str(), L"rb") == 0 && fp) {
+        char buf[8192];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) data.append(buf, n);
+        fclose(fp);
+    }
+    DeleteFileW(f.c_str());
+    return BytesToWideUtf8(data.c_str(), (int)data.size());
+}
+
+#define WM_ANN_TEXT (WM_APP + 71)
+
+static DWORD WINAPI AnnFetchProc(LPVOID p) {
+    HWND h = (HWND)p;
+    std::wstring url = g_annUrl;
+    if (url.empty()) return 0;
+    std::wstring txt = HttpGetTextTo(url, L"pyedit_ann.md");
+    if (!txt.empty()) {
+        // 存一份缓存，下次没网也能显示上次的内容
+        WriteWholeFile(AnnCachePath(), WideToUtf8(txt));
+        std::wstring* heap = new std::wstring(txt);
+        if (!PostMessageW(h, WM_ANN_TEXT, 0, (LPARAM)heap)) delete heap;
+    }
+    return 0;
+}
+
+static void LoadAnnounceText() {
+    // 公告地址：写死的常量，prefs.ini 里加一行 announceurl=... 可以临时覆盖（改完不用重新编译）
+    g_annUrl = kAnnounceUrl;
+    {
+        std::string pr;
+        if (ReadWholeFile(PrefsPath(), pr)) {
+            std::wstring t = BytesToWideUtf8(pr.c_str(), (int)pr.size());
+            size_t pos = 0;
+            while (pos < t.size()) {
+                size_t e = t.find(L'\n', pos);
+                std::wstring line = (e == std::wstring::npos) ? t.substr(pos) : t.substr(pos, e - pos);
+                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                const std::wstring key = L"announceurl=";
+                if (line.rfind(key, 0) == 0) {
+                    std::wstring v = line.substr(key.size());
+                    if (!v.empty()) g_annUrl = v;
+                }
+                if (e == std::wstring::npos) break;
+                pos = e + 1;
+            }
+        }
+    }
+
+    // 优先级：Gitee 缓存 > 安装目录里的 公告.md > 内置兜底
+    std::string raw;
+    if (ReadWholeFile(AnnCachePath(), raw) && raw.size() > 4) {
+        g_annText = BytesToWideUtf8(raw.c_str(), (int)raw.size());
+        if (!g_annText.empty()) return;
+    }
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    std::wstring dir = exe;
+    size_t p = dir.find_last_of(L"\\");
+    if (p != std::wstring::npos) dir = dir.substr(0, p);
+    if (ReadWholeFile(dir + L"\\公告.md", raw) && raw.size() > 4) {
+        g_annText = BytesToWideUtf8(raw.c_str(), (int)raw.size());
+        if (!g_annText.empty()) return;
+    }
+    g_annText = DefaultAnnounceText();
+}
+
+static void AnnCloseRect(RECT& r, int W) {
+    r.left = W - S(44); r.top = S(10);
+    r.right = W - S(10); r.bottom = S(44);
+}
+
+static void CloseAnnouncement() {
+    if (g_hMain) KillTimer(g_hMain, 4);
+    if (g_hAnnounce) {
+        DestroyWindow(g_hAnnounce);
+        g_hAnnounce = NULL;
+    }
+    // 公告是独立浮窗，关掉之后主窗口那块区域要重画一遍，否则可能留下残影
+    if (g_hMain) InvalidateRect(g_hMain, NULL, TRUE);
+}
+
+static void PaintAnnouncement(HDC dc, const RECT& rc, int W) {
+    int H = rc.bottom;
+    HBRUSH bg = CreateSolidBrush(C_BG);   // 跟当前主题背景一模一样
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    HPEN pen = CreatePen(PS_SOLID, S(1), C_ACCENT);
+    HGDIOBJ op = SelectObject(dc, pen);
+    // 关键：不选 NULL_BRUSH 的话 Rectangle 会用 DC 默认的白色画刷把整块公告刷白，
+    // 深色主题下就成了一块刺眼的白板、字也被盖掉
+    HGDIOBJ obr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, 0, 0, W, H);
+    SelectObject(dc, obr);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, C_TEXT);
+    HGDIOBJ old = SelectObject(dc, PageBigFont());
+    RECT tr = {S(24), S(16), W - S(60), S(56)};
+    DrawTextW(dc, L"更新公告", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old);
+
+    old = SelectObject(dc, g_fontUI);
+
+
+    // 正文按 Markdown 一段段排（标题、列表、空行都认），超出一屏就滚
+    std::vector<AnnLine> md = ParseAnnMarkdown(g_annText);
+    int top = S(72), bottom = H - S(52);
+    int y = top - g_annScroll;
+    int save = SaveDC(dc);
+    IntersectClipRect(dc, 0, top, W, bottom);
+    for (size_t i = 0; i < md.size(); i++) {
+        const AnnLine& ln = md[i];
+        if (ln.kind == 4) { y += S(9); continue; }
+        HFONT f = g_fontUI;
+        COLORREF col = C_TEXT;
+        int left = S(26), gap = S(5);
+        if (ln.kind == 1) { f = PageBigFont(); gap = S(10); }
+        else if (ln.kind == 2) { col = C_ACCENT; gap = S(7); }
+        else if (ln.kind == 3) { left = S(34); }
+        HGDIOBJ oldf = SelectObject(dc, f);
+        SetTextColor(dc, col);
+        RECT mr;
+        mr.left = left; mr.top = y; mr.right = W - S(26); mr.bottom = y + S(600);
+        int hh = DrawTextW(dc, ln.text.c_str(), -1, &mr,
+                           DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        if (hh < 1) hh = S(18);
+        mr.bottom = y + hh;
+        DrawTextW(dc, ln.text.c_str(), -1, &mr, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, oldf);
+        y += hh + gap;
+    }
+    RestoreDC(dc, save);
+    int contentH = (y + g_annScroll) - top;
+    g_annMaxScroll = contentH - (bottom - top);
+    if (g_annMaxScroll < 0) g_annMaxScroll = 0;
+
+    SetTextColor(dc, C_DIM);
+    RECT note = {S(24), H - S(52), W - S(24), H - S(18)};
+    DrawTextW(dc, g_annMaxScroll > 0
+        ? L"滚轮上下翻看 · 不会自动关闭，点右上角 × 或按 Esc"
+        : L"不会自动关闭，看完点右上角 × 或按 Esc。",
+        -1, &note, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    RECT xr; AnnCloseRect(xr, W);
+    HPEN xp = CreatePen(PS_SOLID, S(2), C_DIM);
+    HGDIOBJ ox = SelectObject(dc, xp);
+    MoveToEx(dc, xr.left + S(8), xr.top + S(8), NULL);
+    LineTo(dc, xr.right - S(8), xr.bottom - S(8));
+    MoveToEx(dc, xr.right - S(8), xr.top + S(8), NULL);
+    LineTo(dc, xr.left + S(8), xr.bottom - S(8));
+    SelectObject(dc, ox);
+    DeleteObject(xp);
+    SelectObject(dc, old);
+}
+
+static LRESULT CALLBACK AnnounceWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ANN_TEXT: {
+        // 后台线程把 Gitee 上的最新公告拉回来了
+        std::wstring* p = (std::wstring*)lParam;
+        if (p) {
+            if (!p->empty()) {
+                g_annText = *p;
+                g_annScroll = 0;
+            }
+            delete p;
+        }
+        InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_ERASEBKGND: {
+        // 背景跟当前主题一致，避免未绘制区域露出系统的白/灰
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        HBRUSH b = CreateSolidBrush(C_BG);
+        FillRect(dc, &rc, b);
+        DeleteObject(b);
+        return 1;
+    }
+    case WM_CLOSE:
+        CloseAnnouncement();
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        // 以前是画到内存位图再 BitBlt 双缓冲。滚轮触发重绘时，一旦
+        // CreateCompatibleBitmap 拿不到（窗口大 / 显存紧 / 远程桌面），
+        // SelectObject 进去的是 1x1 的空位图，BitBlt 出去的是一片纯背景，
+        // 看起来就是“一滚内容全没了、只剩黑底”。公告本来就是静态小窗，
+        // 直接画在屏幕 DC 上，背景在 WM_ERASEBKGND 里已经刷过，不会闪。
+        bool ok = false;
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, rc.right, rc.bottom) : NULL;
+        if (mem && bmp) {
+            HGDIOBJ ob = SelectObject(mem, bmp);
+            if (ob && ob != HGDI_ERROR) {
+                PaintAnnouncement(mem, rc, rc.right);
+                BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+                ok = true;
+            }
+            SelectObject(mem, ob);
+        }
+        if (!ok) PaintAnnouncement(dc, rc, rc.right);   // 双缓冲失败就直接画
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        RECT cr; GetClientRect(hWnd, &cr); RECT xr; AnnCloseRect(xr, cr.right);
+        POINT pt = {(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
+        if (PtInRect(&xr, pt)) CloseAnnouncement();
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        // 内容本来就一屏放得下：直接吃掉，别为了一个不动的数字把整窗重画一遍
+        if (g_annMaxScroll <= 0) return 0;
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        int step = (delta / WHEEL_DELTA) * S(31);
+        int ns = g_annScroll - step;
+        if (ns < 0) ns = 0;
+        if (ns > g_annMaxScroll) ns = g_annMaxScroll;
+        if (ns == g_annScroll) return 0;
+        g_annScroll = ns;
+        InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) CloseAnnouncement();
+        return 0;
+    case WM_DESTROY:
+        g_hAnnounce = NULL;
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void ShowUpdateAnnouncement() {
+    if (g_hAnnounce) return;
+    std::wstring flag = AnnounceFlagPath();
+    if (!PathFileExistsW(flag.c_str())) return;
+
+    RECT pr = {0, 0, 0, 0};
+    if (g_hMain) GetWindowRect(g_hMain, &pr);
+    RECT adj = {0, 0, S(760), S(320)};
+    AdjustWindowRectEx(&adj, WS_POPUP, FALSE, 0);
+    int w = adj.right - adj.left, h = adj.bottom - adj.top;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    // TOOLWINDOW：公告不占任务栏，就是一个临时浮窗
+    g_annScroll = 0;
+    LoadAnnounceText();
+    // 纯 POPUP：系统标题栏那条会和自绘的 ✕ 打架，变成两个叉
+    g_hAnnounce = CreateWindowExW(WS_EX_TOOLWINDOW, L"PyAnnounce2", L"更新公告",
+                                  WS_POPUP, x, y, w, h, NULL, NULL, g_hInst, NULL);
+    if (!g_hAnnounce) return;
+    // 标题栏也跟着主题走：深色下顶一条白/浅灰的系统标题栏太扎眼
+    theme::ApplyDarkTitle(g_hAnnounce, !theme::EffectiveLight(theme::LoadMode()));
+    DeleteFileW(flag.c_str());
+    g_annCountdown = 0;
+    ShowWindow(g_hAnnounce, SW_SHOW);
+    SetForegroundWindow(g_hAnnounce);
+    SetFocus(g_hAnnounce);
+    KillTimer(g_hMain, 4);
+    // 联网去 Gitee 拿最新公告，拿到就换掉现在显示的这份
+    if (!g_annUrl.empty()) {
+        HANDLE th = CreateThread(NULL, 0, AnnFetchProc, (LPVOID)g_hAnnounce, 0, NULL);
+        if (th) CloseHandle(th);
+    }
+    InvalidateRect(g_hAnnounce, NULL, TRUE);
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
+    (void)hPrev;
+    (void)cmdLine;
+    g_hInst = hInstance;
+
+    // 关闭“已停止工作”的弹窗，失败也继续
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+
+    // 声明 Per-Monitor V2 DPI 感知，保证字体清晰、坐标一致
+    {
+        typedef BOOL(WINAPI* SetCtxFn)(void*);
+        auto setCtx = (SetCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
+        if (setCtx) setCtx((void*)-4);
+    }
+
+    HDC screen = GetDC(NULL);
+    if (screen) {
+        g_dpi = GetDeviceCaps(screen, LOGPIXELSX);
+        ReleaseDC(NULL, screen);
+    }
+    if (g_dpi < 96) g_dpi = 96;
+
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+    // 多实例：不再把文件转发给已有窗口（那样第二次双击会顶掉第一个窗口的现场）。
+    // 每个实例自己认领一个会话槽位，互不干扰。
+
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    // 先读偏好并算好配色，再建字体/画刷：
+    // 否则窗口背景刷、字体都会用默认值（浅色主题下会露出深色底、字号设置也不生效）
+    LoadPrefs();
+    ApplyThemeColors();
+    CleanOldTemp();
+    MigrateLegacySession();
+    g_sessSlot = ClaimSessionSlot();
+
+    HMODULE hRich = LoadLibraryW(L"Msftedit.dll");
+    if (!hRich) hRich = LoadLibraryW(L"Riched20.dll");
+    if (!hRich) {
+        MessageBoxW(NULL, L"无法加载 RichEdit 组件，程序无法启动。", L"启动失败", MB_ICONERROR);
+        return 1;
+    }
+
+    g_fontUI = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
+    g_fontSpTitle = MakeFont(15, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    g_fontSpSub = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
+    g_fontEditor = MakeFont(g_fontPt, FW_NORMAL, L"Consolas");
+    g_fontGutter = MakeFont(9, FW_NORMAL, L"Consolas");
+    g_brBg = CreateSolidBrush(C_BG);
+    g_penBorder = CreatePen(PS_SOLID, 1, C_BORDER);
+
+    g_hIconBig = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    g_hIconSmall = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    g_hTabIcon = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   S(15), S(15), LR_DEFAULTCOLOR);
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = g_brBg;
+    wc.lpszClassName = L"PyEditorMain";
+    wc.hIcon = g_hIconBig;
+    wc.hIconSm = g_hIconSmall;
+    RegisterClassExW(&wc);
+
+    WNDCLASSEXW wcAnn;
+    ZeroMemory(&wcAnn, sizeof(wcAnn));
+    wcAnn.cbSize = sizeof(wcAnn);
+    wcAnn.style = CS_HREDRAW | CS_VREDRAW;
+    wcAnn.lpfnWndProc = AnnounceWndProc;
+    wcAnn.hInstance = hInstance;
+    wcAnn.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wcAnn.hbrBackground = NULL;
+    wcAnn.lpszClassName = L"PyAnnounce2";
+    RegisterClassExW(&wcAnn);
+
+    WNDCLASSEXW wc2;
+    ZeroMemory(&wc2, sizeof(wc2));
+    wc2.cbSize = sizeof(wc2);
+    wc2.style = CS_HREDRAW | CS_VREDRAW;
+    wc2.lpfnWndProc = GutterProc;
+    wc2.hInstance = hInstance;
+    wc2.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc2.hbrBackground = NULL;
+    wc2.lpszClassName = L"PyGutter";
+    RegisterClassExW(&wc2);
+
+    WNDCLASSEXW wc3;
+    ZeroMemory(&wc3, sizeof(wc3));
+    wc3.cbSize = sizeof(wc3);
+    wc3.style = CS_HREDRAW | CS_VREDRAW;
+    wc3.lpfnWndProc = SplitProc;
+    wc3.hInstance = hInstance;
+    wc3.hCursor = LoadCursorW(NULL, IDC_SIZENS);
+    wc3.hbrBackground = g_brBg;
+    wc3.lpszClassName = L"PySplit";
+    RegisterClassExW(&wc3);
+
+    WNDCLASSEXW wc4;
+    ZeroMemory(&wc4, sizeof(wc4));
+    wc4.cbSize = sizeof(wc4);
+    wc4.style = CS_DBLCLKS | CS_HREDRAW;
+    wc4.lpfnWndProc = TabsProc;
+    wc4.hInstance = hInstance;
+    wc4.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc4.hbrBackground = NULL;
+    wc4.lpszClassName = L"PyTabs";
+    RegisterClassExW(&wc4);
+
+    WNDCLASSEXW wc6;
+    ZeroMemory(&wc6, sizeof(wc6));
+    wc6.cbSize = sizeof(wc6);
+    wc6.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wc6.lpfnWndProc = CmpProc;
+    wc6.hInstance = hInstance;
+    wc6.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc6.hbrBackground = NULL;
+    wc6.lpszClassName = L"PyCmp";
+    RegisterClassExW(&wc6);
+
+    WNDCLASSEXW wc5;
+    ZeroMemory(&wc5, sizeof(wc5));
+    wc5.cbSize = sizeof(wc5);
+    wc5.style = CS_HREDRAW | CS_VREDRAW;
+    wc5.lpfnWndProc = PyPageProc;
+    wc5.hInstance = hInstance;
+    wc5.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc5.hbrBackground = NULL;
+    wc5.lpszClassName = L"PyPage";
+    RegisterClassExW(&wc5);
+
+    int w = S(1180), h = S(800);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+
+    // 先把“正在加载”提示挂出来，界面初始化完再换成主窗口
+    WNDCLASSEXW wcs;
+    ZeroMemory(&wcs, sizeof(wcs));
+    wcs.cbSize = sizeof(wcs);
+    wcs.style = CS_HREDRAW | CS_VREDRAW;
+    wcs.lpfnWndProc = SplashProc;
+    wcs.hInstance = hInstance;
+    wcs.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wcs.hbrBackground = NULL;
+    wcs.lpszClassName = L"PySplash";
+    RegisterClassExW(&wcs);
+
+    DWORD tStart = GetTickCount();
+    int spW = S(430), spH = S(172);
+    int spX = wa.left + ((wa.right - wa.left) - spW) / 2;
+    int spY = wa.top + ((wa.bottom - wa.top) - spH) / 2 - S(40);
+    g_hSplash = CreateWindowExW(WS_EX_TOOLWINDOW, L"PySplash", L"Python 编辑器",
+                                WS_POPUP | WS_BORDER, spX, spY, spW, spH,
+                                NULL, NULL, hInstance, NULL);
+    if (g_hSplash) {
+        ShowWindow(g_hSplash, SW_SHOW);
+        UpdateWindow(g_hSplash);
+        PumpUI();
+    }
+    int availW = wa.right - wa.left - S(40);
+    int availH = wa.bottom - wa.top - S(40);
+    if (availW > 0 && w > availW) w = availW;
+    if (availH > 0 && h > availH) h = availH;
+
+    RECT rc = {0, 0, w, h};
+    AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, TRUE, 0);
+    int winW = rc.right - rc.left;
+    int winH = rc.bottom - rc.top;
+    int posX = wa.left + ((wa.right - wa.left) - winW) / 2;
+    int posY = wa.top + ((wa.bottom - wa.top) - winH) / 2;
+    if (posY < wa.top) posY = wa.top;
+
+    g_hMain = CreateWindowExW(0, L"PyEditorMain", L"Python 编辑器",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        posX, posY, winW, winH,
+        NULL, NULL, hInstance, NULL);
+
+    if (!g_hMain) {
+        MessageBoxW(NULL, L"窗口创建失败。", L"启动失败", MB_ICONERROR);
+        return 1;
+    }
+
+    g_hMenu = BuildMenu();
+    // 不挂系统菜单：顶部改为自绘菜单条，深色主题下不会出现一条白菜单栏
+    g_hAccel = BuildAccel();
+
+    CreateControls(g_hMain);
+
+    // 命令行解析必须放在这里：argv[0] 是 exe 自己的路径，以前没跳过，
+    // 结果双击 .py 打开的是 PyEditor.exe 本体，设置里的“编辑/运行”自然也不生效
+    std::wstring openPath;
+    {
+        std::wstring cl = cmdLine ? cmdLine : L"";
+        std::vector<std::wstring> args;
+        // 注意：wWinMain 的 lpCmdLine 已经去掉了 exe 自己，第一个参数就是用户给的文件
+        size_t i = 0;
+        std::wstring cur; bool inQuote = false;
+        for (; i < cl.size(); i++) {
+            wchar_t c = cl[i];
+            if (c == L'"') { inQuote = !inQuote; continue; }
+            if (c == L' ' && !inQuote) {
+                if (!cur.empty()) { args.push_back(cur); cur.clear(); }
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) args.push_back(cur);
+        for (size_t k = 0; k < args.size(); k++) {
+            if (args[k] == L"--shot" && k + 1 < args.size()) g_shotPath = args[k + 1];
+            else if (args[k] == L"--run") g_openModeRun = true;
+            else if (args[k] == L"--edit") g_openModeRun = false;
+            else if (openPath.empty() && PathFileExistsW(args[k].c_str()) &&
+                     !PathIsDirectoryW(args[k].c_str())) openPath = args[k];
+        }
+    }
+
+    if (openPath.empty()) {
+        // 手动开程序：走本实例认领到的槽位。槽里有东西就接上，没有就是一张空白
+        // 「未命名1.py」。第二个窗口拿到的是空槽，所以不会顶掉第一个窗口的现场。
+        if (!RestoreSession()) {
+            AddDoc(std::wstring(), std::wstring(), false);
+        }
+        // 恢复完成后把这份内容记成“已落盘”，避免定时器一上来就白写一次
+        g_sessLast.clear();
+    } else {
+        AddDoc(std::wstring(), std::wstring(), false);   // 占位，保证有编辑框可写
+        if (g_shotPath.empty() && g_openModeRun) OpenSmart(openPath);
+        else LoadFileFromPath(openPath);
+        if (g_docs.size() > 1 && g_docs[0].path.empty() && !g_docs[0].modified) CloseDoc(0);
+    }
+    LayoutAll();
+    PumpUI();
+
+    InitLog();
+    LogText(L"========== 启动 Python 编辑器 ==========");
+    StartPythonDetect(false);
+    AppendOutput(L"  Python 编辑器已就绪。F5 运行当前脚本，代码会先保存。\n");
+    if (!g_logPath.empty()) {
+        AppendOutput(L"  本次日志写入：" + g_logPath + L"\n");
+        AppendOutput(L"  （「清空输出」只清这块显示区，日志文件不受影响）\n\n");
+    }
+
+    if (!g_shotPath.empty()) {
+        SetTimer(g_hMain, 3, 1400, NULL);
+    }
+
+    // 加载完了：至少让提示窗停留 600ms，避免一闪而过（PYED_SPLASH_MS 仅供自检延长）
+    int holdMin = 600;
+    {
+        const wchar_t* env = _wgetenv(L"PYED_SPLASH_MS");
+        if (env) {
+            int v = _wtoi(env);
+            if (v > 0 && v < 30000) holdMin = v;
+        }
+    }
+    while ((int)(GetTickCount() - tStart) < holdMin) {
+        PumpUI();
+        Sleep(8);
+    }
+    if (g_hSplash) {
+        DestroyWindow(g_hSplash);
+        g_hSplash = NULL;
+    }
+    PumpUI();
+    theme::ApplyDarkTitle(g_hMain, !theme::EffectiveLight(theme::LoadMode()));
+    ShowWindow(g_hMain, nShow ? nShow : SW_SHOWNORMAL);
+    UpdateWindow(g_hMain);
+
+    // 盯着 prefs.ini：设置组件改了主题/字号后，这里自动跟上，不用重启编辑器
+    {
+        FILETIME st;
+        if (ReadPrefsStamp(st)) { g_prefsStamp = st; g_prefsStampValid = true; }
+        SetTimer(g_hMain, IDT_PREFS, 1200, NULL);
+    }
+    SetTimer(g_hMain, IDT_SESS, 20000, NULL);   // 会话自动落盘
+
+    SetFocus(g_hEdit);
+    if (g_shotPath.empty()) ShowUpdateAnnouncement();
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        // F5 在消息循环统一处理：焦点在补全面板/输出区时加速键可能吃不到，这里兜住
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_F5 &&
+            !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
+            PostMessageW(g_hMain, WM_COMMAND, (WPARAM)IDM_RUN, 0);
+            continue;
+        }
+        if (!TranslateAcceleratorW(g_hMain, g_hAccel, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (g_hAccel) DestroyAcceleratorTable(g_hAccel);
+    CoUninitialize();
+    return 0;
+}

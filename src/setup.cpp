@@ -1,0 +1,1728 @@
+// ============================================================
+//  Python 编辑器 安装程序 / 卸载程序
+//  - 选择安装目录 → 释放 PyEditor.exe + 运行时 DLL → 建快捷方式 → 注册卸载项
+//  - 卸载：把自身复制到临时目录后逆向删除，退出码干净
+//  - 不修改 .py 文件图标与打开方式（完全不碰 HKEY_CLASSES_ROOT\.py）
+//  编译：x86_64-w64-mingw32-g++ -std=c++17 -O2 -s -municode -mwindows \
+//         -static -static-libgcc -static-libstdc++ setup.cpp setup_res.o -o Setup.exe
+// ============================================================
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define _WIN32_WINNT 0x0601
+
+#include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <shellapi.h>
+#include <knownfolders.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string>
+#include <vector>
+#include <wchar.h>
+#include "miniz.h"
+
+// ---------------- 配色 ----------------
+static const COLORREF C_BG       = RGB(24, 25, 30);
+static const COLORREF C_PANEL    = RGB(34, 36, 44);
+static const COLORREF C_BORDER   = RGB(56, 60, 72);
+static const COLORREF C_TEXT     = RGB(216, 220, 229);
+static const COLORREF C_DIM      = RGB(130, 138, 156);
+static const COLORREF C_ACCENT   = RGB(59, 130, 246);
+static const COLORREF C_ACCENT_H= RGB(88, 152, 255);
+static const COLORREF C_YELLOW   = RGB(255, 212, 59);
+
+// ---------------- 资源 ----------------
+#include "version.h"
+#define V_S(x) #x
+#define V_W(x) L"" V_S(x)
+#define SETUP_VER       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#if VER_MAJOR == 0
+#define SETUP_VER_TEXT  SETUP_VER L"" " 测试版"
+#else
+#define SETUP_VER_TEXT  SETUP_VER
+#endif
+
+#define RES_EXE     101
+#define RES_STDCXX  102
+#define RES_LIBGCC  103
+#define RES_PYICO   104
+#define RES_LIBMGR  105
+#define RES_SETTINGS 106
+#define RES_LAUNCH  107
+#define RES_PYRT    200   // 内置 Python 运行时（runtime.zip，11 MB）
+#define RT_RCDATA_ID 10
+
+// ---------------- 控件 ----------------
+#define IDC_TITLE     1001
+#define IDC_SUB       1002
+#define IDC_LBLPATH   1003
+#define IDC_PATH      1004
+#define IDC_BROWSE    1005
+#define IDC_NOTE      1006
+#define IDC_PROGRESS  1007
+#define IDC_INSTALL   1008
+#define IDC_CANCEL    1009
+
+static HINSTANCE g_hInst = NULL;
+static HWND g_hMain = NULL, g_hTitle = NULL, g_hSub = NULL, g_hLbl = NULL;
+static HWND g_hPath = NULL, g_hBrowse = NULL, g_hNote = NULL;
+static HWND g_hProg = NULL, g_hInstall = NULL, g_hCancel = NULL;
+static HFONT g_fTitle = NULL, g_fUI = NULL, g_fSmall = NULL;
+static HBRUSH g_brBg = NULL;
+static HICON  g_iconBig = NULL, g_iconSmall = NULL;
+static int g_dpi = 96;
+static int g_hover = 0;
+static bool g_installing = false;
+
+static void PumpMain();
+
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static HFONT MakeFont(int pt, int weight, const wchar_t* face) {
+    LOGFONTW lf;
+    ZeroMemory(&lf, sizeof(lf));
+    lf.lfHeight = -MulDiv(pt, g_dpi, 72);
+    lf.lfWeight = weight;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
+    return CreateFontIndirectW(&lf);
+}
+
+static std::wstring GetSelfPath() {
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(NULL, buf, MAX_PATH);
+    return std::wstring(buf);
+}
+
+static bool ExtractRes(HINSTANCE h, int id, const std::wstring& outPath) {
+    HRSRC hr = FindResourceW(h, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(RT_RCDATA_ID));
+    if (!hr) return false;
+    DWORD sz = SizeofResource(h, hr);
+    HGLOBAL hg = LoadResource(h, hr);
+    if (!hg) return false;
+    void* data = LockResource(hg);
+    if (!data || sz == 0) return false;
+
+    HANDLE f = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(f, data, sz, &written, NULL);
+    CloseHandle(f);
+    return ok && written == sz;
+}
+
+// 把内嵌的 runtime.zip 释放并解压到 <安装目录>\python
+static std::wstring Utf8ToW(const char* s) {
+    if (!s || !*s) return std::wstring();
+    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (need <= 1) return std::wstring();
+    std::wstring w((size_t)need, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], need);
+    w.resize((size_t)need - 1);
+    return w;
+}
+
+static bool ExtractPythonRuntime(const std::wstring& dir) {
+    std::wstring pydir = dir + L"\\python";
+    if (PathFileExistsW((pydir + L"\\python.exe").c_str())) return true;  // 已经有了就不重复解
+
+    HRSRC hr = FindResourceW(g_hInst, MAKEINTRESOURCEW(RES_PYRT), MAKEINTRESOURCEW(RT_RCDATA_ID));
+    if (!hr) return true;   // 包里没内嵌运行时（老包）就跳过
+    DWORD sz = SizeofResource(g_hInst, hr);
+    HGLOBAL hg = LoadResource(g_hInst, hr);
+    void* data = hg ? LockResource(hg) : NULL;
+    if (!data || !sz) return false;
+
+    SHCreateDirectoryExW(NULL, pydir.c_str(), NULL);
+
+    mz_zip_archive zip;
+    ZeroMemory(&zip, sizeof(zip));
+    if (!mz_zip_reader_init_mem(&zip, data, (size_t)sz, 0)) return false;
+
+    bool ok = true;
+    mz_uint num = mz_zip_reader_get_num_files(&zip);
+    for (mz_uint i = 0; i < num; i++) {
+        mz_zip_archive_file_stat st;
+        if (!mz_zip_reader_file_stat(&zip, i, &st)) continue;
+        std::wstring rel = Utf8ToW(st.m_filename);
+        for (size_t k = 0; k < rel.size(); k++) if (rel[k] == L'/') rel[k] = L'\\';
+        if (rel.empty()) continue;
+        std::wstring out = pydir + L"\\" + rel;
+
+        if (mz_zip_reader_is_file_a_directory(&zip, i)) {
+            SHCreateDirectoryExW(NULL, out.c_str(), NULL);
+            continue;
+        }
+        size_t sl = out.find_last_of(L'\\');
+        if (sl != std::wstring::npos) SHCreateDirectoryExW(NULL, out.substr(0, sl).c_str(), NULL);
+
+        size_t outsz = 0;
+        void* buf = mz_zip_reader_extract_to_heap(&zip, i, &outsz, 0);
+        if (!buf) { ok = false; continue; }
+        HANDLE f = CreateFileW(out.c_str(), GENERIC_WRITE, 0, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(f, buf, (DWORD)outsz, &written, NULL);
+            CloseHandle(f);
+            if (written != (DWORD)outsz) ok = false;
+        } else {
+            ok = false;
+        }
+        mz_free(buf);
+        if ((i % 8) == 0) PumpMain();
+    }
+    mz_zip_reader_end(&zip);
+    return ok;
+}
+
+// ---------------- 快捷方式 ----------------
+static bool CreateShortcut(const std::wstring& lnkPath, const std::wstring& target,
+                           const std::wstring& workDir, const std::wstring& iconPath) {
+    IShellLinkW* sl = NULL;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                  IID_IShellLinkW, (void**)&sl);
+    if (FAILED(hr) || !sl) return false;
+
+    sl->SetPath(target.c_str());
+    sl->SetWorkingDirectory(workDir.c_str());
+    sl->SetDescription(L"Python 编辑器");
+    if (!iconPath.empty()) sl->SetIconLocation(iconPath.c_str(), 0);
+
+    IPersistFile* pf = NULL;
+    hr = sl->QueryInterface(IID_IPersistFile, (void**)&pf);
+    bool ok = false;
+    if (SUCCEEDED(hr) && pf) {
+        ok = SUCCEEDED(pf->Save(lnkPath.c_str(), TRUE));
+        pf->Release();
+    }
+    sl->Release();
+    return ok;
+}
+
+static std::wstring KnownFolder(REFKNOWNFOLDERID id) {
+    wchar_t* p = NULL;
+    if (FAILED(SHGetKnownFolderPath(id, 0, NULL, &p)) || !p) return std::wstring();
+    std::wstring s(p);
+    CoTaskMemFree(p);
+    return s;
+}
+
+// ---------------- 注册表 ----------------
+static std::wstring g_verBad;   // 装完对版本时没对上的组件名
+static const wchar_t* UNINST_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PyEditor";
+
+static void WriteUninstallEntry(const std::wstring& dir) {
+    HKEY k = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, UNINST_KEY, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS)
+        return;
+
+    auto setStr = [&](const wchar_t* name, const std::wstring& val) {
+        RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)val.c_str(),
+                       (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+    };
+    auto setDword = [&](const wchar_t* name, DWORD v) {
+        RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    };
+
+    setStr(L"DisplayName", std::wstring(L"Python 编辑器 ") + SETUP_VER_TEXT);
+    setStr(L"DisplayVersion", SETUP_VER);
+    setStr(L"Publisher", L"PyEdit");
+    setStr(L"InstallLocation", dir);
+    setStr(L"DisplayIcon", dir + L"\\PyEditor.exe");
+    setStr(L"UninstallString", L"\"" + dir + L"\\Uninstall.exe\" /uninstall");
+    setStr(L"QuietUninstallString", L"\"" + dir + L"\\Uninstall.exe\" /uninstall /q");
+    setDword(L"NoModify", 1);
+    setDword(L"NoRepair", 1);
+
+    HANDLE f = CreateFileW((dir + L"\\PyEditor.exe").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz;
+        GetFileSizeEx(f, &sz);
+        CloseHandle(f);
+        setDword(L"EstimatedSize", (DWORD)(sz.QuadPart / 1024));
+    }
+    RegCloseKey(k);
+}
+
+static void RemoveUninstallEntry() {
+    RegDeleteTreeW(HKEY_CURRENT_USER, UNINST_KEY);
+}
+
+// ---------------- 安装 ----------------
+static void SetProgress(HWND h, int percent) {
+    if (h) SendMessageW(h, PBM_SETPOS, (WPARAM)percent, 0);
+    // 让进度条即时刷新
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+
+// ---------------- 覆盖安装：先清旧版 ----------------
+// 安装过程中主线程一直忙，不泵消息窗口就会被系统标成“未响应”
+static bool g_pumping = false;
+static void PumpMain() {
+    if (g_pumping) return;
+    g_pumping = true;
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        if (m.message == WM_QUIT) continue;
+        // 安装进行中不理会关闭窗口，免得半截中断
+        if (g_installing && m.message == WM_CLOSE && m.hwnd == g_hMain) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    g_pumping = false;
+}
+
+// 一边等一边泵消息
+static void WaitWithPump(HANDLE h, DWORD ms) {
+    DWORD step = 40;
+    DWORD waited = 0;
+    while (waited < ms) {
+        DWORD r = WaitForSingleObject(h, step);
+        if (r == WAIT_OBJECT_0) return;
+        PumpMain();
+        waited += step;
+    }
+    PumpMain();
+}
+
+static void RunHidden(const std::wstring& cmd, DWORD waitMs) {
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring c = cmd;
+    if (CreateProcessW(NULL, &c[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitWithPump(pi.hProcess, waitMs);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static int CountEditorProcesses() {
+    int n = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"PyEditor.exe") == 0) n++;
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    return n;
+}
+
+static bool g_editorWasRunning = false;
+
+// 请编辑器自己关窗口：它会先把标签/未保存内容写进会话，再退出
+static BOOL CALLBACK EnumEditorWndProc(HWND h, LPARAM lp) {
+    wchar_t cls[64] = { 0 };
+    GetClassNameW(h, cls, 64);
+    if (_wcsicmp(cls, L"PyEditorMain") == 0) {
+        PostMessageW(h, WM_CLOSE, 0, 0);
+        *(bool*)lp = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+static void RequestEditorQuit(int waitMs) {
+    bool found = false;
+    EnumWindows(EnumEditorWndProc, (LPARAM)&found);
+    if (!found) return;
+    for (int t = 0; t < waitMs; t += 200) {
+        if (CountEditorProcesses() == 0) return;
+        Sleep(200);
+    }
+}
+
+// 结束正在运行的编辑器（不弹任何窗口）：taskkill + 逐进程 TerminateProcess 双保险
+static void KillEditorProcesses() {
+    RunHidden(L"taskkill /IM PyEditor.exe /F", 3000);
+    for (int pass = 0; pass < 5; pass++) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe;
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (_wcsicmp(pe.szExeFile, L"PyEditor.exe") == 0) {
+                        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                        if (h) {
+                            TerminateProcess(h, 1);
+                            WaitForSingleObject(h, 2000);
+                            CloseHandle(h);
+                        }
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        Sleep(500);
+        if (CountEditorProcesses() == 0) break;
+    }
+}
+
+static bool WaitFileGone(const std::wstring& path, int totalMs) {
+    for (int t = 0; t < totalMs; t += 200) {
+        if (!PathFileExistsW(path.c_str())) return true;
+        PumpMain();
+        Sleep(180);
+    }
+    return !PathFileExistsW(path.c_str());
+}
+
+// 按进程名数个数（卸载器会把自己复制成 %TEMP%\PyEditUninst.exe 异步跑）
+static int CountProcessByName(const wchar_t* name) {
+    int n = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, name) == 0) n++;
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    return n;
+}
+
+static void WaitProcessGoneByName(const wchar_t* name, int totalMs) {
+    for (int t = 0; t < totalMs; t += 200) {
+        if (CountProcessByName(name) == 0) return;
+        PumpMain();
+        Sleep(180);
+    }
+}
+
+// 删掉本产品的 4 个文件（重试，防止句柄没释放）
+static void DeleteOurFiles(const std::wstring& dir, int rounds) {
+    const wchar_t* names[5] = {L"PyEditor.exe", L"libstdc++-6.dll",
+                               L"libgcc_s_seh-1.dll", L"Uninstall.exe", L"PyEditLaunch.exe"};
+    for (int r = 0; r < rounds; r++) {
+        bool allGone = true;
+        for (int i = 0; i < 5; i++) {
+            std::wstring p = dir + L"\\" + names[i];
+            if (PathFileExistsW(p.c_str())) {
+                if (!DeleteFileW(p.c_str())) allGone = false;
+            }
+        }
+        if (allGone) break;
+        PumpMain();
+        Sleep(400);
+    }
+}
+
+// ---------------- 版本号 ----------------
+static std::vector<int> ParseVersion(const std::wstring& v) {
+    std::vector<int> out;
+    std::wstring cur;
+    for (size_t i = 0; i <= v.size(); i++) {
+        wchar_t c = (i < v.size()) ? v[i] : L'.';
+        if (c >= L'0' && c <= L'9') {
+            cur.push_back(c);
+        } else {
+            if (!cur.empty()) { out.push_back(_wtoi(cur.c_str())); cur.clear(); }
+        }
+    }
+    while (out.size() < 4) out.push_back(0);
+    return out;
+}
+
+// 返回 1:a>b  0:相等  -1:a<b
+static int CompareVersion(const std::wstring& a, const std::wstring& b) {
+    std::vector<int> x = ParseVersion(a), y = ParseVersion(b);
+    for (size_t i = 0; i < 4; i++) {
+        if (x[i] != y[i]) return x[i] > y[i] ? 1 : -1;
+    }
+    return 0;
+}
+
+// 读已安装版本：注册表优先，其次 exe 的版本资源；读不到返回空
+static std::wstring ReadInstalledVersion(const std::wstring& dir) {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, UNINST_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t loc[MAX_PATH * 2] = L"", ver[128] = L"";
+        DWORD s1 = sizeof(loc), s2 = sizeof(ver), t1 = 0, t2 = 0;
+        bool okLoc = RegQueryValueExW(k, L"InstallLocation", NULL, &t1, (BYTE*)loc, &s1) == ERROR_SUCCESS;
+        bool okVer = RegQueryValueExW(k, L"DisplayVersion", NULL, &t2, (BYTE*)ver, &s2) == ERROR_SUCCESS;
+        RegCloseKey(k);
+        if (okLoc && okVer) {
+            std::wstring a = loc, b = dir;
+            for (size_t i = 0; i < a.size(); i++) a[i] = towlower(a[i]);
+            for (size_t i = 0; i < b.size(); i++) b[i] = towlower(b[i]);
+            while (!a.empty() && (a.back() == L'\\' || a.back() == L' ')) a.pop_back();
+            while (!b.empty() && (b.back() == L'\\' || b.back() == L' ')) b.pop_back();
+            if (a == b) return ver;
+        }
+    }
+
+    std::wstring exe = dir + L"\\PyEditor.exe";
+    if (!PathFileExistsW(exe.c_str())) return L"";
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(exe.c_str(), &dummy);
+    if (sz == 0) return L"";
+    std::vector<BYTE> buf(sz);
+    if (!GetFileVersionInfoW(exe.c_str(), 0, sz, buf.data())) return L"";
+    VS_FIXEDFILEINFO* fi = NULL;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", (void**)&fi, &len) || !fi) return L"";
+    wchar_t outv[64];
+    swprintf_s(outv, L"%u.%u.%u", HIWORD(fi->dwFileVersionMS),
+               LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS));
+    return outv;
+}
+
+// 安装包自己的版本号（= version.h）
+static std::wstring PackVersionText() {
+    wchar_t b[64];
+    swprintf_s(b, L"%d.%d.%d", (int)VER_MAJOR, (int)VER_MINOR, (int)VER_PATCH);
+    return b;
+}
+
+// 读任意 exe 的文件版本串，读不到返回空
+static std::wstring FileVersionOf(const std::wstring& path) {
+    if (!PathFileExistsW(path.c_str())) return L"";
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (sz == 0) return L"";
+    std::vector<BYTE> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return L"";
+    VS_FIXEDFILEINFO* fi = NULL;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", (void**)&fi, &len) || !fi) return L"";
+    wchar_t outv[64];
+    swprintf_s(outv, L"%u.%u.%u", HIWORD(fi->dwFileVersionMS),
+               LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS));
+    return outv;
+}
+
+// 装完对版本：把每个组件跟安装包版本比一遍，不对就杀掉进程重写，
+// 还是不对就记进 bad 让上层报错（以前这里静默失败，结果设置窗口还是老版）
+static bool EnsureComponent(HINSTANCE h, int res, const std::wstring& path,
+                            const wchar_t* name, std::wstring& bad) {
+    std::wstring want = PackVersionText();
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (FileVersionOf(path) == want) return true;
+        if (attempt == 0) {
+            std::wstring cmd = std::wstring(L"taskkill /IM ") + name + L" /F";
+            RunHidden(cmd.c_str(), 3000);
+            Sleep(400);
+        }
+        DeleteFileW(path.c_str());
+        ExtractRes(h, res, path);
+        Sleep(200);
+    }
+    std::wstring got = FileVersionOf(path);
+    if (got == want) return true;
+    if (!bad.empty()) bad += L"、";
+    bad += std::wstring(name) + L"（现为 " + (got.empty() ? std::wstring(L"读不到版本") : got) + L"）";
+    return false;
+}
+
+// 目标目录里有没有装过我们这套（exe / 卸载器 / 注册表项任一命中）
+static bool HasOldInstall(const std::wstring& dir) {
+    if (PathFileExistsW((dir + L"\\PyEditor.exe").c_str())) return true;
+    if (PathFileExistsW((dir + L"\\Uninstall.exe").c_str())) return true;
+    HKEY k = NULL;
+    std::wstring loc;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, UNINST_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t buf[MAX_PATH * 2] = L"";
+        DWORD sz = sizeof(buf), type = 0;
+        if (RegQueryValueExW(k, L"InstallLocation", NULL, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS)
+            loc = buf;
+        RegCloseKey(k);
+    }
+    if (!loc.empty()) {
+        std::wstring a = loc, b = dir;
+        for (size_t i = 0; i < a.size(); i++) a[i] = towlower(a[i]);
+        for (size_t i = 0; i < b.size(); i++) b[i] = towlower(b[i]);
+        while (!a.empty() && (a.back() == L'\\' || a.back() == L' ')) a.pop_back();
+        while (!b.empty() && (b.back() == L'\\' || b.back() == L' ')) b.pop_back();
+        if (a == b) return true;
+    }
+    return false;
+}
+
+// ---------------- 增量更新：文件比对 ----------------
+static bool FilesEqual(const std::wstring& a, const std::wstring& b) {
+    HANDLE fa = CreateFileW(a.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fa == INVALID_HANDLE_VALUE) return false;
+    HANDLE fb = CreateFileW(b.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fb == INVALID_HANDLE_VALUE) { CloseHandle(fa); return false; }
+    LARGE_INTEGER sa, sb;
+    bool eq = false;
+    if (GetFileSizeEx(fa, &sa) && GetFileSizeEx(fb, &sb) && sa.QuadPart == sb.QuadPart) {
+        eq = true;
+        char ba[8192], bb[8192];
+        while (eq) {
+            DWORD ra = 0, rb = 0;
+            if (!ReadFile(fa, ba, sizeof(ba), &ra, NULL) || !ReadFile(fb, bb, sizeof(bb), &rb, NULL)) { eq = false; break; }
+            if (ra != rb) { eq = false; break; }
+            if (ra == 0) break;
+            if (memcmp(ba, bb, ra) != 0) { eq = false; break; }
+        }
+    }
+    CloseHandle(fa);
+    CloseHandle(fb);
+    return eq;
+}
+
+// 内嵌资源与磁盘上的文件是否完全一致
+static bool FileSameAsRes(int resId, const std::wstring& path) {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring tmpFile = std::wstring(tmp) + L"pyedit_cmp_" + std::to_wstring(resId) + L".bin";
+    if (!ExtractRes(g_hInst, resId, tmpFile)) return false;
+    bool same = FilesEqual(tmpFile, path);
+    DeleteFileW(tmpFile.c_str());
+    return same;
+}
+
+// 把旧版彻底清干净：杀进程 → 跑旧卸载器 → 等它删完 → 兜底删残留
+// forceDialog：旧卸载器支持 /force 时用它（跳过确认，但仍显示“正在卸载/卸载完成”）
+static bool SelfCleanup(const std::wstring& dir, const std::wstring& keep, int waitMs);
+
+static bool RemoveOldInstall(const std::wstring& dir, HWND hProg, bool forceDialog) {
+    std::wstring exePath  = dir + L"\\PyEditor.exe";
+    std::wstring unPath   = dir + L"\\Uninstall.exe";
+
+    // 1. 结束正在运行的编辑器，否则文件被占用卸不干净
+    //    （是否需要在装完后重启，已在点「安装」时记录，这里不覆盖）
+    RequestEditorQuit(6000);
+    KillEditorProcesses();
+    if (hProg) SetProgress(hProg, 8);
+
+    // 2. 不再调用旧卸载器整目录删除 —— 它会把 logs 和内置 python 一起清掉，
+    //    更新完用户发现日志没了、下次启动还要重新解压 21MB 运行时。
+    //    改成安装器派生隐藏副本，只删我们自己发布的 exe / dll / 图标，
+    //    logs、内置 python、用户自己放进目录的东西全部保留。
+    (void)unPath;
+    (void)forceDialog;
+    SelfCleanup(dir, L"", 25000);
+    if (hProg) SetProgress(hProg, 18);
+    WaitFileGone(exePath, 20000);
+    if (hProg) SetProgress(hProg, 26);
+
+    // 3. 兜底：直接删我们自己的几个文件（旧版残留 / 没有卸载器的情况）
+    DeleteOurFiles(dir, 8);
+    if (hProg) SetProgress(hProg, 30);
+
+    // 4. 还删不掉说明进程没退干净，再来一轮
+    if (PathFileExistsW(exePath.c_str())) {
+        KillEditorProcesses();
+        Sleep(800);
+        DeleteOurFiles(dir, 8);
+    }
+    return !PathFileExistsW(exePath.c_str());
+}
+
+static void BusyPump();
+
+// 安装程序自己当卸载器：派生一个隐藏的自身副本，只删要换的文件，留日志/配置/运行时
+// 子进程干完写 flag，前台看到 flag 且子进程退出才继续写新文件
+static bool SelfCleanup(const std::wstring& dir, const std::wstring& keep, int waitMs) {
+    std::wstring flag = dir + L"\\_cleanup.done";
+    DeleteFileW(flag.c_str());
+    std::wstring self = GetSelfPath();
+    std::wstring cmd = L"\"" + self + L"\" /partialdo \"" + dir + L"\" /keep \"" + keep +
+                       L"\" /q /flag \"" + flag + L"\"";
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    if (!CreateProcessW(self.c_str(), buf.data(), NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+
+    bool exited = false, flagged = false;
+    int waited = 0;
+    while (waited < waitMs) {
+        if (!exited) {
+            DWORD r = WaitForSingleObject(pi.hProcess, 150);
+            if (r == WAIT_OBJECT_0) exited = true;
+        } else {
+            Sleep(120);
+            waited += 120;
+        }
+        if (PathFileExistsW(flag.c_str())) flagged = true;
+        if (exited && flagged) break;
+        if (!exited) waited += 160;
+        PumpMain();
+    }
+    if (!exited) WaitForSingleObject(pi.hProcess, 4000);
+    CloseHandle(pi.hProcess);
+    DeleteFileW(flag.c_str());
+    return flagged;
+}
+
+static void RegSetStr(const std::wstring& key, const wchar_t* name, const std::wstring& val) {
+    HKEY k = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)val.c_str(),
+                   (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+
+// 注册“用本编辑器打开 .py”，但图标使用内置的 Python 官方图标（资源 ID 3）
+static void WritePyAssociation(const std::wstring& dir) {
+    std::wstring launch = dir + L"\\PyEditLaunch.exe";
+    if (!PathFileExistsW((dir + L"\\pyfile.ico").c_str()))
+        ExtractRes(g_hInst, RES_PYICO, dir + L"\\pyfile.ico");
+    // 只在“打开方式”里登记本程序，不建 ProgId、不写 .py\OpenWithProgids、不动默认打开方式。
+    // 登记的是引导程序：双击 .py 时先看设置里的“编辑/运行”，再决定怎么起主程序。
+    // 老版本登记过 PyEditor.exe，这里顺手清掉，免得打开方式里出现两个同名项。
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\PyEditor.exe");
+
+    std::wstring app = L"Software\\Classes\\Applications\\PyEditLaunch.exe";
+    RegSetStr(app + L"\\DefaultIcon", NULL, L"\"" + dir + L"\\pyfile.ico\"");
+    RegSetStr(app, L"FriendlyAppName", L"Python 编辑器");
+    RegSetStr(app + L"\\SupportedTypes", L".py", L"");
+    RegSetStr(app + L"\\shell\\open\\command", NULL, L"\"" + launch + L"\" \"%1\"");
+}
+
+static void MarkAnnouncePending() {
+    std::wstring local = KnownFolder(FOLDERID_LocalAppData);
+    if (local.empty()) return;
+    std::wstring dir = local + L"\\PyEditor";
+    SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+    std::wstring flag = dir + L"\\announce.flag";
+    HANDLE h = CreateFileW(flag.c_str(), GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(h, "1", 1, &w, NULL);
+        CloseHandle(h);
+    }
+}
+
+static bool DoInstall(const std::wstring& dir) {
+    // 递归创建目录，父目录不存在也能建
+    SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+    if (!PathFileExistsW(dir.c_str())) return false;
+
+    SetProgress(g_hProg, 35);
+
+    if (!ExtractRes(g_hInst, RES_EXE, dir + L"\\PyEditor.exe")) return false;
+    // 下面两个组件必须写成功，不然装完会出现“主程序新版、设置老版”的混合状态
+
+    SetProgress(g_hProg, 55);
+
+    SetProgress(g_hProg, 72);
+
+    ExtractRes(g_hInst, RES_PYICO, dir + L"\\pyfile.ico");
+    // 两个独立组件（库管理 / 设置）
+    if (!ExtractRes(g_hInst, RES_LIBMGR, dir + L"\\PyLibMgr.exe")) return false;
+    if (!ExtractRes(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe")) return false;
+    // 引导程序：.py 的“打开方式”指向它
+    if (!ExtractRes(g_hInst, RES_LAUNCH, dir + L"\\PyEditLaunch.exe")) return false;
+    // 内置 Python 运行时（首次安装解压一份，更新时已存在就跳过）
+    ExtractPythonRuntime(dir);
+    SetProgress(g_hProg, 84);
+
+    // 卸载程序 = 安装程序自身副本
+    std::wstring self = GetSelfPath();
+    std::wstring uninst = dir + L"\\Uninstall.exe";
+    CopyFileW(self.c_str(), uninst.c_str(), FALSE);
+
+    // 快捷方式
+    std::wstring desktop = KnownFolder(FOLDERID_Desktop);
+    if (!desktop.empty())
+        CreateShortcut(desktop + L"\\Python 编辑器.lnk", dir + L"\\PyEditor.exe",
+                       dir, dir + L"\\PyEditor.exe");
+
+    std::wstring programs = KnownFolder(FOLDERID_Programs);
+    if (!programs.empty()) {
+        std::wstring menuDir = programs + L"\\Python 编辑器";
+        CreateDirectoryW(menuDir.c_str(), NULL);
+        CreateShortcut(menuDir + L"\\Python 编辑器.lnk", dir + L"\\PyEditor.exe",
+                       dir, dir + L"\\PyEditor.exe");
+        CreateShortcut(menuDir + L"\\卸载 Python 编辑器.lnk", uninst,
+                       dir, uninst);
+    }
+
+    SetProgress(g_hProg, 92);
+    WritePyAssociation(dir);
+    WriteUninstallEntry(dir);
+    MarkAnnouncePending();   // 每次安装/更新都写一次：编辑器首次启动弹公告，弹完删除
+
+    // —— 最后统一对一遍版本号：主程序 / 设置 / 库管理 三个必须都是这一版
+    {
+        std::wstring bad;
+        EnsureComponent(g_hInst, RES_EXE,      dir + L"\\PyEditor.exe",  L"PyEditor.exe",  bad);
+        EnsureComponent(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe", L"PySettings.exe", bad);
+        EnsureComponent(g_hInst, RES_LIBMGR,    dir + L"\\PyLibMgr.exe",  L"PyLibMgr.exe",  bad);
+        if (!bad.empty()) g_verBad = bad;   // 只记录，不打断安装：装完再提示，别把用户卡在半路
+    }
+    SetProgress(g_hProg, 100);
+
+    // 安装完成标记：记下这一版装完了，下次启动能一眼看出是不是半截中断的安装
+    {
+        HANDLE f = CreateFileW((dir + L"\\_install.done").c_str(), GENERIC_WRITE, 0, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            std::wstring vw = PackVersionText();
+            char vb[64] = {0};
+            int vn = WideCharToMultiByte(CP_UTF8, 0, vw.c_str(), (int)vw.size(), vb, 60, NULL, NULL);
+            DWORD w = 0;
+            if (vn > 0) WriteFile(f, vb, (DWORD)vn, &w, NULL);
+            CloseHandle(f);
+        }
+    }
+
+    // 刷新资源管理器图标缓存，否则桌面/开始菜单还挂着旧图标
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, (dir + L"\\PyEditor.exe").c_str(), NULL);
+    {
+        std::wstring deskLnk = KnownFolder(FOLDERID_Desktop) + L"\\Python 编辑器.lnk";
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, deskLnk.c_str(), NULL);
+    }
+    return true;
+}
+
+// ---------------- 卸载 ----------------
+static void DeleteShortcutFiles() {
+    std::wstring desktop = KnownFolder(FOLDERID_Desktop);
+    if (!desktop.empty())
+        DeleteFileW((desktop + L"\\Python 编辑器.lnk").c_str());
+
+    std::wstring programs = KnownFolder(FOLDERID_Programs);
+    if (!programs.empty()) {
+        std::wstring menuDir = programs + L"\\Python 编辑器";
+        DeleteFileW((menuDir + L"\\Python 编辑器.lnk").c_str());
+        DeleteFileW((menuDir + L"\\卸载 Python 编辑器.lnk").c_str());
+        RemoveDirectoryW(menuDir.c_str());
+    }
+}
+
+// 递归删除目录内容（logs 子目录也要清掉，否则 RemoveDirectory 会失败）
+static void DeleteTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring p = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DeleteTree(p);
+            else DeleteFileW(p.c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+// 跟 DeleteTree 一样，但跳过指定名字的目录/文件（卸载时保留 logs）
+static void DeleteTreeExcept(const std::wstring& dir, const std::wstring& keepName) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (_wcsicmp(fd.cFileName, keepName.c_str()) == 0) continue;
+        std::wstring p = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DeleteTree(p);
+        else DeleteFileW(p.c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    // 目录本身留着（里面有 logs），别把空的安装目录也删掉
+}
+
+// ---------------- 卸载进度小窗 ----------------
+static HWND g_busy = NULL, g_busyLbl = NULL, g_busyBar = NULL;
+
+static LRESULT CALLBACK BusyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)w;
+        RECT rc;
+        GetClientRect(h, &rc);
+        FillRect(dc, &rc, g_brBg);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        SetBkMode((HDC)w, TRANSPARENT);
+        SetTextColor((HDC)w, C_TEXT);
+        return (LRESULT)g_brBg;
+    }
+    case WM_CLOSE:
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void BusyPump() {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+static void BusyShow(const wchar_t* text) {
+    if (g_busy) return;
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = BusyProc;
+    wc.hInstance = g_hInst;
+    wc.hbrBackground = g_brBg;
+    wc.lpszClassName = L"PyBusy";
+    RegisterClassExW(&wc);
+
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int wpx = S(360), hpx = S(132);
+    int cx = wa.left + ((wa.right - wa.left) - wpx) / 2;
+    int cy = wa.top + ((wa.bottom - wa.top) - hpx) / 2;
+    g_busy = CreateWindowExW(WS_EX_TOOLWINDOW, L"PyBusy", L"Python 编辑器",
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                             cx, cy, wpx, hpx, NULL, NULL, g_hInst, NULL);
+    if (!g_busy) return;
+    g_busyLbl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_CENTER,
+                                S(16), S(20), wpx - S(32), S(28), g_busy, NULL, g_hInst, NULL);
+    HFONT f = g_fUI ? g_fUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    SendMessageW(g_busyLbl, WM_SETFONT, (WPARAM)f, TRUE);
+    g_busyBar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+                                WS_CHILD | WS_VISIBLE | PBS_MARQUEE,
+                                S(16), S(62), wpx - S(32), S(18), g_busy, NULL, g_hInst, NULL);
+    SendMessageW(g_busyBar, PBM_SETMARQUEE, TRUE, 60);
+    ShowWindow(g_busy, SW_SHOWNORMAL);
+    UpdateWindow(g_busy);
+    BusyPump();
+}
+
+static void BusyClose() {
+    if (g_busy) {
+        DestroyWindow(g_busy);
+        g_busy = NULL;
+        g_busyLbl = NULL;
+        g_busyBar = NULL;
+        BusyPump();
+    }
+}
+
+// ---------------- 局部卸载（增量更新用） ----------------
+static bool KeepListHas(const std::wstring& keepLower, const std::wstring& name) {
+    std::wstring n = name;
+    for (size_t i = 0; i < n.size(); i++) n[i] = towlower(n[i]);
+    std::wstring list = L"," + keepLower + L",";
+    return list.find(L"," + n + L",") != std::wstring::npos;
+}
+
+// 只删我们发布的组件；白名单里的保留；用户自己的文件不碰
+static void PartialRemoveFiles(const std::wstring& dir, const std::wstring& keepLower) {
+    const wchar_t* names[] = {
+        L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe", L"PyEditLaunch.exe",
+        L"pyfile.ico", L"Uninstall.exe",
+        L"libstdc++-6.dll", L"libgcc_s_seh-1.dll", L"libwinpthread-1.dll"
+    };
+    for (int i = 0; i < 9; i++) {
+        std::wstring name = names[i];
+        if (KeepListHas(keepLower, name)) continue;
+        std::wstring p = dir + L"\\" + name;
+        for (int r = 0; r < 4 && PathFileExistsW(p.c_str()); r++) {
+            DeleteFileW(p.c_str());
+            if (PathFileExistsW(p.c_str())) Sleep(250);
+            BusyPump();
+        }
+    }
+}
+
+// 卸载时清掉安装期写过的“打开方式”注册表项（老版本也会写 PyEditor.py / OpenWithProgids，这里一并清）
+static void RemovePyAssociation() {
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\PyEditor.py");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\PyEditor.exe");
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.py\\OpenWithProgids",
+                      0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, L"PyEditor.py");
+        RegCloseKey(k);
+    }
+}
+
+// /do <dir>：真正执行删除（此时本进程位于 %TEMP%）
+static void DoRemove(const std::wstring& dir) {
+    // 先关掉可能还在运行的程序
+    {
+        std::wstring cmd = L"taskkill /IM PyEditor.exe /F & taskkill /IM PySettings.exe /F & taskkill /IM PyLibMgr.exe /F";
+        STARTUPINFOW si;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&pi, sizeof(pi));
+        std::wstring mutableCmd = cmd;
+        if (CreateProcessW(NULL, &mutableCmd[0], NULL, NULL, FALSE,
+                           CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            while (WaitForSingleObject(pi.hProcess, 200) == WAIT_TIMEOUT) BusyPump();
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    Sleep(400);
+
+    // 先删注册表（否则文件删失败时还会留下死链），再删文件；文件删 3 次，防句柄没释放
+    RemovePyAssociation();
+    DeleteShortcutFiles();
+    RemoveUninstallEntry();
+    // 卸载保留 logs（出问题要能翻日志）和用户自己放进去的文件：
+    // 只清我们发布的 exe / dll / 图标 / 内置 python 运行时
+    for (int i = 0; i < 3; i++) {
+        DeleteTreeExcept(dir, L"logs");
+        if (!PathFileExistsW((dir + L"\\PyEditor.exe").c_str()) &&
+            !PathFileExistsW((dir + L"\\python").c_str())) break;
+        Sleep(200);
+    }
+
+    // 删掉临时目录里的自己（正在运行的 exe 删不掉，重启后删除兜底）
+    {
+        std::wstring self = GetSelfPath();
+        std::wstring inDir = dir + L"\\Uninstall.exe";
+        if (_wcsicmp(self.c_str(), inDir.c_str()) != 0) {
+            if (!DeleteFileW(self.c_str()))
+                MoveFileExW(self.c_str(), NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+}
+
+// ---------------- 安装界面绘制 ----------------
+static void DrawOwnButton(DRAWITEMSTRUCT* dis) {
+    int id = (int)dis->CtlID;
+    bool primary = (id == IDC_INSTALL);
+    bool hover = (g_hover == id);
+    bool disabled = g_installing && id != IDC_CANCEL;
+
+    COLORREF fill, border, textCol;
+    if (primary) {
+        fill = disabled ? RGB(52, 58, 70) : (hover ? C_ACCENT_H : C_ACCENT);
+        border = fill;
+        textCol = disabled ? C_DIM : RGB(255, 255, 255);
+    } else {
+        fill = hover && !disabled ? RGB(48, 52, 63) : C_PANEL;
+        border = C_BORDER;
+        textCol = disabled ? RGB(90, 96, 110) : C_TEXT;
+    }
+
+    HDC dc = dis->hDC;
+    // 先把整个按钮矩形铺成窗口底色，再裁圆角填色；否则裁掉的四个角露出系统按钮底色（白角）
+    FillRect(dc, &dis->rcItem, g_brBg);
+    HRGN rgn = CreateRoundRectRgn(0, 0, dis->rcItem.right + 1, dis->rcItem.bottom + 1, S(8), S(8));
+    HBRUSH b = CreateSolidBrush(fill);
+    SelectClipRgn(dc, rgn);
+    FillRect(dc, &dis->rcItem, b);
+    DeleteObject(b);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(rgn);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, 0, 0, dis->rcItem.right, dis->rcItem.bottom, S(8), S(8));
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+
+    wchar_t label[64];
+    GetWindowTextW(dis->hwndItem, label, 64);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, textCol);
+    HGDIOBJ of = SelectObject(dc, g_fUI);
+    DrawTextW(dc, label, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, of);
+}
+
+static void LayoutControls() {
+    if (!g_hMain) return;
+    RECT rc;
+    GetClientRect(g_hMain, &rc);
+    int W = rc.right, H = rc.bottom;
+
+    int pad = S(28);
+    int y = S(26);
+    MoveWindow(g_hTitle, pad, y, W - pad * 2, S(34), TRUE);
+    y += S(40);
+    MoveWindow(g_hSub, pad, y, W - pad * 2, S(24), TRUE);
+    y += S(52);
+    MoveWindow(g_hLbl, pad, y, W - pad * 2, S(20), TRUE);
+    y += S(26);
+
+    int browseW = S(92);
+    MoveWindow(g_hPath, pad, y, W - pad * 2 - browseW - S(10), S(34), TRUE);
+    MoveWindow(g_hBrowse, W - pad - browseW, y, browseW, S(34), TRUE);
+    y += S(56);
+
+    MoveWindow(g_hNote, pad, y, W - pad * 2, S(72), TRUE);
+
+    int progY = H - S(96);
+    MoveWindow(g_hProg, pad, progY, W - pad * 2, S(20), TRUE);
+
+    int btnW = S(104), btnH = S(38);
+    int by = H - S(56);
+    MoveWindow(g_hCancel, W - pad - btnW, by, btnW, btnH, TRUE);
+    MoveWindow(g_hInstall, W - pad - btnW * 2 - S(12), by, btnW, btnH, TRUE);
+}
+
+static LRESULT CALLBACK BtnSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                   UINT_PTR idSub, DWORD_PTR ref) {
+    (void)idSub; (void)ref;
+    int id = GetDlgCtrlID(hWnd);
+    if (msg == WM_MOUSEMOVE) {
+        if (g_hover != id) {
+            g_hover = id;
+            InvalidateRect(hWnd, NULL, TRUE);
+            TRACKMOUSEEVENT t;
+            ZeroMemory(&t, sizeof(t));
+            t.cbSize = sizeof(t);
+            t.dwFlags = TME_LEAVE;
+            t.hwndTrack = hWnd;
+            TrackMouseEvent(&t);
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        if (g_hover == id) {
+            g_hover = 0;
+            InvalidateRect(hWnd, NULL, TRUE);
+        }
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, BtnSubProc, idSub);
+    }
+    return DefSubclassProc(hWnd, msg, wParam, lParam);
+}
+
+static void FinishAndRun(const std::wstring& dir) {
+    if (!g_verBad.empty()) {
+        std::wstring m = L"这些组件没能更新到 " + PackVersionText() + L"：\n" + g_verBad +
+                         L"\n\n程序已经装好了，但这几个还是旧版本。"
+                         L"\n把它们全部关掉（或者重启一次电脑）再跑一遍安装包就能修好。";
+        MessageBoxW(g_hMain, m.c_str(), L"组件版本没对上", MB_ICONWARNING);
+        g_verBad.clear();
+    }
+    if (g_editorWasRunning) {
+        // 安装前本来是开着的：装完直接拉起来，标签和没保存的内容都靠会话恢复
+        std::wstring exe = dir + L"\\PyEditor.exe";
+        ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+        DestroyWindow(g_hMain);
+        return;
+    }
+    int r = MessageBoxW(g_hMain,
+        L"安装完成。\n\n已经在桌面和开始菜单创建了快捷方式，\n"
+        L"也可以在「设置 → 应用 → 已安装的应用」里卸载。\n\n要现在打开 Python 编辑器吗？",
+        L"安装完成", MB_YESNO | MB_ICONINFORMATION);
+    if (r == IDYES) {
+        std::wstring exe = dir + L"\\PyEditor.exe";
+        ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+    }
+    DestroyWindow(g_hMain);
+}
+
+static void OnInstallClicked() {
+    if (g_installing) return;
+    wchar_t buf[MAX_PATH * 2] = L"";
+    GetWindowTextW(g_hPath, buf, MAX_PATH * 2);
+    std::wstring dir = buf;
+    while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'\\')) dir.pop_back();
+    if (dir.empty()) {
+        MessageBoxW(g_hMain, L"请先填写安装目录。", L"提示", MB_ICONWARNING);
+        return;
+    }
+    if (dir.size() < 3) {
+        MessageBoxW(g_hMain, L"安装目录路径太短，请重新选择。", L"提示", MB_ICONWARNING);
+        return;
+    }
+
+    // 版本检查：读得到已装版本才比较；读不到就当作旧版本，直接覆盖
+    if (HasOldInstall(dir)) {
+        std::wstring installed = ReadInstalledVersion(dir);
+        if (!installed.empty()) {
+            int cmp = CompareVersion(SETUP_VER, installed);
+            if (cmp < 0) {
+                // 旧包不许压新版本：以前这里问一句“确定要装吗”，结果真有人点下去把新版降级了
+                std::wstring msg = L"这台机器上装的是更新版本 " + installed +
+                                   L"，而这个安装包是 " + std::wstring(SETUP_VER_TEXT) +
+                                   L"。\n\n旧版本的安装包不会覆盖新版本，这次不做任何改动。"
+                                   L"\n要重装新版，请用同版本或更新的安装包。";
+                MessageBoxW(g_hMain, msg.c_str(), L"不用装这个包", MB_ICONINFORMATION);
+                return;
+            }
+            // cmp == 0：同版本也强制覆盖一次（修坏掉的组件）；cmp > 0：直接升级
+        }
+    }
+
+    // 设置/库管理开着的话文件被占用，覆盖会失败，装完就还是老版本
+    RunHidden(L"taskkill /IM PySettings.exe /F", 3000);
+    RunHidden(L"taskkill /IM PyLibMgr.exe /F", 3000);
+    g_editorWasRunning = CountEditorProcesses() > 0;
+    if (g_editorWasRunning) {
+        RequestEditorQuit(8000);   // 只关窗口，安装流程照旧
+        KillEditorProcesses();
+    }
+    g_installing = true;
+    EnableWindow(g_hPath, FALSE);
+    EnableWindow(g_hBrowse, FALSE);
+    SetWindowTextW(g_hInstall, L"处理中…");
+    InvalidateRect(g_hInstall, NULL, TRUE);
+    ShowWindow(g_hProg, SW_SHOW);
+    SetProgress(g_hProg, 0);
+    UpdateWindow(g_hMain);
+
+    bool ok = true;
+
+    // 目标位置已有旧版：能增量就只删变动的组件，全变了才整套卸载重装
+    if (HasOldInstall(dir)) {
+        SetWindowTextW(g_hTitle, L"正在更新");
+        UpdateWindow(g_hMain);
+
+        std::wstring installed = ReadInstalledVersion(dir);
+        bool oldSupportsPartial = !installed.empty() &&
+                                  CompareVersion(installed, L"1.1.5") >= 0;
+        bool mainSame = FileSameAsRes(RES_EXE, dir + L"\\PyEditor.exe");
+        bool libSame  = FileSameAsRes(RES_LIBMGR, dir + L"\\PyLibMgr.exe");
+        bool setSame  = FileSameAsRes(RES_SETTINGS, dir + L"\\PySettings.exe");
+        bool lauSame  = FileSameAsRes(RES_LAUNCH, dir + L"\\PyEditLaunch.exe");
+        bool unSame   = FilesEqual(GetSelfPath(), dir + L"\\Uninstall.exe");
+        bool allChanged = !mainSame && !libSame && !setSame;
+
+        if (oldSupportsPartial && !allChanged) {
+            // 白名单：没变的组件 + 现存的旧 DLL（本次不再发布，但别把用户环境弄坏）
+            std::wstring keep;
+            auto addKeep = [&](const wchar_t* n) {
+                if (!keep.empty()) keep += L",";
+                keep += n;
+            };
+            if (mainSame) addKeep(L"PyEditor.exe");
+            if (libSame)  addKeep(L"PyLibMgr.exe");
+            if (setSame)  addKeep(L"PySettings.exe");
+            if (lauSame)  addKeep(L"PyEditLaunch.exe");
+            if (unSame)   addKeep(L"Uninstall.exe");
+            const wchar_t* dlls[3] = {L"libstdc++-6.dll", L"libgcc_s_seh-1.dll", L"libwinpthread-1.dll"};
+            for (int i = 0; i < 3; i++)
+                if (PathFileExistsW((dir + L"\\" + dlls[i]).c_str())) addKeep(dlls[i]);
+
+            std::wstring unPath = dir + L"\\Uninstall.exe";
+            if (!unSame && PathFileExistsW(unPath.c_str())) {
+                // 旧卸载器要换新：先改名，让别人跑它时不锁住原文件
+                std::wstring oldPath = dir + L"\\Uninstall.old.exe";
+                DeleteFileW(oldPath.c_str());
+                if (MoveFileExW(unPath.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+                    unPath = oldPath;
+            }
+            SetProgress(g_hProg, 14);
+            // 不跑旧卸载器（会弹窗、可能删配置），由本安装程序派生的隐藏副本自己删
+            SelfCleanup(dir, keep, 25000);
+            if (!mainSame) WaitFileGone(dir + L"\\PyEditor.exe", 12000);
+            Sleep(700);
+            std::wstring oldPath = dir + L"\\Uninstall.old.exe";
+            for (int i = 0; i < 6 && PathFileExistsW(oldPath.c_str()); i++) {
+                DeleteFileW(oldPath.c_str());
+                if (PathFileExistsW(oldPath.c_str())) Sleep(300);
+            }
+            ok = !PathFileExistsW((dir + L"\\PyEditor.exe").c_str()) || mainSame;
+        } else {
+            // 组件全变了：同样自己清（保留日志、prefs、会话和 python 运行时）
+            SetWindowTextW(g_hTitle, L"正在清理旧文件");
+            UpdateWindow(g_hMain);
+            SetProgress(g_hProg, 12);
+            bool cleaned = SelfCleanup(dir, L"", 30000);
+            ok = cleaned && (!PathFileExistsW((dir + L"\\PyEditor.exe").c_str()) ||
+                             WaitFileGone(dir + L"\\PyEditor.exe", 8000));
+            if (!ok) {
+                // 还有进程死咬着文件：走老路（调旧卸载器 / 暴力删）兜底
+                ok = RemoveOldInstall(dir, g_hProg, oldSupportsPartial);
+            }
+            SetProgress(g_hProg, 26);
+        }
+
+        if (!ok) {
+            MessageBoxW(g_hMain,
+                L"旧版本的文件删不掉，可能是编辑器还在后台运行或被别的程序占用。\n\n"
+                L"请关掉正在运行的 Python 编辑器窗口，或者重启一次电脑，再点「安装」。",
+                L"无法移除旧版本", MB_ICONERROR);
+        }
+    }
+
+    if (ok) {
+        SetWindowTextW(g_hTitle, L"正在安装");
+        SetProgress(g_hProg, 30);
+        UpdateWindow(g_hMain);
+        ok = DoInstall(dir);
+    }
+
+    g_installing = false;
+    if (ok) {
+        FinishAndRun(dir);
+    } else {
+        if (!g_verBad.empty()) {
+            std::wstring m = L"这些组件没能更新到 " + PackVersionText() +
+                             L"：\n" + g_verBad + L"\n\n一般是被杀毒软件或正在运行的程序占用。"
+                             L"\n关掉它们再点一次安装就行。";
+            MessageBoxW(g_hMain, m.c_str(), L"组件版本没对上", MB_ICONERROR);
+            g_verBad.clear();
+            EnableWindow(g_hPath, TRUE);
+            EnableWindow(g_hBrowse, TRUE);
+            SetWindowTextW(g_hInstall, L"安装");
+            SetWindowTextW(g_hTitle, (std::wstring(L"Python 编辑器 ") + SETUP_VER_TEXT + L" 安装程序").c_str());
+            ShowWindow(g_hProg, SW_HIDE);
+            return;
+        }
+        wchar_t msg[512];
+        swprintf_s(msg, L"安装失败（错误码 %lu）。\n\n可能是目录没有写入权限，或文件被杀毒软件占用。\n请换一个安装目录再试。",
+                   GetLastError());
+        MessageBoxW(g_hMain, msg, L"安装失败", MB_ICONERROR);
+        EnableWindow(g_hPath, TRUE);
+        EnableWindow(g_hBrowse, TRUE);
+        SetWindowTextW(g_hInstall, L"安装");
+        SetWindowTextW(g_hTitle, (std::wstring(L"Python 编辑器 ") + SETUP_VER_TEXT + L" 安装程序").c_str());
+        ShowWindow(g_hProg, SW_HIDE);
+        InvalidateRect(g_hInstall, NULL, TRUE);
+    }
+}
+
+static void BrowseFolder() {
+    wchar_t cur[MAX_PATH * 2] = L"";
+    GetWindowTextW(g_hPath, cur, MAX_PATH * 2);
+
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = g_hMain;
+    bi.lpszTitle = L"选择 Python 编辑器的安装目录";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH];
+    if (SHGetPathFromIDListW(pidl, path)) {
+        SetWindowTextW(g_hPath, path);
+    }
+    CoTaskMemFree(pidl);
+}
+
+static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        // 顶部强调条
+        RECT bar = {0, 0, rc.right, S(4)};
+        HBRUSH b = CreateSolidBrush(C_ACCENT);
+        FillRect(dc, &bar, b);
+        DeleteObject(b);
+        return 1;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
+        if (dis->CtlID == IDC_INSTALL || dis->CtlID == IDC_CANCEL || dis->CtlID == IDC_BROWSE) {
+            DrawOwnButton(dis);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetBkMode(dc, TRANSPARENT);
+        SetBkColor(dc, C_BG);
+        HWND h = (HWND)lParam;
+        if (h == g_hTitle) SetTextColor(dc, C_TEXT);
+        else if (h == g_hSub) SetTextColor(dc, C_DIM);
+        else if (h == g_hNote) SetTextColor(dc, C_DIM);
+        else SetTextColor(dc, C_TEXT);
+        return (LRESULT)g_brBg;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, RGB(40, 43, 52));
+        static HBRUSH brEdit = NULL;
+        if (!brEdit) brEdit = CreateSolidBrush(RGB(40, 43, 52));
+        return (LRESULT)brEdit;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (HIWORD(wParam) == BN_CLICKED || HIWORD(wParam) == 0) {
+            if (id == IDC_INSTALL) OnInstallClicked();
+            else if (id == IDC_CANCEL) {
+                if (g_installing) return 0;
+                DestroyWindow(hWnd);
+            } else if (id == IDC_BROWSE) BrowseFolder();
+        }
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        RECT bar = {0, 0, rc.right, S(4)};
+        HBRUSH b = CreateSolidBrush(C_ACCENT);
+        FillRect(dc, &bar, b);
+        DeleteObject(b);
+        // 底部按钮上方的分隔线
+        HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, 0, rc.bottom - S(72), NULL);
+        LineTo(dc, rc.right, rc.bottom - S(72));
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_CLOSE:
+        if (g_installing) return 0;
+        DestroyWindow(hWnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void CreateChildControls(HWND hWnd) {
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+        return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                               0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)id, g_hInst, NULL);
+    };
+
+    {
+        std::wstring t = std::wstring(L"Python 编辑器 ") + SETUP_VER_TEXT;
+        g_hTitle = mk(L"STATIC", t.c_str(), SS_LEFT, IDC_TITLE);
+    }
+    SendMessageW(g_hTitle, WM_SETFONT, (WPARAM)g_fTitle, TRUE);
+
+    g_hSub = mk(L"STATIC", L"一个轻量的 Python 代码编辑器 —— 选择安装位置后点「安装」即可。", SS_LEFT, IDC_SUB);
+    SendMessageW(g_hSub, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+
+    g_hLbl = mk(L"STATIC", L"安装目录", SS_LEFT, IDC_LBLPATH);
+    SendMessageW(g_hLbl, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+
+    g_hPath = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, IDC_PATH);
+    SendMessageW(g_hPath, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+    SendMessageW(g_hPath, EM_SETLIMITTEXT, MAX_PATH * 2, 0);
+
+    g_hBrowse = mk(L"BUTTON", L"浏览…", BS_OWNERDRAW, IDC_BROWSE);
+    SendMessageW(g_hBrowse, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+    SetWindowSubclass(g_hBrowse, BtnSubProc, 0, 0);
+
+    g_hNote = mk(L"STATIC",
+        L"会安装 PyEditor.exe（静态链接，不需要额外 DLL），并在桌面 / 开始菜单创建快捷方式；\r\n"
+        L"可以在「设置 → 应用」里找到卸载入口。\r\n"
+        L"不会改 .py 的图标和默认打开方式，只在右键「打开方式」里添加一项。",
+        SS_LEFT, IDC_NOTE);
+    SendMessageW(g_hNote, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
+
+    g_hProg = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH,
+                              0, 0, 10, 10, hWnd, (HMENU)IDC_PROGRESS, g_hInst, NULL);
+    SendMessageW(g_hProg, PBM_SETBKCOLOR, 0, (LPARAM)RGB(38, 40, 48));
+    SendMessageW(g_hProg, PBM_SETBARCOLOR, 0, (LPARAM)C_ACCENT);
+    SendMessageW(g_hProg, PBM_SETRANGE32, 0, 100);
+    ShowWindow(g_hProg, SW_HIDE);
+
+    g_hInstall = mk(L"BUTTON", L"安装", BS_OWNERDRAW, IDC_INSTALL);
+    SendMessageW(g_hInstall, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+    SetWindowSubclass(g_hInstall, BtnSubProc, 1, 0);
+
+    g_hCancel = mk(L"BUTTON", L"取消", BS_OWNERDRAW, IDC_CANCEL);
+    SendMessageW(g_hCancel, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+    SetWindowSubclass(g_hCancel, BtnSubProc, 2, 0);
+}
+
+static int RunInstallerUI() {
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = g_hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = g_brBg;
+    wc.lpszClassName = L"PyEditSetup";
+    wc.hIcon = g_iconBig;
+    wc.hIconSm = g_iconSmall;
+    RegisterClassExW(&wc);
+
+    int w = S(660), h = S(430);
+    RECT rc = {0, 0, w, h};
+    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
+
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int winW = rc.right - rc.left, winH = rc.bottom - rc.top;
+    int x = wa.left + ((wa.right - wa.left) - winW) / 2;
+    int y = wa.top + ((wa.bottom - wa.top) - winH) / 2;
+
+    std::wstring winTitle = std::wstring(L"Python 编辑器 ") + SETUP_VER_TEXT + L" 安装程序";
+    g_hMain = CreateWindowExW(0, L"PyEditSetup", winTitle.c_str(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        x, y, winW, winH, NULL, NULL, g_hInst, NULL);
+    if (!g_hMain) return 1;
+
+    g_fTitle = MakeFont(19, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    g_fUI = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
+    g_fSmall = MakeFont(9, FW_NORMAL, L"Microsoft YaHei UI");
+
+    CreateChildControls(g_hMain);
+    LayoutControls();
+
+    // 默认安装目录
+    {
+        std::wstring local = KnownFolder(FOLDERID_LocalAppData);
+        std::wstring def = local + L"\\Programs\\PyEditor";
+        SetWindowTextW(g_hPath, def.c_str());
+        SendMessageW(g_hPath, EM_SETSEL, 0, -1);
+    }
+
+    ShowWindow(g_hMain, SW_SHOWNORMAL);
+    UpdateWindow(g_hMain);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        if (!IsDialogMessageW(g_hMain, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    return 0;
+}
+
+// ---------------- 卸载入口 ----------------
+static bool CmdHasSwitch(const std::wstring& cl, const wchar_t* sw) {
+    std::wstring lower = cl;
+    for (size_t i = 0; i < lower.size(); i++) lower[i] = towlower(lower[i]);
+    std::wstring s = sw;
+    for (size_t i = 0; i < s.size(); i++) s[i] = towlower(s[i]);
+    return lower.find(s) != std::wstring::npos;
+}
+
+static std::wstring CmdArgAfter(const std::wstring& cl, const wchar_t* sw) {
+    size_t pos = cl.find(sw);
+    if (pos == std::wstring::npos) return std::wstring();
+    pos += wcslen(sw);
+    while (pos < cl.size() && cl[pos] == L' ') pos++;
+    std::wstring out;
+    bool quote = false;
+    if (pos < cl.size() && cl[pos] == L'"') { quote = true; pos++; }
+    while (pos < cl.size()) {
+        if (quote) {
+            if (cl[pos] == L'"') break;
+        } else if (cl[pos] == L' ') break;
+        out.push_back(cl[pos]);
+        pos++;
+    }
+    return out;
+}
+
+static int32_t RunUninstall(const std::wstring& installDir, bool silent, bool force, bool quiet = false) {
+    if (!silent && !force) {
+        int r = MessageBoxW(NULL,
+            L"确定要卸载 Python 编辑器吗？\n\n"
+            L"会删除程序文件、桌面和开始菜单快捷方式。\n"
+            L"你自己写的 .py 文件不会被动。",
+            L"卸载 Python 编辑器", MB_YESNO | MB_ICONQUESTION);
+        if (r != IDYES) return 0;
+    }
+
+    // 复制自身到临时目录，再执行删除（否则删不掉正在运行的本体）
+    wchar_t tempDir[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempDir);
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+
+    std::wstring tmp = std::wstring(tempDir) + L"PyEditUninst.exe";
+    if (_wcsicmp(self, tmp.c_str()) != 0) {
+        DeleteFileW(tmp.c_str());
+        if (CopyFileW(self, tmp.c_str(), FALSE)) {
+            std::wstring params = L"/do \"" + installDir + L"\"";
+            if (silent) params += L" /silent";
+            if (quiet) params += L" /q";
+            ShellExecuteW(NULL, L"open", tmp.c_str(), params.c_str(), tempDir, SW_SHOWNORMAL);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// 局部卸载入口：调用方已把旧 Uninstall.exe 改名，本进程从 %TEMP% 跑，可以删掉它
+static int32_t StartPartialUninstall(const std::wstring& installDir, const std::wstring& keep, bool silent) {
+    wchar_t tempDir[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempDir);
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    std::wstring tmp = std::wstring(tempDir) + L"PyEditUninst.exe";
+    if (_wcsicmp(self, tmp.c_str()) == 0) {
+        BusyShow(L"正在卸载旧版本…");
+        PartialRemoveFiles(installDir, keep);
+        BusyClose();
+        if (!silent) MessageBoxW(NULL, L"卸载完成。", L"Python 编辑器", MB_ICONINFORMATION | MB_OK);
+        return 0;
+    }
+    DeleteFileW(tmp.c_str());
+    if (CopyFileW(self, tmp.c_str(), FALSE)) {
+        std::wstring params = L"/partialdo \"" + installDir + L"\" /keep \"" + keep + L"\"";
+        if (silent) params += L" /silent";
+        ShellExecuteW(NULL, L"open", tmp.c_str(), params.c_str(), tempDir, SW_SHOWNORMAL);
+    }
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
+    (void)hPrev; (void)nShow;
+    g_hInst = hInstance;
+
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    {
+        typedef BOOL(WINAPI* SetCtxFn)(void*);
+        auto setCtx = (SetCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
+        if (setCtx) setCtx((void*)-4);
+    }
+
+    HDC screen = GetDC(NULL);
+    if (screen) {
+        g_dpi = GetDeviceCaps(screen, LOGPIXELSX);
+        ReleaseDC(NULL, screen);
+    }
+    if (g_dpi < 96) g_dpi = 96;
+
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    g_brBg = CreateSolidBrush(C_BG);
+    g_iconBig = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                  GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    g_iconSmall = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+
+    std::wstring cl = cmdLine ? cmdLine : L"";
+
+    // 局部卸载执行态：/partialdo "<安装目录>" /keep "a,b,c"
+    if (CmdHasSwitch(cl, L"/partialdo")) {
+        std::wstring dir = CmdArgAfter(cl, L"/partialdo");
+        std::wstring keep = CmdArgAfter(cl, L"/keep");
+        std::wstring flag = CmdArgAfter(cl, L"/flag");
+        std::wstring keepLower = keep;
+        for (size_t i = 0; i < keepLower.size(); i++) keepLower[i] = towlower(keepLower[i]);
+        bool quiet  = CmdHasSwitch(cl, L"/q");     // 纯后台：连进度窗都不建
+        bool silent = quiet || CmdHasSwitch(cl, L"/silent");
+        if (!quiet) BusyShow(L"正在清理旧文件…");
+        PartialRemoveFiles(dir, keepLower);
+        if (!quiet) BusyClose();
+        // 干完留标记：前台安装程序看到它 + 本进程退出，才动手写新文件
+        if (!flag.empty()) {
+            HANDLE f = CreateFileW(flag.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_HIDDEN, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                char b[64];
+                int n = sprintf(b, "done %lu", (unsigned long)GetCurrentProcessId());
+                DWORD w = 0;
+                WriteFile(f, b, (DWORD)n, &w, NULL);
+                CloseHandle(f);
+            }
+        }
+        if (!silent) MessageBoxW(NULL, L"卸载完成。", L"Python 编辑器", MB_ICONINFORMATION | MB_OK);
+        return 0;
+    }
+
+    // 卸载执行态：/do "<安装目录>"
+    if (CmdHasSwitch(cl, L"/do")) {
+        std::wstring dir = CmdArgAfter(cl, L"/do");
+        bool silent = CmdHasSwitch(cl, L"/silent");
+        bool quiet  = CmdHasSwitch(cl, L"/q");   // /q = 连进度窗都不显示
+        if (dir.empty()) {
+            wchar_t self[MAX_PATH];
+            GetModuleFileNameW(NULL, self, MAX_PATH);
+            dir = std::wstring(self);
+            int slash = (int)dir.find_last_of(L'\\');
+            if (slash > 0) dir = dir.substr(0, (size_t)slash);
+        }
+        if (!quiet) BusyShow(L"正在卸载中…");
+        DoRemove(dir);
+        if (!quiet) BusyClose();
+        if (!silent) {
+            MessageBoxW(NULL, L"卸载完成。", L"Python 编辑器", MB_ICONINFORMATION | MB_OK);
+        }
+        return 0;
+    }
+
+    // 常规卸载入口：Uninstall.exe 或带 /uninstall
+    {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        std::wstring path(self);
+        bool byName = false;
+        {
+            size_t p = path.find_last_of(L'\\');
+            std::wstring file = (p == std::wstring::npos) ? path : path.substr(p + 1);
+            if (_wcsicmp(file.c_str(), L"Uninstall.exe") == 0) byName = true;
+        }
+        if (byName || CmdHasSwitch(cl, L"/uninstall") || CmdHasSwitch(cl, L"/partial")) {
+            std::wstring dir = CmdArgAfter(cl, L"/dir");
+            if (dir.empty()) {
+                size_t p = path.find_last_of(L'\\');
+                if (p != std::wstring::npos) dir = path.substr(0, p);
+            }
+            bool silent = CmdHasSwitch(cl, L"/silent");
+            bool force  = CmdHasSwitch(cl, L"/force");
+            bool quiet  = CmdHasSwitch(cl, L"/q");   // 静默卸载：不带任何界面
+            if (CmdHasSwitch(cl, L"/partial")) {
+                std::wstring keep = CmdArgAfter(cl, L"/keep");
+                std::wstring keepLower = keep;
+                for (size_t i = 0; i < keepLower.size(); i++) keepLower[i] = towlower(keepLower[i]);
+                return StartPartialUninstall(dir, keepLower, silent);
+            }
+            return RunUninstall(dir, silent || quiet, force, quiet);
+        }
+    }
+
+    // 静默安装（供自动部署/自测使用）：Setup.exe /silent-install "目录"
+    if (CmdHasSwitch(cl, L"/silent-install")) {
+        std::wstring dir = CmdArgAfter(cl, L"/silent-install");
+        if (!dir.empty()) {
+            bool ok = true;
+            if (HasOldInstall(dir)) ok = RemoveOldInstall(dir, NULL, false);
+            if (ok) ok = DoInstall(dir);
+            return ok ? 0 : 2;
+        }
+    }
+
+    return RunInstallerUI();
+}

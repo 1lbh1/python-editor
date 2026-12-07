@@ -43,6 +43,7 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 
 // ---------------- 资源 ----------------
 #include "version.h"
+#include "verfile.h"
 #define V_S(x) #x
 #define V_W(x) L"" V_S(x)
 #define SETUP_VER       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
@@ -777,6 +778,22 @@ static bool DoInstall(const std::wstring& dir) {
     }
 
     SetProgress(g_hProg, 92);
+    // 版本文件：一串看着像乱码的 Base64，里面只有版本号。
+    // 安装程序负责写；主程序读了它就知道自己是不是最新，文件被删了自己会补。
+    {
+        std::string verA;
+        std::wstring vw = PackVersionText();
+        for (size_t i = 0; i < vw.size(); i++) verA.push_back((char)(vw[i] & 0x7F));
+        std::string blob = VerMakeBlob(verA);
+        HANDLE f = CreateFileW((dir + L"\\version.json").c_str(), GENERIC_WRITE, 0, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(f, blob.data(), (DWORD)blob.size(), &w, NULL);
+            CloseHandle(f);
+        }
+    }
+
     WritePyAssociation(dir);
     WriteUninstallEntry(dir);
     MarkAnnouncePending();   // 每次安装/更新都写一次：编辑器首次启动弹公告，弹完删除

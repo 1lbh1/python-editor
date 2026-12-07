@@ -36,6 +36,7 @@
 
 // ---------------- 配色 ----------------
 #include "theme.h"
+#include "verfile.h"
 static COLORREF C_BG        = RGB(24, 25, 30);
 static COLORREF C_PANEL     = RGB(32, 34, 41);
 static COLORREF C_PANEL_HI  = RGB(45, 48, 58);
@@ -225,6 +226,7 @@ static void ApplyThemeColors() {
 #define IDM_PYVER      3024
 #define IDM_TIDYVARS   3025
 #define IDM_ENCTOGGLE  3026
+#define IDM_CHECKUPDATE 3027
 #define WM_APP_TAB     (WM_APP + 12)
 #define WM_APP_HILITE  (WM_APP + 13)
 #define WM_APP_CLEANMOD (WM_APP + 14)
@@ -2272,6 +2274,10 @@ static void OpenSmart(const std::wstring& path);
 
 // ══ 会话：关掉再开，标签、未保存内容、光标位置都还原 ═══════════
 static std::wstring PrefsPath();
+static void CheckUpdateOnline(bool interactive);
+static std::wstring HttpGetTextTo(const std::wstring& url, const wchar_t* tmpName);
+static void EnsureVersionFile();
+static void SelfCheckInstall();
 static void ShowPage(int p);
 
 // 每个窗口实例认领一个“槽位”。槽位用独占句柄锁住：
@@ -4562,6 +4568,7 @@ static HMENU BuildMenu() {
     AddMenuStr(hHelp, IDM_PYTHON, L"检测 Python 环境");
     AddMenuStr(hHelp, IDM_INSTALLPY, L"安装 / 重装 Python（含 PyInstaller）");
     AddMenuStr(hHelp, IDM_PYVER, L"Python 版本管理（只留两个）");
+    AddMenuStr(hHelp, IDM_CHECKUPDATE, L"检查更新");
     AddMenuStr(hHelp, IDM_ABOUT, L"关于");
     AppendMenuW(hMain, MF_POPUP, (UINT_PTR)hHelp, L"帮助");
 
@@ -4910,6 +4917,7 @@ static void HandleCommand(int id) {
     case IDM_PAGE_EDIT: g_runView = false; ShowPage(0); LayoutAll(); break;
     case IDM_PAGE_LIB: ShowPage(2); break;
     case IDM_PAGE_SET: ShowPage(3); break;
+    case IDM_CHECKUPDATE: CheckUpdateOnline(true); break;
     case IDM_ABOUT:
         MessageBoxW(g_hMain,
             L"Python 编辑器  " APP_VERSION_FULL APP_VERSION_TAG L"\n\n"
@@ -6968,6 +6976,117 @@ static std::wstring DefaultAnnounceText() {
     return t;
 }
 
+// ────────────────── 版本文件 / 自检 / 在线更新 ──────────────────
+// version.json：一串看不懂的 Base64，里面只有版本号。安装程序写，主程序读；
+// 文件被删了而主程序已经更新过，主程序会自己补一份（版本号=当前程序版本）。
+
+static std::wstring ExeFolder() {
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    std::wstring d = exe;
+    size_t p = d.find_last_of(L"\\");
+    return (p == std::wstring::npos) ? d : d.substr(0, p);
+}
+
+static std::wstring VersionFilePath() { return ExeFolder() + L"\\version.json"; }
+
+static std::string NarrowAscii(const std::wstring& w) {
+    std::string s;
+    s.reserve(w.size());
+    for (size_t i = 0; i < w.size(); i++) s.push_back((char)(w[i] & 0x7F));
+    return s;
+}
+
+static void WriteVersionFileNow() {
+    WriteWholeFile(VersionFilePath(), VerMakeBlob(NarrowAscii(APP_VERSION)));
+}
+
+static void EnsureVersionFile() {
+    std::string raw;
+    if (ReadWholeFile(VersionFilePath(), raw)) {
+        std::string ver = VerParseBlob(raw);
+        if (ver.empty()) {
+            // 内容坏了（被手改 / 被杀毒软件截断）：直接重写一份
+            WriteVersionFileNow();
+            return;
+        }
+        std::string cur = NarrowAscii(APP_VERSION);
+        if (ver != cur) WriteVersionFileNow();   // 升级之后顺手把版本号改成新的
+        return;
+    }
+    WriteVersionFileNow();                        // 文件不见了：主程序自己补一份
+}
+
+static void SelfCheckInstall() {
+    // 启动先扫一遍自己有没有缺东西，缺了就明明白白报出来，别等用户点运行时才莫名其妙失败
+    const wchar_t* need[] = {
+        L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe", L"PyEditLaunch.exe",
+        L"python\\python.exe"
+    };
+    std::wstring dir = ExeFolder();
+    std::wstring miss;
+    for (int i = 0; i < 5; i++) {
+        if (!PathFileExistsW((dir + L"\\" + need[i]).c_str())) miss += std::wstring(L"\u2022 ") + need[i] + L"\n";
+    }
+    if (miss.empty()) return;
+    std::wstring msg = L"安装目录里有文件不见了：\n\n" + miss +
+                       L"\n功能可能不完整。重装一次安装包就能补齐（个人文件不会丢）。";
+    MessageBoxW(NULL, msg.c_str(), L"文件校验没通过", MB_ICONWARNING);
+}
+
+static int VerCmpNum(const std::string& a, const std::string& b) {
+    int ai[4] = {0,0,0,0}, bi[4] = {0,0,0,0};
+    int k = 0, cur = 0;
+    for (size_t i = 0; i <= a.size() && k < 4; i++) {
+        if (i == a.size() || a[i] == '.') { ai[k++] = cur; cur = 0; }
+        else if (a[i] >= '0' && a[i] <= '9') cur = cur * 10 + (a[i] - '0');
+    }
+    k = 0; cur = 0;
+    for (size_t i = 0; i <= b.size() && k < 4; i++) {
+        if (i == b.size() || b[i] == '.') { bi[k++] = cur; cur = 0; }
+        else if (b[i] >= '0' && b[i] <= '9') cur = cur * 10 + (b[i] - '0');
+    }
+    for (int i = 0; i < 4; i++) if (ai[i] != bi[i]) return ai[i] < bi[i] ? -1 : 1;
+    return 0;
+}
+
+// 仓库里放一个 update.json：{"ver":"1.3.1","page":"https://..."}
+// 只比版本号，够用；真要下载还是去发布页
+static const wchar_t* kUpdateJson = L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json";
+static const wchar_t* kUpdatePage = L"https://github.com/1lbh1/python-editor";
+
+static void CheckUpdateOnline(bool interactive) {
+    std::wstring txt = HttpGetTextTo(kUpdateJson, L"pyedit_upd.json");
+    if (txt.empty()) {
+        if (interactive)
+            MessageBoxW(g_hMain, L"连不上更新服务器（可能没网或被墙），过会再试。",
+                        L"检查更新", MB_ICONINFORMATION);
+        return;
+    }
+    std::string plain = NarrowAscii(txt);
+    std::string newest;
+    size_t p = plain.find("\"ver\":\"");
+    if (p != std::string::npos) {
+        p += 7;
+        size_t e = plain.find('"', p);
+        if (e != std::string::npos) newest = plain.substr(p, e - p);
+    }
+    if (newest.empty()) {
+        if (interactive) MessageBoxW(g_hMain, L"更新信息格式不对。", L"检查更新", MB_ICONWARNING);
+        return;
+    }
+    std::wstring wnew(newest.begin(), newest.end());
+    if (VerCmpNum(newest, NarrowAscii(APP_VERSION)) <= 0) {
+        if (interactive)
+            MessageBoxW(g_hMain, (L"已经是最新版本 " + std::wstring(APP_VERSION)).c_str(),
+                        L"检查更新", MB_ICONINFORMATION);
+        return;
+    }
+    std::wstring msg = L"有新版本 " + wnew + L"（当前 " + APP_VERSION + L"）。\n\n现在去下载页看看？";
+    if (MessageBoxW(g_hMain, msg.c_str(), L"发现新版本", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+        ShellExecuteW(g_hMain, L"open", kUpdatePage, NULL, NULL, SW_SHOWNORMAL);
+}
+
 // 单独一个临时文件名，免得跟“下载 Python”抢同一个中转文件
 static std::wstring HttpGetTextTo(const std::wstring& url, const wchar_t* tmpName) {
     wchar_t tmp[MAX_PATH] = L"";
@@ -7292,6 +7411,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     LoadPrefs();
     ApplyThemeColors();
     CleanOldTemp();
+    EnsureVersionFile();      // version.json 不在就补一份，版本号跟主程序对齐
+    SelfCheckInstall();       // 缺组件直接报出来
     MigrateLegacySession();
     g_sessSlot = ClaimSessionSlot();
 

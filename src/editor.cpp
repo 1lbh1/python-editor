@@ -3730,7 +3730,11 @@ static void LayoutAll() {
     int splitH = S(7);
     int gutterW = S(58);
 
-    if (g_hTabs) MoveWindow(g_hTabs, 0, toolbarH, W, tabsH, TRUE);
+    // 标签条右边留出一小条给页面导航（编辑器 / 库 / 设置），跟资源管理器的标签栏一个思路
+    int navW = S(58), navH = S(30), navGap = S(6);
+    int navTotal = navW * 3 + navGap * 2 + S(12);
+    if (g_runView) navTotal = 0;
+    if (g_hTabs) MoveWindow(g_hTabs, 0, toolbarH, W - navTotal, tabsH, TRUE);
     int editTop = toolbarH + tabsH;
     int editBottom = H - statusH - inputH - outH - splitH;
     if (editBottom < editTop + S(120)) editBottom = editTop + S(120);
@@ -3761,11 +3765,10 @@ static void LayoutAll() {
         bx += bw + S(8);
     }
 
-    // 右上角：页面导航（编辑器 / 库 / 设置）；运行视图里整块让位给“运行/停止 + 切换回编辑”
+    // 页面导航（编辑器 / 库 / 设置）挪到标签条右端；运行视图里整块让位给“运行/停止 + 切换回编辑”
     {
-        int navW = S(58), navH = S(30), navGap = S(6);
-        int navY = menuH + (S(52) - navH) / 2;
-        int navRight = W - S(12);
+        int navY = toolbarH + (tabsH - navH) / 2;
+        int navRight = W - S(6);
         for (int i = 2; i >= 0; i--) {
             if (!g_hNav[i]) continue;
             if (g_runView) { ShowWindow(g_hNav[i], SW_HIDE); continue; }
@@ -6967,8 +6970,11 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
-    t += L"- 标签栏末尾加了「＋」，点一下新建一个标签\n";
-    t += L"- 工具栏的「新建」改成「打开」，点了直接弹系统的选文件窗口\n";
+    t += L"- 新增加密的 version.json，安装程序写入，缺了主程序自己补\n";
+    t += L"- 启动自检：缺哪个组件直接列出来\n";
+    t += L"- 帮助 → 检查更新，联网比对 GitHub 上的最新版本\n";
+    t += L"- 标签栏右端放了「编辑器 / 库 / 设置」，上面那排空间用起来了\n";
+    t += L"- 设置里可以开「开机自启」，只挂一个很小的托盘图标，关掉就退\n";
     if (kAnnouncePageUrl[0])
         t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
     else

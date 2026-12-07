@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 #include <string>
 #include <vector>
 
@@ -54,8 +55,113 @@ static bool ReadOpenModeRun() {
     return run;
 }
 
+
+// ---------------- 托盘小模式：开机自启只跑这个 ----------------
+// 只干一件事：在托盘挂个图标，右键能开编辑器、能退出。占内存一两 MB。
+static std::wstring SelfExe() {
+    wchar_t p[MAX_PATH * 2] = L"";
+    GetModuleFileNameW(NULL, p, MAX_PATH * 2);
+    return p;
+}
+
+static bool AutoRunOn() {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return false;
+    wchar_t buf[MAX_PATH * 4] = L"";
+    DWORD sz = sizeof(buf), type = 0;
+    LONG r = RegQueryValueExW(k, L"PyEditTray", NULL, &type, (LPBYTE)buf, &sz);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+
+static void LaunchEditor(const std::wstring& dir) {
+    std::wstring cmd = L"\"" + dir + L"\\PyEditor.exe\"";
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    std::vector<wchar_t> b(cmd.begin(), cmd.end()); b.push_back(L'\0');
+    if (CreateProcessW(NULL, b.data(), NULL, NULL, FALSE, 0, NULL, dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+}
+
+static void TrayQuit(NOTIFYICONDATAW* nid) {
+    Shell_NotifyIconW(NIM_DELETE, nid);
+    PostQuitMessage(0);
+}
+
+static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static NOTIFYICONDATAW nid;
+    static std::wstring dir;
+    switch (m) {
+    case WM_CREATE: {
+        dir = SelfDir();
+        ZeroMemory(&nid, sizeof(nid));
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = h;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_APP + 1;
+        nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                      16, 16, LR_DEFAULTCOLOR);
+        if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+        lstrcpynW(nid.szTip, L"Python 编辑器（双击打开）", 128);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        SetTimer(h, 1, 30000, NULL);   // 自启被关掉就自己退，不留在后台
+        return 0;
+    }
+    case WM_APP + 1:
+        if (LOWORD(l) == WM_LBUTTONDBLCLK) { LaunchEditor(dir); }
+        else if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_CONTEXTMENU) {
+            POINT pt; GetCursorPos(&pt);
+            HMENU mu = CreatePopupMenu();
+            AppendMenuW(mu, MF_STRING, 1, L"打开 Python 编辑器");
+            AppendMenuW(mu, MF_STRING, 2, L"退出托盘");
+            SetForegroundWindow(h);
+            int cmd = (int)TrackPopupMenu(mu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
+            DestroyMenu(mu);
+            if (cmd == 1) LaunchEditor(dir);
+            else if (cmd == 2) TrayQuit(&nid);
+        }
+        return 0;
+    case WM_TIMER:
+        if (!AutoRunOn()) TrayQuit(&nid);
+        return 0;
+    case WM_DESTROY:
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        KillTimer(h, 1);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static int RunTray(HINSTANCE hInst) {
+    HANDLE once = CreateMutexW(NULL, TRUE, L"PyEditTrayMutex");
+    if (once && GetLastError() == ERROR_ALREADY_EXISTS) return 0;   // 已经在托盘里了
+    WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = TrayProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"PyEditTrayWnd";
+    RegisterClassW(&wc);
+    // 不显示任何窗口，只在托盘挂图标（wine 对 HWND_MESSAGE 支持不稳，用 0 尺寸弹窗更保险）
+    HWND h = CreateWindowExW(0, L"PyEditTrayWnd", L"PyEditTray", WS_POPUP,
+                             0, 0, 0, 0, NULL, NULL, hInst, NULL);
+    if (!h) return 0;
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
-    (void)hInstance; (void)hPrev; (void)nShow;
+    (void)hPrev; (void)nShow;
+    {
+        std::wstring cl0 = cmdLine ? cmdLine : L"";
+        if (cl0.find(L"--tray") != std::wstring::npos) return RunTray(hInstance);
+    }
     std::wstring dir = SelfDir();
     std::wstring exe = dir + L"\\PyEditor.exe";
     if (!PathFileExistsW(exe.c_str())) {

@@ -83,6 +83,7 @@ static void ApplyThemeColors() {
 #define ID_BTN_ACCENT   1115
 #define ID_BTN_CORNER   1116
 #define ID_BTN_CMPTGL   1117   // 代码补全 开/关
+#define ID_BTN_AUTORUN  1118   // 开机自启（托盘小启动器）
 #define ID_BTN_GHOST    1199   // 隐藏按钮：2×2 像素，和背景同色，几乎点不到
 
 #define BTN_FIRST 1101
@@ -93,7 +94,7 @@ static void ApplyThemeColors() {
 static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_info = NULL, g_title = NULL;
 static HWND g_btnGhost = NULL;
-static HWND g_btns[14] = {0};
+static HWND g_btns[15] = {0};
 static HBRUSH g_brBg = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
 static std::wstring g_python;
@@ -286,6 +287,47 @@ static void SaveTheme(const wchar_t* mode, COLORREF custColor) {
     for (int i = 0; i < 14; i++)
         if (g_btns[i]) InvalidateRect(g_btns[i], NULL, TRUE);
     UpdateWindow(g_main);
+}
+
+
+// ---------------- 开机自启（只挂托盘，不偷偷跑主程序） ----------------
+static bool AutoRunEnabled() {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return false;
+    wchar_t buf[MAX_PATH * 4] = L"";
+    DWORD sz = sizeof(buf), type = 0;
+    LONG r = RegQueryValueExW(k, L"PyEditTray", NULL, &type, (LPBYTE)buf, &sz);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+
+static bool SetAutoRun(bool on) {
+    HKEY k = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS)
+        return false;
+    bool ok = true;
+    if (on) {
+        std::wstring v = L"\"" + AppDirPath() + L"\\PyEditLaunch.exe\" --tray";
+        ok = RegSetValueExW(k, L"PyEditTray", 0, REG_SZ, (const BYTE*)v.c_str(),
+                            (DWORD)((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        if (ok) {
+            std::wstring cmd = L"\"" + AppDirPath() + L"\\PyEditLaunch.exe\" --tray";
+            STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+            PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+            std::vector<wchar_t> b(cmd.begin(), cmd.end()); b.push_back(L'\0');
+            if (CreateProcessW(NULL, b.data(), NULL, NULL, FALSE, 0, NULL,
+                               AppDirPath().c_str(), &si, &pi)) {
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            }
+        }
+    } else {
+        RegDeleteValueW(k, L"PyEditTray");
+    }
+    RegCloseKey(k);
+    return ok;
 }
 
 static void RefreshAfterPrefChange() {
@@ -549,6 +591,8 @@ static void RefreshInfo() {
         SetWindowTextW(g_btns[12], theme::LoadRound() ? L"界面：圆角" : L"界面：直角");
     if (g_btns[13])
         SetWindowTextW(g_btns[13], CompleteEnabled() ? L"代码补全：开" : L"代码补全：关");
+    if (g_btns[14])
+        SetWindowTextW(g_btns[14], AutoRunEnabled() ? L"开机自启：开" : L"开机自启：关");
 }
 
 static DWORD WINAPI DetectProc(LPVOID) {
@@ -588,7 +632,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                  0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
         SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
-        struct { const wchar_t* text; int id; } defs[14] = {
+        struct { const wchar_t* text; int id; } defs[15] = {
             { L"重新检测 Python", ID_BTN_DET },
             { L"安装 / 重装 Python", ID_BTN_PY },
             { L"打开程序目录", ID_BTN_APP },
@@ -603,8 +647,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"强调色：蓝", ID_BTN_ACCENT },
             { L"界面：圆角", ID_BTN_CORNER },
             { L"代码补全：开", ID_BTN_CMPTGL },
+            { L"开机自启：关", ID_BTN_AUTORUN },
         };
-        for (int i = 0; i < 14; i++) {
+        for (int i = 0; i < 15; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -663,6 +708,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         int y5 = y4 + (rowH + gap) * 2 + 6;
         MoveWindow(g_btns[11], pad, y5, 170, rowH, TRUE);
         MoveWindow(g_btns[12], pad + 170 + gap, y5, 170, rowH, TRUE);
+        int y6 = y5 + rowH + gap;
+        MoveWindow(g_btns[13], pad, y6, 170, rowH, TRUE);
+        MoveWindow(g_btns[14], pad + 170 + gap, y6, 200, rowH, TRUE);
         if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
         (void)H;
         return 0;
@@ -727,6 +775,18 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (WritePrefBool("complete", !on)) RefreshAfterPrefChange();
             break;
         }
+        case ID_BTN_AUTORUN: {
+            bool want = !AutoRunEnabled();
+            if (want) {
+                MessageBoxW(hWnd,
+                            L"会在开机时挂一个托盘小图标（PyEditLaunch.exe --tray），"
+                            L"占一两 MB，双击才打开编辑器。\n\n"
+                            L"关掉这个开关，托盘图标会自己退出。",
+                            L"开机自启", MB_OK | MB_ICONINFORMATION);
+            }
+            if (SetAutoRun(want)) RefreshAfterPrefChange();
+            break;
+        }
         case ID_BTN_CORNER: {
             theme::SetPrefKey("corner", theme::LoadRound() ? "flat" : "round");
             RefreshAfterPrefChange();
@@ -777,9 +837,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 设置窗口固定尺寸，不能放大/拉伸
         MINMAXINFO* m = (MINMAXINFO*)lParam;
         m->ptMaxTrackSize.x = m->ptMinTrackSize.x = 620;
-        m->ptMaxTrackSize.y = m->ptMinTrackSize.y = 600;
+        m->ptMaxTrackSize.y = m->ptMinTrackSize.y = 660;
         m->ptMaxSize.x = 620;
-        m->ptMaxSize.y = 600;
+        m->ptMaxSize.y = 660;
         return 0;
     }
     case WM_DESTROY:
@@ -832,8 +892,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     g_main = CreateWindowExW(0, L"PySettingsWnd", (L"设置 — Python 编辑器 " + std::wstring(APP_VER_TEXT)).c_str(),
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT,
-                             620, 600, NULL, NULL, hInstance, NULL);
+                             620, 660, NULL, NULL, hInstance, NULL);
     if (!g_main) return 0;
+    // CW_USEDEFAULT 会让部分系统忽略给定尺寸，装完再明确摆一次位置和大小
+    {
+        SetWindowPos(g_main, NULL, 0, 0, 620, 660, SWP_NOMOVE | SWP_NOZORDER);
+        RECT wr;
+        GetWindowRect(g_main, &wr);
+        int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        SetWindowPos(g_main, NULL, (sw - ww) / 2, (sh - wh) / 2 - 20, ww, wh, SWP_NOZORDER);
+    }
     theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
     ShowWindow(g_main, nShow);
     UpdateWindow(g_main);

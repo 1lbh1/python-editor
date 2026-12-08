@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <urlmon.h>
+#include <winhttp.h>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -73,13 +75,27 @@ static void ApplyThemeColors() {
 #define ID_REFRESH  1004
 #define ID_TITLE    1005
 #define ID_HINT     1006
+#define ID_LOG      1007
 
 #define WM_APP_TEXT (WM_APP + 1)
 #define WM_APP_DONE (WM_APP + 2)
 
 static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_list = NULL, g_input = NULL, g_btnInstall = NULL,
-            g_btnRefresh = NULL, g_title = NULL, g_hint = NULL;
+            g_btnRefresh = NULL, g_title = NULL, g_hint = NULL, g_log = NULL;
+
+// 仓库「库」目录里的清单
+struct CatItem {
+    std::wstring name;      // 包名
+    std::wstring ver;       // 版本
+    std::wstring file;      // 仓库里自带的 wheel 相对路径（空=仓库不带，走 pip 下载）
+    long long size = 0;
+};
+static std::vector<CatItem> g_cat;
+static bool g_catReady = false;
+static std::wstring g_catErr;
+static std::vector<std::wstring> g_installed;   // 本机已装（小写）
+static int g_selected = -1;
 static HBRUSH g_brBg = NULL, g_brEdit = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
 static std::wstring g_python;
@@ -287,19 +303,19 @@ static HFONT MakeFont(int pt, int weight, const wchar_t* face) {
 }
 
 static void AppendText(const std::wstring& s) {
-    if (!g_list) return;
-    int len = (int)SendMessageW(g_list, WM_GETTEXTLENGTH, 0, 0);
+    if (!g_log) return;
+    int len = (int)SendMessageW(g_log, WM_GETTEXTLENGTH, 0, 0);
     if (len > 300000) {
-        SetWindowTextW(g_list, L"");
+        SetWindowTextW(g_log, L"");
         len = 0;
     }
-    SendMessageW(g_list, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(g_log, EM_SETSEL, (WPARAM)len, (LPARAM)len);
     std::wstring t = s;
     for (size_t i = 0; i < t.size(); i++) {
         if (t[i] == L'\n' && (i == 0 || t[i - 1] != L'\r')) t.insert(i++, L"\r");
     }
-    SendMessageW(g_list, EM_REPLACESEL, FALSE, (LPARAM)t.c_str());
-    SendMessageW(g_list, EM_SCROLLCARET, 0, 0);
+    SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)t.c_str());
+    SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
 }
 
 static void ApplyEditTheme(HWND h) {
@@ -429,6 +445,272 @@ static void DoInstall() {
     CreateThread(NULL, 0, InstallProc, NULL, 0, NULL);
 }
 
+
+// ---------------- 仓库「库」目录 ----------------
+// 清单放在仓库根目录的 libs.json（跟 库/index.json 同一份内容，取个纯英文路径好下载）
+static const wchar_t* kCatJsonUrl = L"https://raw.githubusercontent.com/1lbh1/python-editor/main/libs.json";
+static const wchar_t* kCatBase    = L"https://raw.githubusercontent.com/1lbh1/python-editor/main/";
+#define WM_APP_CAT (WM_APP + 3)
+
+// 先用 WinHTTP 下（带超时，不会像 urlmon 那样卡死），失败再退回 urlmon
+static bool HttpGetToFile(const std::wstring& url, const std::wstring& path) {
+    URL_COMPONENTS uc;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = L"", urlPath[2048] = L"";
+    uc.lpszHostName = host;   uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = urlPath; uc.dwUrlPathLength = 2047;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
+
+    HINTERNET ses = WinHttpOpen(L"PyEdit/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return false;
+    WinHttpSetTimeouts(ses, 10000, 10000, 15000, 15000);
+    bool ok = false;
+    HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
+    if (con) {
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET req = WinHttpOpenRequest(con, L"GET", urlPath, NULL, WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (req) {
+            if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
+                WinHttpReceiveResponse(req, NULL)) {
+                DeleteFileW(path.c_str());
+                HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, NULL);
+                if (f != INVALID_HANDLE_VALUE) {
+                    char buf[16384];
+                    DWORD n = 0;
+                    while (WinHttpReadData(req, buf, sizeof(buf), &n) && n > 0) {
+                        DWORD w = 0;
+                        if (!WriteFile(f, buf, n, &w, NULL)) break;
+                    }
+                    CloseHandle(f);
+                    ok = FileExistsW(path);
+                }
+            }
+            WinHttpCloseHandle(req);
+        }
+        WinHttpCloseHandle(con);
+    }
+    WinHttpCloseHandle(ses);
+    return ok;
+}
+
+static bool DownloadToFile(const std::wstring& url, const std::wstring& path) {
+    DeleteFileW(path.c_str());
+    if (HttpGetToFile(url, path)) return true;
+    HRESULT hr = URLDownloadToFileW(NULL, url.c_str(), path.c_str(), 0, NULL);
+    return SUCCEEDED(hr) && FileExistsW(path);
+}
+
+// 中文路径要转成 %E5%BA%93 这种形式，否则 URL 打不开
+static std::wstring UrlEncodePath(const std::wstring& s) {
+    static const wchar_t* hex = L"0123456789ABCDEF";
+    std::wstring out;
+    std::string u8 = WideToUtf8(s);
+    for (size_t i = 0; i < u8.size(); i++) {
+        unsigned char c = (unsigned char)u8[i];
+        bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '/' || c == '.' || c == '-' || c == '_' || c == '~';
+        if (safe) out.push_back((wchar_t)c);
+        else {
+            out.push_back(L'%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 15]);
+        }
+    }
+    return out;
+}
+
+static std::wstring JsonStr(const std::string& js, size_t from, const char* key, bool* found) {
+    *found = false;
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = js.find(pat, from);
+    if (p == std::string::npos) return L"";
+    p += pat.size();
+    size_t e = js.find('"', p);
+    if (e == std::string::npos) return L"";
+    *found = true;
+    return BytesToWideUtf8(js.data() + p, (int)(e - p));
+}
+
+static void ParseCatalog(const std::string& js) {
+    g_cat.clear();
+    size_t pos = 0;
+    while (true) {
+        size_t p = js.find("\"name\":\"", pos);
+        if (p == std::string::npos) break;
+        size_t objEnd = js.find('}', p);
+        if (objEnd == std::string::npos) break;
+        std::string obj = js.substr(p, objEnd - p);
+        bool f1 = false, f2 = false, f3 = false;
+        CatItem it;
+        it.name = JsonStr(obj, 0, "name", &f1);
+        it.ver  = JsonStr(obj, 0, "ver", &f2);
+        it.file = JsonStr(obj, 0, "file", &f3);
+        size_t sp = obj.find("\"size\":");
+        if (sp != std::string::npos) {
+            it.size = _atoi64(obj.c_str() + sp + 7);
+        }
+        if (!it.name.empty()) g_cat.push_back(it);
+        pos = objEnd + 1;
+    }
+}
+
+static void LoadInstalledList() {
+    g_installed.clear();
+    if (g_python.empty()) return;
+    std::wstring out;
+    CaptureCmd(L"\"" + g_python + L"\" -m pip list --format=freeze --disable-pip-version-check", out);
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t e = out.find(L'\n', pos);
+        std::wstring line = (e == std::wstring::npos) ? out.substr(pos) : out.substr(pos, e - pos);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        size_t eq = line.find(L'=');
+        std::wstring nm = (eq == std::wstring::npos) ? line : line.substr(0, eq);
+        for (size_t i = 0; i < nm.size(); i++) nm[i] = towlower(nm[i]);
+        nm = TrimW(nm);
+        if (!nm.empty()) g_installed.push_back(nm);
+        if (e == std::wstring::npos) break;
+        pos = e + 1;
+    }
+}
+
+static bool IsInstalled(const std::wstring& name) {
+    std::wstring n = name;
+    for (size_t i = 0; i < n.size(); i++) n[i] = towlower(n[i]);
+    for (size_t i = 0; i < g_installed.size(); i++)
+        if (g_installed[i] == n) return true;
+    return false;
+}
+
+// 只把本机没装的塞进列表
+static void RebuildMissingList() {
+    if (!g_list) return;
+    SendMessageW(g_list, LB_RESETCONTENT, 0, 0);
+    g_selected = -1;
+    int shown = 0;
+    for (size_t i = 0; i < g_cat.size(); i++) {
+        const CatItem& it = g_cat[i];
+        if (IsInstalled(it.name)) continue;
+        wchar_t line[256];
+        if (!it.file.empty()) {
+            swprintf_s(line, L"%-22ls %-10ls  仓库自带 · %.1f MB", it.name.c_str(),
+                       it.ver.c_str(), it.size / 1048576.0);
+        } else {
+            swprintf_s(line, L"%-22ls %-10ls  联网 pip 安装", it.name.c_str(), it.ver.c_str());
+        }
+        int idx = (int)SendMessageW(g_list, LB_ADDSTRING, 0, (LPARAM)line);
+        SendMessageW(g_list, LB_SETITEMDATA, idx, (LPARAM)i);
+        shown++;
+    }
+    wchar_t hint[256];
+    if (!g_catErr.empty()) {
+        swprintf_s(hint, L"清单没取到（%ls）；下面还能手动填库名装", g_catErr.c_str());
+    } else if (shown == 0) {
+        swprintf_s(hint, L"仓库里的 %zu 个库本机全都有，没啥要装的", g_cat.size());
+    } else {
+        swprintf_s(hint, L"仓库里有 %zu 个库，本机缺 %d 个（只显示缺的，双击直接装）",
+                   g_cat.size(), shown);
+    }
+    SetWindowTextW(g_hint, hint);
+}
+
+static void PostLog(const std::wstring& s) {
+    PostMessageW(g_main, WM_APP_TEXT, 0, (LPARAM)new std::wstring(s));
+}
+
+static DWORD WINAPI CatLoadProc(LPVOID) {
+    g_python = FindPython();
+    LoadInstalledList();
+    wchar_t tmp[MAX_PATH * 2] = L"";
+    GetTempPathW(MAX_PATH * 2, tmp);
+    std::wstring jf = std::wstring(tmp) + L"pyedit_libs.json";
+    if (DownloadToFile(kCatJsonUrl, jf)) {
+        HANDLE h = CreateFileW(jf.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        std::string js;
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD sz = GetFileSize(h, NULL), got = 0;
+            if (sz > 0 && sz < 4 * 1024 * 1024) {
+                js.resize(sz);
+                ReadFile(h, &js[0], sz, &got, NULL);
+                js.resize(got);
+            }
+            CloseHandle(h);
+        }
+        ParseCatalog(js);
+        g_catErr = g_cat.empty() ? L"清单是空的" : L"";
+    } else {
+        g_catErr = L"连不上 GitHub";
+        g_cat.clear();
+    }
+    DeleteFileW(jf.c_str());
+    g_catReady = true;
+    PostMessageW(g_main, WM_APP_CAT, 0, 0);
+    return 0;
+}
+
+static void InstallCatalogItem(int catIdx) {
+    if (catIdx < 0 || catIdx >= (int)g_cat.size()) return;
+    CatItem it = g_cat[catIdx];
+
+    std::wstring spec;
+    if (!it.file.empty()) {
+        // 仓库自带 wheel：下下来装本地文件，不依赖 pip 的镜像
+        wchar_t tmp[MAX_PATH * 2] = L"";
+        GetTempPathW(MAX_PATH * 2, tmp);
+        std::wstring dir = std::wstring(tmp) + L"pyedit_libs";
+        SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+        size_t sl = it.file.find_last_of(L'/');
+        std::wstring fn = (sl == std::wstring::npos) ? it.file : it.file.substr(sl + 1);
+        std::wstring dst = dir + L"\\" + fn;
+        std::wstring url = std::wstring(kCatBase) + UrlEncodePath(it.file);
+        PostLog(L"正在从仓库下载 " + fn + L" …\r\n");
+        if (DownloadToFile(url, dst)) {
+            spec = L"\"" + dst + L"\"";
+        } else {
+            PostLog(L"仓库下载失败，改用 pip 在线安装。\r\n");
+            spec = it.name;
+        }
+    } else {
+        spec = it.name;
+    }
+
+    std::wstring cmd = L"\"" + g_python + L"\" -m pip install " + spec + L" --disable-pip-version-check";
+    PostLog(L"\r\n> pip install " + spec + L"\r\n");
+    std::wstring res;
+    if (!CaptureCmd(cmd, res)) res = L"命令执行失败。\r\n";
+    PostLog(res);
+    PostMessageW(g_main, WM_APP_DONE, 1, 0);
+}
+
+static DWORD WINAPI CatInstallProc(LPVOID param) {
+    InstallCatalogItem((int)(INT_PTR)param);
+    return 0;
+}
+
+static void DoInstallSelected() {
+    if (InterlockedCompareExchange(&g_busy, 0, 0) != 0) {
+        MessageBoxW(g_main, L"上一个操作还没结束，稍等一下。", L"忙", MB_ICONINFORMATION);
+        return;
+    }
+    int sel = (int)SendMessageW(g_list, LB_GETCURSEL, 0, 0);
+    if (sel < 0) {
+        MessageBoxW(g_main, L"先在列表里选一个库（双击也能直接装）。", L"提示", MB_ICONINFORMATION);
+        return;
+    }
+    int catIdx = (int)SendMessageW(g_list, LB_GETITEMDATA, sel, 0);
+    if (catIdx < 0 || catIdx >= (int)g_cat.size()) return;
+    wchar_t ask[512];
+    swprintf_s(ask, L"要给这个 Python 装上 %ls %ls 吗？\n\n%ls", g_cat[catIdx].name.c_str(),
+               g_cat[catIdx].ver.c_str(), g_python.c_str());
+    if (MessageBoxW(g_main, ask, L"确认安装", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (InterlockedExchange(&g_busy, 1) != 0) return;
+    CreateThread(NULL, 0, CatInstallProc, (LPVOID)(INT_PTR)catIdx, 0, NULL);
+}
+
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -443,22 +725,29 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                   0, 0, 10, 10, hWnd, (HMENU)ID_TITLE, g_inst, NULL);
         SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
 
-        g_hint = CreateWindowExW(0, L"STATIC", L"下面是当前 Python 里已装的库", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        g_hint = CreateWindowExW(0, L"STATIC", L"正在读取仓库清单…", WS_CHILD | WS_VISIBLE | SS_LEFT,
                                  0, 0, 10, 10, hWnd, (HMENU)ID_HINT, g_inst, NULL);
         SendMessageW(g_hint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
-        g_list = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
-                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
+        // 上面是“本机缺的库”列表（本机已有的不显示），下面是装的时候的输出
+        g_list = CreateWindowExW(0, L"LISTBOX", L"",
+                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | LBS_NOTIFY |
+                                 LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
                                  0, 0, 10, 10, hWnd, (HMENU)ID_LIST, g_inst, NULL);
         SendMessageW(g_list, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
-        ApplyEditTheme(g_list);
+
+        g_log = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+                                WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
+                                0, 0, 10, 10, hWnd, (HMENU)ID_LOG, g_inst, NULL);
+        SendMessageW(g_log, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+        ApplyEditTheme(g_log);
 
         g_input = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                   0, 0, 10, 10, hWnd, (HMENU)ID_INPUT, g_inst, NULL);
         SendMessageW(g_input, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SendMessageW(g_input, EM_SETCUEBANNER, TRUE, (LPARAM)L"要安装的库名，例如 requests");
 
-        g_btnInstall = CreateWindowExW(0, L"BUTTON", L"安装", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g_btnInstall = CreateWindowExW(0, L"BUTTON", L"安装选中", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                        0, 0, 10, 10, hWnd, (HMENU)ID_INSTALL, g_inst, NULL);
         g_btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新列表", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                        0, 0, 10, 10, hWnd, (HMENU)ID_REFRESH, g_inst, NULL);
@@ -475,9 +764,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hint, pad, 48, W - pad * 2, 20, TRUE);
         int bottomRow = H - 18 - 34;
         int listTop = 74;
-        int listH = bottomRow - 10 - listTop;
+        int logH = 84;
+        int listH = bottomRow - 10 - logH - 8 - listTop;
         if (listH < 80) listH = 80;
         MoveWindow(g_list, pad, listTop, W - pad * 2, listH, TRUE);
+        if (g_log) MoveWindow(g_log, pad, listTop + listH + 8, W - pad * 2, logH, TRUE);
         int btnW = 100, gap = 8;
         int inputW = W - pad * 2 - btnW * 2 - gap * 2;
         if (inputW < 120) inputW = 120;
@@ -501,6 +792,15 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetTextColor(dc, (GetDlgCtrlID(h) == ID_TITLE) ? C_TEXT : C_DIM);
         return (LRESULT)g_brBg;
     }
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_PANEL);
+        static HBRUSH brList = NULL;
+        if (brList) DeleteObject(brList);
+        brList = CreateSolidBrush(C_PANEL);
+        return (LRESULT)brList;
+    }
     case WM_CTLCOLOREDIT: {
         HDC dc = (HDC)wParam;
         SetTextColor(dc, C_TEXT);
@@ -510,11 +810,25 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DRAWITEM:
         DrawButton((DRAWITEMSTRUCT*)lParam);
         return TRUE;
+    case WM_APP_CAT: {
+        RebuildMissingList();
+        return 0;
+    }
     case WM_COMMAND: {
         int id = LOWORD(wParam);
-        if (id == ID_INSTALL) DoInstall();
-        else if (id == ID_REFRESH) {
-            if (InterlockedCompareExchange(&g_busy, 0, 0) == 0) { g_python = FindPython(); DoRefresh(); }
+        int code = HIWORD(wParam);
+        if (id == ID_LIST && code == LBN_DBLCLK) { DoInstallSelected(); return 0; }
+        if (id == ID_INSTALL) {
+            // 列表里选中了就装选中那个；没选就按输入框里的库名走 pip
+            int sel = (int)SendMessageW(g_list, LB_GETCURSEL, 0, 0);
+            if (sel >= 0) DoInstallSelected();
+            else DoInstall();
+        } else if (id == ID_REFRESH) {
+            if (InterlockedCompareExchange(&g_busy, 0, 0) == 0) {
+                SetWindowTextW(g_hint, L"正在刷新…");
+                g_catReady = false;
+                CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
+            }
         }
         return 0;
     }
@@ -527,9 +841,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         InterlockedExchange(&g_busy, 0);
         g_python = FindPython();
         if (wParam == 1) {
-            // 安装完成：清空输入，重新拉列表
+            // 安装完成：清空输入，重新算一遍“缺什么”
             SetWindowTextW(g_input, L"");
-            DoRefresh();
+            SetWindowTextW(g_hint, L"刷新中…");
+            CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
         }
         return 0;
     }
@@ -578,11 +893,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
 
     g_main = CreateWindowExW(0, L"PyLibMgrWnd", (L"库管理 — Python 编辑器 " + std::wstring(APP_VER_TEXT)).c_str(),
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                             720, 540, NULL, NULL, hInstance, NULL);
+                             760, 600, NULL, NULL, hInstance, NULL);
     if (!g_main) return 0;
     ShowWindow(g_main, nShow);
     UpdateWindow(g_main);
-    DoRefresh();
+    CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

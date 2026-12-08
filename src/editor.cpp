@@ -37,6 +37,7 @@
 // ---------------- 配色 ----------------
 #include "theme.h"
 #include "verfile.h"
+#include "hostsopt.h"
 static COLORREF C_BG        = RGB(24, 25, 30);
 static COLORREF C_PANEL     = RGB(32, 34, 41);
 static COLORREF C_PANEL_HI  = RGB(45, 48, 58);
@@ -6970,11 +6971,9 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
-    t += L"- 新增加密的 version.json，安装程序写入，缺了主程序自己补\n";
-    t += L"- 启动自检：缺哪个组件直接列出来\n";
-    t += L"- 帮助 → 检查更新，联网比对 GitHub 上的最新版本\n";
-    t += L"- 标签栏右端放了「编辑器 / 库 / 设置」，上面那排空间用起来了\n";
-    t += L"- 设置里可以开「开机自启」，只挂一个很小的托盘图标，关掉就退\n";
+    t += L"- 库管理改成读仓库「库」目录的清单，只显示本机缺的库\n";
+    t += L"- 启动时 ping 候选 IP，把延迟最低的写进系统 hosts（要管理员权限）\n";
+    t += L"- 主程序改成默认请求管理员权限，写 hosts 不再弹失败\n";
     if (kAnnouncePageUrl[0])
         t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
     else
@@ -7417,6 +7416,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     LoadPrefs();
     ApplyThemeColors();
     CleanOldTemp();
+    // hosts 加速：后台 ping 一遍候选 IP，挑延迟最低的写进系统 hosts（要管理员权限）
+    CreateThread(NULL, 0, HostsThreadProc, NULL, 0, NULL);
     EnsureVersionFile();      // version.json 不在就补一份，版本号跟主程序对齐
     SelfCheckInstall();       // 缺组件直接报出来
     MigrateLegacySession();

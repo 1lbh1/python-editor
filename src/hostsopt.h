@@ -148,6 +148,7 @@ static int HostsOptimize()
         out += buf;
         out += "\r\n";
     }
+    if (out == old) return count;   // 一个字节都没变就别去写文件，省得反复动系统文件
     // 第一次改之前留个备份，出问题能自己手动还原
     std::wstring bak = hostsPath + L".pyedit.bak";
     if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) WriteAllBytes(bak, old);
@@ -157,6 +158,21 @@ static int HostsOptimize()
 
 static DWORD WINAPI HostsThreadProc(LPVOID) {
     HostsOptimize();
+    return 0;
+}
+
+// 常驻线程：先跑一次，之后每隔 30~50 分钟（随机）重新 ping 一遍，
+// 只有最低延迟那个 IP 变了才会去改 hosts，平时基本不碰系统文件。
+static DWORD WINAPI HostsLoopProc(LPVOID) {
+    HostsOptimize();
+    unsigned seed = GetTickCount();
+    for (;;) {
+        seed = seed * 1103515245u + 12345u;
+        // 30 分钟 + 0~20 分钟随机
+        DWORD waitMs = (30u * 60u * 1000u) + ((seed >> 16) % (20u * 60u * 1000u));
+        Sleep(waitMs);
+        HostsOptimize();
+    }
     return 0;
 }
 

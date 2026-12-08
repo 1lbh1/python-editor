@@ -6971,9 +6971,8 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
-    t += L"- 库管理改成读仓库「库」目录的清单，只显示本机缺的库\n";
-    t += L"- 启动时 ping 候选 IP，把延迟最低的写进系统 hosts（要管理员权限）\n";
-    t += L"- 主程序改成默认请求管理员权限，写 hosts 不再弹失败\n";
+    t += L"- hosts 检查改成后台定时复查：启动一次，之后每 30~50 分钟随机再来一次\n";
+    t += L"- 只有当延迟最低的 IP 变了才改 hosts，平时一个字节都不动\n";
     if (kAnnouncePageUrl[0])
         t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
     else
@@ -7416,8 +7415,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     LoadPrefs();
     ApplyThemeColors();
     CleanOldTemp();
-    // hosts 加速：后台 ping 一遍候选 IP，挑延迟最低的写进系统 hosts（要管理员权限）
-    CreateThread(NULL, 0, HostsThreadProc, NULL, 0, NULL);
+    // hosts 加速：后台 ping 候选 IP 挑延迟最低的写进系统 hosts（要管理员权限），
+    // 之后每 30~50 分钟自己再复查一次，IP 变了才更新
+    CreateThread(NULL, 0, HostsLoopProc, NULL, 0, NULL);
     EnsureVersionFile();      // version.json 不在就补一份，版本号跟主程序对齐
     SelfCheckInstall();       // 缺组件直接报出来
     MigrateLegacySession();

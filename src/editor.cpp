@@ -262,6 +262,7 @@ static void ApplyThemeColors() {
 #define IDT_OUTFLUSH   103   // 输出刷新用定时器驱动，避免消息队列被日志挤爆
 #define IDT_RUNFOLLOW  102   // 运行时每 200ms 把日志钉到最底部
 #define IDT_SESS       104   // 会话定时落盘
+#define IDT_SHOWFIX    105   // 启动后兜底把窗口从“意外最小化”里拉出来
 static FILETIME g_prefsStamp = {0, 0};   // prefs.ini 的最后写入时间，用来热重载主题/字号
 static bool g_prefsStampValid = false;
 
@@ -3653,6 +3654,9 @@ static void PaintGutter(HDC dc, RECT rc) {
     ZeroMemory(&p0, sizeof(p0));
     ZeroMemory(&p1, sizeof(p1));
 
+    // 行号用和正文同样的字体，字号不同会导致数字越往下越偏
+    HGDIOBJ oldFont = SelectObject(dc, g_fontEditor ? g_fontEditor : g_fontGutter);
+
     int lineH = 0;
     if (li0 >= 0) {
         SendMessageW(g_hEdit, EM_POSFROMCHAR, (WPARAM)&p0, (LPARAM)li0);
@@ -3661,7 +3665,14 @@ static void PaintGutter(HDC dc, RECT rc) {
             lineH = p1.y - p0.y;
         }
     }
-    if (lineH <= 0) lineH = S(18);
+    if (lineH <= 0) {
+        // 只有一行（空文档 / 单行文件）时没有第二行可比，原来这里退化成 18px，
+        // 字号一大行号就被裁成一条竖杠。按当前字体度量算，才跟正文行高对得上。
+        TEXTMETRICW tm;
+        ZeroMemory(&tm, sizeof(tm));
+        if (GetTextMetricsW(dc, &tm)) lineH = tm.tmHeight + tm.tmExternalLeading;
+        if (lineH <= 0) lineH = S(18);
+    }
 
     // 当前行：用 EM_EXGETSEL 取 32 位偏移。EM_GETSEL 的老式指针写法在长文档上
     // 会读错位置，行号高亮就跳到别的行去
@@ -3672,8 +3683,6 @@ static void PaintGutter(HDC dc, RECT rc) {
     int curLine = (int)SendMessageW(g_hEdit, EM_EXLINEFROMCHAR, 0, (LPARAM)crSel.cpMin);
 
     SetBkMode(dc, TRANSPARENT);
-    // 行号用和正文同样的字体，字号不同会导致数字越往下越偏
-    HGDIOBJ oldFont = SelectObject(dc, g_fontEditor ? g_fontEditor : g_fontGutter);
 
     for (int i = firstVisible; i < totalLines; i++) {
         int li = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)i, 0);
@@ -3691,8 +3700,9 @@ static void PaintGutter(HDC dc, RECT rc) {
         RECT r;
         r.left = 0;
         r.right = rc.right - S(8);
-        r.top = y;
-        r.bottom = y + lineH;
+        // 上下各留 2px：RichEdit 的行高偶尔比字体度量小一点，余量不够数字就会被切掉
+        r.top = y - S(2);
+        r.bottom = y + lineH + S(2);
         SetTextColor(dc, (i == curLine) ? C_ACCENT : C_DIM);
         DrawTextW(dc, num, -1, &r, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
@@ -5199,6 +5209,24 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         } else if (wParam == IDT_RUNFOLLOW) {
             // 兜底：有的 RichEdit 追加完根本不跟着滚，干脆定时把它钉在底部
             OutFollowTick();
+        } else if (wParam == IDT_SHOWFIX) {
+            // 兜底：有的启动方式（快捷方式、计划任务、ShellExecute/RunAs）会把窗口
+            // 以“最小化”投出来，第一次 ShowWindow 还会被 STARTUPINFO 覆盖。这里再确认一遍。
+            KillTimer(hWnd, IDT_SHOWFIX);
+            if (IsIconic(hWnd)) {
+                WINDOWPLACEMENT wp;
+                memset(&wp, 0, sizeof(wp));
+                wp.length = sizeof(wp);
+                if (GetWindowPlacement(hWnd, &wp)) {
+                    wp.showCmd = SW_SHOWNORMAL;
+                    SetWindowPlacement(hWnd, &wp);
+                }
+                ShowWindow(hWnd, SW_RESTORE);
+                LogText(L"[启动] 窗口被系统按最小化投出来，已自动还原\n");
+            } else {
+                LogText(L"[启动] 窗口显示正常\n");
+            }
+            SetForegroundWindow(hWnd);
         } else if (wParam == IDT_SESS) {
             // 每 20 秒瞄一眼：内容有变才写盘。安装器强杀/更新重装都不丢进度
             if (g_hEdit) SyncCurrentTab();
@@ -6966,6 +6994,7 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
+    t += L"- 修行号被裁成一条竖杠：空文档 / 单行文件只剩一行时行高退化成 18px，字号一大行号就被切掉\n";
     t += L"- 修主窗口启动即最小化：从快捷方式、计划任务或别的程序拉起来时，窗口会缩在屏幕外，看着像双击没反应\n";
     t += L"- 启动先做文件校验：缺组件 / 缺自带 DLL / 版本对不上，直接弹窗退出，不生成日志\n";
     t += L"- 安装包修好错误码 32：装之前先把编辑器请退、等文件解锁，写不进去自动重试\n";
@@ -7663,14 +7692,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     }
     PumpUI();
     theme::ApplyDarkTitle(g_hMain, !theme::EffectiveLight(theme::LoadMode()));
-    // 启动显示方式：从快捷方式 / 别的程序（ShellExecute、RunAs）拉起来时，nShow 常常是
-    // SW_SHOWMINNOACTIVE / SW_SHOWDEFAULT / 0，窗口一上来就最小化缩在屏幕外，
-    // 看着跟“双击没反应、闪一下就没了”一模一样。编辑器只认“最大化”和“正常”，其余按正常显示。
+        // 启动显示方式：从快捷方式 / 别的程序（ShellExecute、RunAs）拉起来时，nShow 常常是
+    // SW_SHOWMINNOACTIVE / SW_SHOWDEFAULT / 0；更坑的是程序第一次 ShowWindow 会被
+    // STARTUPINFO 里的 wShowWindow 覆盖，窗口就缩在屏幕外，看着跟“双击没反应、闪一下就没了”一样。
+    // 所以：先按正常显示，再用 SetWindowPlacement 钉一次，最后挂个 600ms 的定时器兜底。
     {
+        wchar_t dbg[96];
+        wsprintfW(dbg, L"[启动] nShow=%d\n", nShow);
+        LogText(dbg);
         int show = (nShow == SW_SHOWMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
         ShowWindow(g_hMain, show);
-        if (IsIconic(g_hMain)) ShowWindow(g_hMain, SW_RESTORE);
+        if (IsIconic(g_hMain)) {
+            WINDOWPLACEMENT wp;
+            memset(&wp, 0, sizeof(wp));
+            wp.length = sizeof(wp);
+            if (GetWindowPlacement(g_hMain, &wp)) {
+                wp.showCmd = SW_SHOWNORMAL;
+                SetWindowPlacement(g_hMain, &wp);
+            }
+            ShowWindow(g_hMain, SW_RESTORE);
+        }
         SetForegroundWindow(g_hMain);
+        SetTimer(g_hMain, IDT_SHOWFIX, 600, NULL);
     }
     UpdateWindow(g_hMain);
 

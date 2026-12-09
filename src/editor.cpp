@@ -6966,12 +6966,12 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
+    t += L"- 修主窗口启动即最小化：从快捷方式、计划任务或别的程序拉起来时，窗口会缩在屏幕外，看着像双击没反应\n";
     t += L"- 启动先做文件校验：缺组件 / 缺自带 DLL / 版本对不上，直接弹窗退出，不生成日志\n";
     t += L"- 安装包修好错误码 32：装之前先把编辑器请退、等文件解锁，写不进去自动重试\n";
     t += L"- 卸载程序换成独立的一个（垃圾桶图标），安装失败也不会把它弄丢\n";
     t += L"- 卸载更干净：残留文件排到重启后删，注册表关联一起清\n";
-    t += L"- 日志的 zip 归档直接放 logs 里，不再另建文件夹\n";
-    t += L"- 去掉标签页顶上那条蓝条\n";
+    t += L"- 日志的 zip 归档直接放 logs 里，不再另建文件夹；标签页顶上那条蓝条也去掉了\n";
     if (kAnnouncePageUrl[0])
         t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
     else
@@ -7663,7 +7663,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     }
     PumpUI();
     theme::ApplyDarkTitle(g_hMain, !theme::EffectiveLight(theme::LoadMode()));
-    ShowWindow(g_hMain, nShow ? nShow : SW_SHOWNORMAL);
+    // 启动显示方式：从快捷方式 / 别的程序（ShellExecute、RunAs）拉起来时，nShow 常常是
+    // SW_SHOWMINNOACTIVE / SW_SHOWDEFAULT / 0，窗口一上来就最小化缩在屏幕外，
+    // 看着跟“双击没反应、闪一下就没了”一模一样。编辑器只认“最大化”和“正常”，其余按正常显示。
+    {
+        int show = (nShow == SW_SHOWMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        ShowWindow(g_hMain, show);
+        if (IsIconic(g_hMain)) ShowWindow(g_hMain, SW_RESTORE);
+        SetForegroundWindow(g_hMain);
+    }
     UpdateWindow(g_hMain);
 
     // 盯着 prefs.ini：设置组件改了主题/字号后，这里自动跟上，不用重启编辑器

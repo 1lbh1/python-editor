@@ -7284,16 +7284,26 @@ static void HandleUpdateJson(const std::string& plain, bool interactive) {
 
 // 后台：按 raw → jsDelivr → gh-proxy 顺序取 update.json，取到就把正文丢回主线程
 static DWORD WINAPI UpdateCheckProc(LPVOID) {
-    std::wstring txt;
-    for (int i = 0; i < 3 && txt.empty(); i++)
-        txt = HttpGetTextTo(kUpdateJsonList[i], L"pyedit_upd.json");
-    if (txt.empty()) {
+    // 三个源各问一遍，取版本号最高的那份：jsDelivr 有缓存，时常还挂着上一个版本，
+    // 只信第一个源的话会“怎么点都说不更新”。只要某个源比本机新，就不再往下问。
+    std::string best, bestVer;
+    const std::string cur = NarrowAscii(APP_VERSION);
+    for (int i = 0; i < 3; i++) {
+        std::wstring txt = HttpGetTextTo(kUpdateJsonList[i], L"pyedit_upd.json");
+        if (txt.empty()) continue;
+        std::string plain = NarrowAscii(txt);
+        std::string v = JsonField(plain, "ver");
+        if (v.empty()) continue;
+        if (best.empty() || VerCmpNum(v, bestVer) > 0) { best = plain; bestVer = v; }
+        if (VerCmpNum(v, cur) > 0) break;
+    }
+    if (best.empty()) {
         // 没查成功就把时间戳撤掉，下次启动再试一次，别让一次网络抖动把今天锁死
         DeleteFileW(UpdStampPath().c_str());
         if (g_updInteractive) PostMessageW(g_hMain, WM_UPD_FAIL, 0, 0);
         return 0;
     }
-    std::string* plain = new std::string(NarrowAscii(txt));
+    std::string* plain = new std::string(best);
     if (!PostMessageW(g_hMain, WM_UPD_FOUND, 0, (LPARAM)plain)) delete plain;
     return 0;
 }

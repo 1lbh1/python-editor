@@ -114,13 +114,22 @@ static DWORD WINAPI CheckWork(LPVOID) {
     wchar_t tmp[MAX_PATH] = L"";
     GetTempPathW(MAX_PATH, tmp);
     std::wstring jf = std::wstring(tmp) + L"pyedit_upd_check.json";
-    std::string js;
-    for (int i = 0; i < 3 && js.empty(); i++) {
+    // 三个源都问一遍，取版本号最高的：jsDelivr 缓存滞后时会一直回旧版本号，
+    // 只看第一个源就会误判“已经是最新”
+    std::string best, bestVer;
+    std::string cur = InstalledVer(SelfDir());
+    for (int i = 0; i < 3; i++) {
         DeleteFileW(jf.c_str());
-        if (SUCCEEDED(URLDownloadToFileW(NULL, kJ[i], jf.c_str(), 0, NULL))) js = ReadText(jf);
+        if (FAILED(URLDownloadToFileW(NULL, kJ[i], jf.c_str(), 0, NULL))) continue;
+        std::string js = ReadText(jf);
+        if (js.empty()) continue;
+        std::string v = Field(js, "ver");
+        if (v.empty()) continue;
+        if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
+        if (!cur.empty() && CmpVer(v, cur) > 0) break;
     }
     DeleteFileW(jf.c_str());
-    PostStr(WM_UPD_INFO, js.empty() ? 0 : 1, new std::string(js));
+    PostStr(WM_UPD_INFO, best.empty() ? 0 : 1, new std::string(best));
     return 0;
 }
 

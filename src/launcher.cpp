@@ -11,6 +11,23 @@
 #include <string>
 #include <vector>
 
+// 目录里没有卸载程序就自己放一个出来（本文件体内带着一份，跟安装包同一版）
+static void EnsureUninstaller(const std::wstring& dir) {
+    std::wstring p = dir + L"\\Uninstall.exe";
+    if (PathFileExistsW(p.c_str())) return;
+    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(108), MAKEINTRESOURCEW(10));
+    if (!hr) return;
+    DWORD sz = SizeofResource(NULL, hr);
+    HGLOBAL hg = LoadResource(NULL, hr);
+    void* d = hg ? LockResource(hg) : NULL;
+    if (!d || !sz) return;
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(f, d, sz, &w, NULL);
+    CloseHandle(f);
+}
+
 static std::wstring SelfDir() {
     wchar_t p[MAX_PATH * 2] = L"";
     GetModuleFileNameW(NULL, p, MAX_PATH * 2);
@@ -163,6 +180,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         if (cl0.find(L"--tray") != std::wstring::npos) return RunTray(hInstance);
     }
     std::wstring dir = SelfDir();
+    EnsureUninstaller(dir);   // 有人把 Uninstall.exe 删了也能自己补回来
     std::wstring exe = dir + L"\\PyEditor.exe";
     if (!PathFileExistsW(exe.c_str())) {
         MessageBoxW(NULL,

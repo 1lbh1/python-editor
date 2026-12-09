@@ -38,6 +38,8 @@
 #include "theme.h"
 #include "verfile.h"
 #include "hostsopt.h"
+#include "logjanitor.h"
+#include "startupcheck.h"
 static COLORREF C_BG        = RGB(24, 25, 30);
 static COLORREF C_PANEL     = RGB(32, 34, 41);
 static COLORREF C_PANEL_HI  = RGB(45, 48, 58);
@@ -234,7 +236,8 @@ static void ApplyThemeColors() {
 #define WM_APP_PYDONE  (WM_APP + 15)
 
 #include "version.h"
-#define V_S(x) #x
+#define V_S1(x) #x
+#define V_S(x) V_S1(x)          // 两级：先把 VER_MAJOR 展开成 1，再字符串化
 #define V_W(x) L"" V_S(x)
 #define APP_VERSION       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
 #define APP_VERSION_FULL  APP_VERSION
@@ -246,6 +249,7 @@ static void ApplyThemeColors() {
 #define APP_VERSION_TAG   L""
 #endif
 
+#define APP_VER_ASCII V_S(VER_MAJOR) "." V_S(VER_MINOR) "." V_S(VER_PATCH)
 #define APP_VER       APP_VERSION
 #define APP_VER_FULL  APP_VERSION
 #define APP_VER_TEXT  APP_VERSION_LABEL
@@ -2059,16 +2063,7 @@ static void DrawTabs(HDC dc, const RECT& rc) {
         FillRect(dc, &r, br);
         DeleteObject(br);
 
-        if (cur) {
-            RECT accent;
-            accent.left = r.left + S(6);
-            accent.right = r.right - S(6);
-            accent.top = r.top;
-            accent.bottom = r.top + S(2);
-            HBRUSH ab = CreateSolidBrush(C_ACCENT);
-            FillRect(dc, &accent, ab);
-            DeleteObject(ab);
-        } else {
+        if (!cur) {
             HPEN oldPen = (HPEN)SelectObject(dc, g_penBorder);
             MoveToEx(dc, r.left + S(6), r.bottom - 1, NULL);
             LineTo(dc, r.right - S(6), r.bottom - 1);
@@ -6971,8 +6966,12 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
-    t += L"- hosts 检查改成后台定时复查：启动一次，之后每 30~50 分钟随机再来一次\n";
-    t += L"- 只有当延迟最低的 IP 变了才改 hosts，平时一个字节都不动\n";
+    t += L"- 启动先做文件校验：缺组件 / 缺自带 DLL / 版本对不上，直接弹窗退出，不生成日志\n";
+    t += L"- 安装包修好错误码 32：装之前先把编辑器请退、等文件解锁，写不进去自动重试\n";
+    t += L"- 卸载程序换成独立的一个（垃圾桶图标），安装失败也不会把它弄丢\n";
+    t += L"- 卸载更干净：残留文件排到重启后删，注册表关联一起清\n";
+    t += L"- 日志的 zip 归档直接放 logs 里，不再另建文件夹\n";
+    t += L"- 去掉标签页顶上那条蓝条\n";
     if (kAnnouncePageUrl[0])
         t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
     else
@@ -7383,6 +7382,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     (void)cmdLine;
     g_hInst = hInstance;
 
+    // 第一件事：文件校验。组件缺了 / DLL 少一个 / 版本对不上 → 弹窗退出，
+    // 这时候还没初始化日志，所以残掉的副本连日志都不会留。
+    if (!startupcheck::Verify(APP_VER_ASCII)) return 9;
+
     // 关闭“已停止工作”的弹窗，失败也继续
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
 
@@ -7627,6 +7630,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     PumpUI();
 
     InitLog();
+    // logs 目录管家：删空日志、把没占用的日志压成 .gz，攒到 0.5GB 打个 zip
+    logjanitor::Start(ResolveLogDir());
     LogText(L"========== 启动 Python 编辑器 ==========");
     StartPythonDetect(false);
     AppendOutput(L"  Python 编辑器已就绪。F5 运行当前脚本，代码会先保存。\n");

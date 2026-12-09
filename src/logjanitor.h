@@ -178,14 +178,12 @@ static inline JanitorResult Run(const std::wstring& dir) {
     r.gzBytes = total;
     if (total < kGzArchiveLimit) return r;
 
-    // 攒够 0.5GB，打成一个 zip 归档
-    std::wstring arcDir = dir + L"\\archive";
-    CreateDirectoryW(arcDir.c_str(), NULL);
+    // 攒够 0.5GB，打成一个 zip 归档（就放在 logs 里，不另建子文件夹）
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t nm[128];
     swprintf_s(nm, L"PyEdit-logs-%04d%02d%02d-%02d%02d%02d.zip",
                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    std::wstring zipPath = arcDir + L"\\" + nm;
+    std::wstring zipPath = dir + L"\\" + nm;
 
     mz_zip_archive zip;
     ZeroMemory(&zip, sizeof(zip));

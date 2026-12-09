@@ -18,6 +18,8 @@
 105 RCDATA "PyLibMgr.exe"
 106 RCDATA "PySettings.exe"
 107 RCDATA "PyEditLaunch.exe"
+108 RCDATA "Uninstall.exe"
+109 RCDATA "pyedit_core.dll"
 200 RCDATA "runtime.zip"
 
 1 VERSIONINFO

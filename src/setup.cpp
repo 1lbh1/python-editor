@@ -60,6 +60,8 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 #define RES_LIBMGR  105
 #define RES_SETTINGS 106
 #define RES_LAUNCH  107
+#define RES_UNINST  108
+#define RES_CORE    109   // 自带核心动态库 pyedit_core.dll   // 独立卸载程序（垃圾桶图标，装的时候释放成 Uninstall.exe）
 #define RES_PYRT    200   // 内置 Python 运行时（runtime.zip，11 MB）
 #define RT_RCDATA_ID 10
 
@@ -121,6 +123,27 @@ static bool ExtractRes(HINSTANCE h, int id, const std::wstring& outPath) {
     BOOL ok = WriteFile(f, data, sz, &written, NULL);
     CloseHandle(f);
     return ok && written == sz;
+}
+
+// 目标文件还在被占用时（错误码 32 / 5）：把旧文件挪开、等一会儿再写，最多试 8 轮
+static bool ExtractResRetry(HINSTANCE h, int id, const std::wstring& outPath, int tries = 8) {
+    for (int i = 0; i < tries; i++) {
+        if (ExtractRes(h, id, outPath)) return true;
+        if (PathFileExistsW(outPath.c_str())) {
+            std::wstring bak = outPath + L".old";
+            DeleteFileW(bak.c_str());
+            MoveFileExW(outPath.c_str(), bak.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        Sleep(500);
+    }
+    return ExtractRes(h, id, outPath);
+}
+
+// 卸载程序（Uninstall.exe）：优先用包里带的独立卸载器，没有就退回安装程序副本
+static bool EnsureUninstaller(const std::wstring& dir) {
+    std::wstring uninst = dir + L"\\Uninstall.exe";
+    if (ExtractResRetry(g_hInst, RES_UNINST, uninst, 4)) return true;
+    return CopyFileW(GetSelfPath().c_str(), uninst.c_str(), FALSE) != 0;
 }
 
 // 把内嵌的 runtime.zip 释放并解压到 <安装目录>\python
@@ -260,6 +283,8 @@ static void WriteUninstallEntry(const std::wstring& dir) {
 
 static void RemoveUninstallEntry() {
     RegDeleteTreeW(HKEY_CURRENT_USER, UNINST_KEY);
+    // 老版本/手工装过的可能写在全局项里，一起清（卸载器是管理员权限，删得动）
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, UNINST_KEY);
 }
 
 // ---------------- 安装 ----------------
@@ -386,6 +411,24 @@ static void KillEditorProcesses() {
     }
 }
 
+// 等目标文件不再被占用（能独占写打开 = 没人占着）
+static bool FileWritableNow(const std::wstring& path) {
+    if (!PathFileExistsW(path.c_str())) return true;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+static void WaitFileUnlocked(const std::wstring& path, int totalMs) {
+    for (int t = 0; t < totalMs; t += 200) {
+        if (FileWritableNow(path)) return;
+        PumpMain();
+        Sleep(180);
+    }
+}
+
 static bool WaitFileGone(const std::wstring& path, int totalMs) {
     for (int t = 0; t < totalMs; t += 200) {
         if (!PathFileExistsW(path.c_str())) return true;
@@ -422,11 +465,12 @@ static void WaitProcessGoneByName(const wchar_t* name, int totalMs) {
 
 // 删掉本产品的 4 个文件（重试，防止句柄没释放）
 static void DeleteOurFiles(const std::wstring& dir, int rounds) {
-    const wchar_t* names[5] = {L"PyEditor.exe", L"libstdc++-6.dll",
-                               L"libgcc_s_seh-1.dll", L"Uninstall.exe", L"PyEditLaunch.exe"};
+    const wchar_t* names[6] = {L"PyEditor.exe", L"libstdc++-6.dll",
+                               L"libgcc_s_seh-1.dll", L"Uninstall.exe", L"PyEditLaunch.exe",
+                               L"pyedit_core.dll"};
     for (int r = 0; r < rounds; r++) {
         bool allGone = true;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             std::wstring p = dir + L"\\" + names[i];
             if (PathFileExistsW(p.c_str())) {
                 if (!DeleteFileW(p.c_str())) allGone = false;
@@ -739,27 +783,30 @@ static bool DoInstall(const std::wstring& dir) {
 
     SetProgress(g_hProg, 35);
 
-    if (!ExtractRes(g_hInst, RES_EXE, dir + L"\\PyEditor.exe")) return false;
+    // 卸载程序先落地：哪怕后面哪个组件被占用没写成，卸载入口也一定还在
+    EnsureUninstaller(dir);
+
+    if (!ExtractResRetry(g_hInst, RES_CORE, dir + L"\\pyedit_core.dll")) return false;
+    if (!ExtractResRetry(g_hInst, RES_EXE, dir + L"\\PyEditor.exe")) return false;
     // 下面两个组件必须写成功，不然装完会出现“主程序新版、设置老版”的混合状态
 
     SetProgress(g_hProg, 55);
 
     SetProgress(g_hProg, 72);
 
-    ExtractRes(g_hInst, RES_PYICO, dir + L"\\pyfile.ico");
+    ExtractResRetry(g_hInst, RES_PYICO, dir + L"\\pyfile.ico");
     // 两个独立组件（库管理 / 设置）
-    if (!ExtractRes(g_hInst, RES_LIBMGR, dir + L"\\PyLibMgr.exe")) return false;
-    if (!ExtractRes(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe")) return false;
+    if (!ExtractResRetry(g_hInst, RES_LIBMGR, dir + L"\\PyLibMgr.exe")) return false;
+    if (!ExtractResRetry(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe")) return false;
     // 引导程序：.py 的“打开方式”指向它
-    if (!ExtractRes(g_hInst, RES_LAUNCH, dir + L"\\PyEditLaunch.exe")) return false;
+    if (!ExtractResRetry(g_hInst, RES_LAUNCH, dir + L"\\PyEditLaunch.exe")) return false;
     // 内置 Python 运行时（首次安装解压一份，更新时已存在就跳过）
     ExtractPythonRuntime(dir);
     SetProgress(g_hProg, 84);
 
-    // 卸载程序 = 安装程序自身副本
-    std::wstring self = GetSelfPath();
+    // 卸载程序：前面已经放过一次，这里再确认一遍（防止中途被什么清理工具带走）
     std::wstring uninst = dir + L"\\Uninstall.exe";
-    CopyFileW(self.c_str(), uninst.c_str(), FALSE);
+    if (!PathFileExistsW(uninst.c_str())) EnsureUninstaller(dir);
 
     // 快捷方式
     std::wstring desktop = KnownFolder(FOLDERID_Desktop);
@@ -966,10 +1013,10 @@ static bool KeepListHas(const std::wstring& keepLower, const std::wstring& name)
 static void PartialRemoveFiles(const std::wstring& dir, const std::wstring& keepLower) {
     const wchar_t* names[] = {
         L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe", L"PyEditLaunch.exe",
-        L"pyfile.ico", L"Uninstall.exe",
+        L"pyfile.ico", L"Uninstall.exe", L"pyedit_core.dll",
         L"libstdc++-6.dll", L"libgcc_s_seh-1.dll", L"libwinpthread-1.dll"
     };
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 10; i++) {
         std::wstring name = names[i];
         if (KeepListHas(keepLower, name)) continue;
         std::wstring p = dir + L"\\" + name;
@@ -985,12 +1032,71 @@ static void PartialRemoveFiles(const std::wstring& dir, const std::wstring& keep
 static void RemovePyAssociation() {
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\PyEditor.py");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\PyEditor.exe");
+    // 现在的“打开方式”登记在引导程序名下，卸载时一并清掉，不留死链
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\PyEditLaunch.exe");
     HKEY k = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.py\\OpenWithProgids",
                       0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
         RegDeleteValueW(k, L"PyEditor.py");
         RegCloseKey(k);
     }
+}
+
+// 卸载收尾：剩下的零碎一个个删掉；删不掉的排到重启后删，绝不留半截
+static void PurgeLeftovers(const std::wstring& dir) {
+    for (int round = 0; round < 4; round++) {
+        bool anyLeft = false;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) break;
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (_wcsicmp(fd.cFileName, L"logs") == 0) continue;   // logs 单独处理
+            std::wstring p = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DeleteTree(p);
+            if (PathFileExistsW(p.c_str())) {
+                DeleteFileW(p.c_str());
+                if (PathFileExistsW(p.c_str())) {
+                    MoveFileExW(p.c_str(), NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    anyLeft = true;
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (!anyLeft) break;
+        Sleep(200);
+    }
+
+    // logs 里还有东西就留着（出问题要能翻日志）；全是 0 字节就直接删掉
+    std::wstring logs = dir + L"\\logs";
+    if (PathFileExistsW(logs.c_str())) {
+        {
+            WIN32_FIND_DATAW fd0;
+            HANDLE h0 = FindFirstFileW((logs + L"\\*").c_str(), &fd0);
+            if (h0 != INVALID_HANDLE_VALUE) {
+                do {
+                    if (wcscmp(fd0.cFileName, L".") == 0 || wcscmp(fd0.cFileName, L"..") == 0) continue;
+                    if (fd0.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    if (fd0.nFileSizeHigh == 0 && fd0.nFileSizeLow == 0)
+                        DeleteFileW((logs + L"\\" + fd0.cFileName).c_str());
+                } while (FindNextFileW(h0, &fd0));
+                FindClose(h0);
+            }
+        }
+        bool empty = true;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((logs + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                empty = false;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (empty) RemoveDirectoryW(logs.c_str());
+    }
+    RemoveDirectoryW(dir.c_str());   // 空目录才删得掉，非空会失败，留着等下次
 }
 
 // /do <dir>：真正执行删除（此时本进程位于 %TEMP%）
@@ -1027,6 +1133,7 @@ static void DoRemove(const std::wstring& dir) {
             !PathFileExistsW((dir + L"\\python").c_str())) break;
         Sleep(200);
     }
+    PurgeLeftovers(dir);   // 剩下的零碎收尾：能删的现在删，删不掉排重启后
 
     // 删掉临时目录里的自己（正在运行的 exe 删不掉，重启后删除兜底）
     {
@@ -1209,6 +1316,8 @@ static void OnInstallClicked() {
         RequestEditorQuit(8000);   // 只关窗口，安装流程照旧
         KillEditorProcesses();
     }
+    // 编辑器进程退干净了，可能还有句柄没释放，等一会儿再动文件（错误码 32 就是被占用）
+    WaitFileUnlocked(dir + L"\\PyEditor.exe", 8000);
     g_installing = true;
     EnableWindow(g_hPath, FALSE);
     EnableWindow(g_hBrowse, FALSE);
@@ -1246,7 +1355,9 @@ static void OnInstallClicked() {
             if (libSame)  addKeep(L"PyLibMgr.exe");
             if (setSame)  addKeep(L"PySettings.exe");
             if (lauSame)  addKeep(L"PyEditLaunch.exe");
-            if (unSame)   addKeep(L"Uninstall.exe");
+            // 卸载程序永远留着：上次就是被一起删掉，装失败后连卸载入口都没了
+            (void)unSame;
+            addKeep(L"Uninstall.exe");
             const wchar_t* dlls[3] = {L"libstdc++-6.dll", L"libgcc_s_seh-1.dll", L"libwinpthread-1.dll"};
             for (int i = 0; i < 3; i++)
                 if (PathFileExistsW((dir + L"\\" + dlls[i]).c_str())) addKeep(dlls[i]);
@@ -1275,7 +1386,7 @@ static void OnInstallClicked() {
             SetWindowTextW(g_hTitle, L"正在清理旧文件");
             UpdateWindow(g_hMain);
             SetProgress(g_hProg, 12);
-            bool cleaned = SelfCleanup(dir, L"", 30000);
+            bool cleaned = SelfCleanup(dir, L"uninstall.exe", 30000);
             ok = cleaned && (!PathFileExistsW((dir + L"\\PyEditor.exe").c_str()) ||
                              WaitFileGone(dir + L"\\PyEditor.exe", 8000));
             if (!ok) {
@@ -1317,9 +1428,19 @@ static void OnInstallClicked() {
             ShowWindow(g_hProg, SW_HIDE);
             return;
         }
-        wchar_t msg[512];
-        swprintf_s(msg, L"安装失败（错误码 %lu）。\n\n可能是目录没有写入权限，或文件被杀毒软件占用。\n请换一个安装目录再试。",
-                   GetLastError());
+        EnsureUninstaller(dir);   // 装到一半失败也要保住卸载入口
+        wchar_t msg[640];
+        DWORD e32 = GetLastError();
+        if (e32 == 32 || e32 == 5) {
+            swprintf_s(msg, L"安装没写进去（错误码 %lu）。\n\n"
+                            L"目录里还有程序在占用文件，已经自动重试过 8 次还是不行。\n"
+                            L"把编辑器、设置、库管理全部关掉（或重启一次电脑）再点「安装」就行。\n"
+                            L"卸载入口已经保住了，开始菜单里能卸载。", e32);
+        } else {
+            swprintf_s(msg, L"安装没写进去（错误码 %lu）。\n\n"
+                            L"可能是目录没有写入权限，或文件被杀毒软件占用。\n"
+                            L"换个安装目录，或者关掉杀软再试一次。", e32);
+        }
         MessageBoxW(g_hMain, msg, L"安装失败", MB_ICONERROR);
         EnableWindow(g_hPath, TRUE);
         EnableWindow(g_hBrowse, TRUE);

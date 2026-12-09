@@ -10,7 +10,7 @@
 #define VER_DISPLAY VER_NUM_STR
 #endif
 
-1 ICON "app.ico"
+1 ICON "pyfile.ico"
 1 24 "editor.exe.manifest"
 3 ICON "pyfile.ico"
 

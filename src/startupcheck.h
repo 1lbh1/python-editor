@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string>
 #include <string.h>
+#include <urlmon.h>
+#include <shellapi.h>
 
 namespace startupcheck {
 
@@ -86,11 +88,70 @@ static DWORD WINAPI AutoCloseProc(LPVOID param) {
     return 0;
 }
 
+// ---- 校验失败时的兜底：自己下安装包静默修复 ----
+static inline std::string RepField(const std::string& js, const char* key) {
+    std::string k = std::string("\"") + key + "\":\"";
+    size_t p = js.find(k);
+    if (p == std::string::npos) return std::string();
+    p += k.size();
+    size_t e = js.find('"', p);
+    return (e == std::string::npos) ? std::string() : js.substr(p, e - p);
+}
+
+static inline bool AutoRepair(const std::wstring& dir) {
+    const wchar_t* kJ = L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json";
+    wchar_t tmp[MAX_PATH] = L"";
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring jf = std::wstring(tmp) + L"pyedit_repair.json";
+    DeleteFileW(jf.c_str());
+    if (FAILED(URLDownloadToFileW(NULL, kJ, jf.c_str(), 0, NULL))) return false;
+
+    std::string js;
+    {
+        FILE* f = NULL;
+        if (_wfopen_s(&f, jf.c_str(), L"rb") != 0 || !f) return false;
+        char b[4096]; size_t n;
+        while ((n = fread(b, 1, sizeof(b), f)) > 0) js.append(b, n);
+        fclose(f);
+    }
+    DeleteFileW(jf.c_str());
+    std::string ver = RepField(js, "ver");
+    std::string url = RepField(js, "setup");
+    if (url.empty()) return false;              // 没直链就老老实实弹窗让人重装
+
+    std::wstring sf = std::wstring(tmp) + L"PyEditRepair_" + std::wstring(ver.begin(), ver.end()) + L".exe";
+    DeleteFileW(sf.c_str());
+    if (FAILED(URLDownloadToFileW(NULL, std::wstring(url.begin(), url.end()).c_str(), sf.c_str(), 0, NULL)))
+        return false;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    ZeroMemory(&fa, sizeof(fa));
+    if (!GetFileAttributesExW(sf.c_str(), GetFileExInfoStandard, &fa)) return false;
+    unsigned long long sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    if (sz < 3ull * 1024 * 1024) { DeleteFileW(sf.c_str()); return false; }
+
+    std::wstring params = L"/silent-install \"" + dir + L"\"";
+    SHELLEXECUTEINFOW sei;
+    ZeroMemory(&sei, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = sf.c_str();
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) return false;
+    if (sei.hProcess) CloseHandle(sei.hProcess);
+    return true;
+}
+
 // 主程序入口第一件事就调它
 static inline bool Verify(const char* wantTag) {
     std::wstring dir = ExeDir();
     std::wstring why = Why(dir, wantTag);
     if (why.empty()) return true;
+
+    // 先试一把自动修复：能从 GitHub 拿到安装包直链，就自己下一个静默装回去。
+    // 装完安装程序会把主程序重新拉起来，这里直接安静退出，不给用户看报错。
+    if (AutoRepair(dir)) return false;
 
     std::wstring msg = L"文件校验未通过，程序不会启动。\n\n";
     msg += why;

@@ -61,6 +61,7 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 #define RES_SETTINGS 106
 #define RES_LAUNCH  107
 #define RES_UNINST  108
+#define RES_UPD     110   // 独立更新检测程序 Updater.exe（没有版本号，更新时不动它）
 #define RES_CORE    109   // 自带核心动态库 pyedit_core.dll   // 独立卸载程序（垃圾桶图标，装的时候释放成 Uninstall.exe）
 #define RES_PYRT    200   // 内置 Python 运行时（runtime.zip，11 MB）
 #define RT_RCDATA_ID 10
@@ -465,12 +466,12 @@ static void WaitProcessGoneByName(const wchar_t* name, int totalMs) {
 
 // 删掉本产品的 4 个文件（重试，防止句柄没释放）
 static void DeleteOurFiles(const std::wstring& dir, int rounds) {
-    const wchar_t* names[6] = {L"PyEditor.exe", L"libstdc++-6.dll",
+    const wchar_t* names[7] = {L"PyEditor.exe", L"Updater.exe", L"libstdc++-6.dll",
                                L"libgcc_s_seh-1.dll", L"Uninstall.exe", L"PyEditLaunch.exe",
                                L"pyedit_core.dll"};
     for (int r = 0; r < rounds; r++) {
         bool allGone = true;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             std::wstring p = dir + L"\\" + names[i];
             if (PathFileExistsW(p.c_str())) {
                 if (!DeleteFileW(p.c_str())) allGone = false;
@@ -798,6 +799,9 @@ static bool DoInstall(const std::wstring& dir) {
     // 两个独立组件（库管理 / 设置）
     if (!ExtractResRetry(g_hInst, RES_LIBMGR, dir + L"\\PyLibMgr.exe")) return false;
     if (!ExtractResRetry(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe")) return false;
+    // 更新检测程序：只在盘上没有的时候放一份；它没有版本号，更新时不覆盖它自己
+    if (!PathFileExistsW((dir + L"\\Updater.exe").c_str()))
+        ExtractResRetry(g_hInst, RES_UPD, dir + L"\\Updater.exe");
     // 引导程序：.py 的“打开方式”指向它
     if (!ExtractResRetry(g_hInst, RES_LAUNCH, dir + L"\\PyEditLaunch.exe")) return false;
     // 内置 Python 运行时（首次安装解压一份，更新时已存在就跳过）

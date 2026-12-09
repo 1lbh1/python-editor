@@ -10,6 +10,19 @@
 #include <shellapi.h>
 #include <string>
 #include <vector>
+#include "version.h"
+
+// 托盘提示里的版本号直接由 version.h 生成，改版本只改一处，不会再出现“显示的版本和实际对不上”
+#define LT_S1(x) #x
+#define LT_S(x) LT_S1(x)
+#define APP_VER_A LT_S(VER_MAJOR) "." LT_S(VER_MINOR) "." LT_S(VER_PATCH)
+
+static std::wstring VerW() {
+    const char* a = APP_VER_A;
+    std::wstring w;
+    for (; *a; ++a) w.push_back((wchar_t)(unsigned char)*a);
+    return w;
+}
 
 // 目录里没有卸载程序就自己放一个出来（本文件体内带着一份，跟安装包同一版）
 static void EnsureUninstaller(const std::wstring& dir) {
@@ -103,6 +116,43 @@ static void LaunchEditor(const std::wstring& dir) {
     }
 }
 
+// 托盘菜单里打开任意组件（库管理 / 设置）：先普通启动，被 UAC 的 740 挡住就退回 runas
+// 返回 false 表示确实没启动起来（文件丢了或被拒绝到没法提示的程度）
+static bool LaunchTool(const std::wstring& dir, const wchar_t* exeName) {
+    std::wstring exe = dir + L"\\" + exeName;
+    if (!PathFileExistsW(exe.c_str())) {
+        std::wstring msg = std::wstring(L"找不到 ") + exeName + L"。\n\n请重新安装「Python 编辑器」，或者把这个文件放回安装目录。";
+        MessageBoxW(NULL, msg.c_str(), L"Python 编辑器", MB_ICONERROR | MB_OK);
+        return false;
+    }
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    std::wstring cmd = L"\"" + exe + L"\"";
+    std::vector<wchar_t> b(cmd.begin(), cmd.end()); b.push_back(L'\0');
+    if (CreateProcessW(NULL, b.data(), NULL, NULL, FALSE, 0, NULL, dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return true;
+    }
+    DWORD err = GetLastError();
+    SHELLEXECUTEINFOW sei; ZeroMemory(&sei, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe.c_str();
+    sei.lpDirectory = dir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&sei)) {
+        if (sei.hProcess) CloseHandle(sei.hProcess);
+        return true;
+    }
+    DWORD err2 = GetLastError();
+    if (err2 == ERROR_CANCELLED) return true;   // 用户自己点了“否”，不算错误
+    wchar_t buf[360];
+    swprintf_s(buf, L"打开 %ls 失败（错误码 %lu / %lu）。", exeName, err, err2);
+    MessageBoxW(NULL, buf, L"Python 编辑器", MB_ICONERROR | MB_OK);
+    return false;
+}
+
 static void TrayQuit(NOTIFYICONDATAW* nid) {
     Shell_NotifyIconW(NIM_DELETE, nid);
     PostQuitMessage(0);
@@ -123,22 +173,33 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
                                       16, 16, LR_DEFAULTCOLOR);
         if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-        lstrcpynW(nid.szTip, L"Python 编辑器（双击打开）", 128);
+        lstrcpynW(nid.szTip, (L"Python 编辑器 " + VerW() + L"  ·  单击打开，右键更多").c_str(), 128);
         Shell_NotifyIconW(NIM_ADD, &nid);
         SetTimer(h, 1, 30000, NULL);   // 自启被关掉就自己退，不留在后台
         return 0;
     }
     case WM_APP + 1:
-        if (LOWORD(l) == WM_LBUTTONDBLCLK) { LaunchEditor(dir); }
+        // 单击（不是双击）就直接开编辑器；双击的第二下会落进下面的节流里，不会开第二个窗口
+        if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_LBUTTONDBLCLK) {
+            static DWORD lastClick = 0;
+            DWORD now = GetTickCount();
+            if (now - lastClick > 700) { lastClick = now; LaunchEditor(dir); }
+        }
         else if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_CONTEXTMENU) {
             POINT pt; GetCursorPos(&pt);
             HMENU mu = CreatePopupMenu();
             AppendMenuW(mu, MF_STRING, 1, L"打开 Python 编辑器");
+            AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(mu, MF_STRING, 3, L"库管理");
+            AppendMenuW(mu, MF_STRING, 4, L"设置");
+            AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(mu, MF_STRING, 2, L"退出托盘");
             SetForegroundWindow(h);
             int cmd = (int)TrackPopupMenu(mu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
             DestroyMenu(mu);
             if (cmd == 1) LaunchEditor(dir);
+            else if (cmd == 3) LaunchTool(dir, L"PyLibMgr.exe");
+            else if (cmd == 4) LaunchTool(dir, L"PySettings.exe");
             else if (cmd == 2) TrayQuit(&nid);
         }
         return 0;

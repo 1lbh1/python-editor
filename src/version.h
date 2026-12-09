@@ -4,5 +4,5 @@
 #define VERSION_H
 #define VER_MAJOR 1
 #define VER_MINOR 4
-#define VER_PATCH 5
+#define VER_PATCH 6
 #endif

@@ -47,6 +47,23 @@ static inline bool BigEnough(const std::wstring& path, unsigned long long minByt
     return sz >= minBytes;
 }
 
+// "1.5.0" vs "1.5.3" → 只看前两段
+static inline bool SameMajorMinor(const char* a, const char* b) {
+    if (!a || !b) return false;
+    int ai[2] = {0, 0}, bi[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        while (*a == '.') a++;
+        while (*b == '.') b++;
+        int va = 0, vb = 0;
+        while (*a >= '0' && *a <= '9') va = va * 10 + (*a++ - '0');
+        while (*b >= '0' && *b <= '9') vb = vb * 10 + (*b++ - '0');
+        ai[k] = va; bi[k] = vb;
+        while (*a && *a != '.') a++;
+        while (*b && *b != '.') b++;
+    }
+    return ai[0] == bi[0] && ai[1] == bi[1];
+}
+
 // 通过返回空串；否则返回一句原因
 static inline std::wstring Why(const std::wstring& dir, const char* wantTag) {
     for (int i = 0; i < kNeedCount; i++) {
@@ -55,16 +72,25 @@ static inline std::wstring Why(const std::wstring& dir, const char* wantTag) {
             return std::wstring(L"缺少文件：") + kNeed[i].name;
     }
 
-    // 核心 DLL：能加载、导出在、版本标签对得上，三条缺一不可
-    // 加载成功后故意不 FreeLibrary —— 运行期就真靠着它
+    // 核心 DLL：能加载、导出在、ABI 对得上、主次版本对得上。
+    // 加载成功后故意不 FreeLibrary —— 运行期就真靠着它。
+    //
+    // 这里以前是拿完整版本号死磕（1.4.9 的 exe 配 1.4.6 的 dll 就直接拒绝启动），
+    // 结果某个安装包忘了重编 dll，装完整个程序都打不开。改成：
+    //   · 真正的兼容性由 PyEditCoreAbi 负责（改接口才动它）
+    //   · 版本只比主次号（1.5.x 的 exe 配 1.5.y 的 dll 允许）
+    // 这样补丁版就算漏带 dll，也不会变砖。
     std::wstring dll = dir + L"\\pyedit_core.dll";
     HMODULE h = LoadLibraryW(dll.c_str());
     if (!h) return std::wstring(L"核心库加载不了：pyedit_core.dll");
     typedef const char* (*TagFn)(void);
+    typedef int (*AbiFn)(void);
     TagFn fn = (TagFn)GetProcAddress(h, "PyEditCoreTag");
-    if (!fn) return std::wstring(L"核心库是坏的：pyedit_core.dll");
+    AbiFn abi = (AbiFn)GetProcAddress(h, "PyEditCoreAbi");
+    if (!fn || !abi) return std::wstring(L"核心库是坏的：pyedit_core.dll");
+    if (abi() != 4) return std::wstring(L"核心库版本对不上：pyedit_core.dll");
     const char* tag = fn();
-    if (!tag || strcmp(tag, wantTag) != 0)
+    if (!tag || !SameMajorMinor(tag, wantTag))
         return std::wstring(L"组件版本对不上：pyedit_core.dll");
     return std::wstring();
 }
@@ -90,21 +116,77 @@ static DWORD WINAPI AutoCloseProc(LPVOID param) {
 
 // ---- 校验失败时的兜底：自己下安装包静默修复 ----
 static inline std::string RepField(const std::string& js, const char* key) {
-    std::string k = std::string("\"") + key + "\":\"";
+    const std::string k = std::string("\"") + key + "\"";
     size_t p = js.find(k);
     if (p == std::string::npos) return std::string();
     p += k.size();
+    auto skipWs = [&](size_t& q) {
+        while (q < js.size() && (js[q] == ' ' || js[q] == '\t' || js[q] == '\r' || js[q] == '\n')) q++;
+    };
+    skipWs(p);
+    if (p >= js.size() || js[p] != ':') return std::string();
+    p++;
+    skipWs(p);
+    if (p >= js.size() || js[p] != '"') return std::string();
+    p++;
     size_t e = js.find('"', p);
     return (e == std::string::npos) ? std::string() : js.substr(p, e - p);
 }
 
+// 修复期间给个提示窗：不然用户双击程序后什么都不发生，还以为彻底坏了
+static LRESULT CALLBACK RepairProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        FillRect(dc, &rc, (HBRUSH)(COLOR_WINDOW + 1));
+        SetBkMode(dc, TRANSPARENT);
+        RECT tr = rc;
+        InflateRect(&tr, -16, -12);
+        DrawTextW(dc, L"文件不完整，正在自动修复…\n\n会下载一个安装包装回来，可能要几十秒。",
+                  -1, &tr, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static HWND RepairNotice() {
+    WNDCLASSW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = RepairProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_WAIT);
+    wc.lpszClassName = L"PyEditRepairNotice";
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return NULL;
+    int W = 400, H = 120;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"PyEditRepairNotice", L"Python 编辑器",
+                             WS_POPUP | WS_BORDER, x, y, W, H, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (h) { ShowWindow(h, SW_SHOWNORMAL); UpdateWindow(h); }
+    return h;
+}
+
 static inline bool AutoRepair(const std::wstring& dir) {
-    const wchar_t* kJ = L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json";
+    // 三个源挨个试。国内直连 raw.githubusercontent 基本是 20 秒超时，
+    // 以前只认它一个源，等于“自动修复”必然失败，还白等 20 秒。
+    static const wchar_t* kSrc[] = {
+        L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
+        L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
+        L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
+    };
+    struct Guard { HWND h; ~Guard() { if (h) DestroyWindow(h); } } guard{ RepairNotice() };
+
     wchar_t tmp[MAX_PATH] = L"";
     GetTempPathW(MAX_PATH, tmp);
     std::wstring jf = std::wstring(tmp) + L"pyedit_repair.json";
-    DeleteFileW(jf.c_str());
-    if (FAILED(URLDownloadToFileW(NULL, kJ, jf.c_str(), 0, NULL))) return false;
+    bool got = false;
+    for (int i = 0; i < 3 && !got; i++) {
+        DeleteFileW(jf.c_str());
+        if (SUCCEEDED(URLDownloadToFileW(NULL, kSrc[i], jf.c_str(), 0, NULL))) got = true;
+    }
+    if (!got) return false;
 
     std::string js;
     {

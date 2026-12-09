@@ -96,6 +96,33 @@ static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_info = NULL, g_title = NULL;
 static HWND g_btnGhost = NULL;
 static HWND g_btns[16] = {0};
+static HWND g_sec[4] = {0};        // 分组小标题：Python / 外观 / 行为 / 更新
+static HWND g_hovBtn = NULL;       // 鼠标现在停在哪颗按钮上（自己画悬停色）
+
+// 按钮原来只有“按下”比“没按”亮一点，鼠标划过毫无反应，看着像死的。
+// 这里补上悬停高亮，鼠标一走就还原。
+static LRESULT CALLBACK BtnHoverProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_PTR idSub) {
+    (void)idSub;
+    switch (m) {
+    case WM_MOUSEMOVE: {
+        if (g_hovBtn != h) { g_hovBtn = h; InvalidateRect(h, NULL, TRUE); }
+        TRACKMOUSEEVENT t;
+        ZeroMemory(&t, sizeof(t));
+        t.cbSize = sizeof(t);
+        t.dwFlags = TME_LEAVE;
+        t.hwndTrack = h;
+        TrackMouseEvent(&t);
+        break;
+    }
+    case WM_MOUSELEAVE:
+        if (g_hovBtn == h) { g_hovBtn = NULL; InvalidateRect(h, NULL, TRUE); }
+        break;
+    case WM_NCDESTROY:
+        if (g_hovBtn == h) g_hovBtn = NULL;
+        break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
 static HBRUSH g_brBg = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
 static std::wstring g_python;
@@ -511,9 +538,11 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
         DeleteObject(gb);
         return;
     }
-    bool hover = (dis->itemState & ODS_SELECTED) != 0;
-    COLORREF fill = hover ? C_PANEL_HI : C_PANEL;
-    COLORREF border = C_BORDER;
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hover = (g_hovBtn == dis->hwndItem) && !pressed;
+    COLORREF fill = pressed ? C_PANEL_HI : (hover ? C_PANEL_HI : C_PANEL);
+    if (pressed) fill = C_BORDER;                 // 按下去压暗一格，手感更实
+    COLORREF border = (hover || pressed) ? C_ACCENT : C_BORDER;
     COLORREF text = C_TEXT;
 
     int rad = theme::LoadRound() ? 8 : 0;
@@ -657,6 +686,18 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
 
+        // 分组小标题：16 颗按钮平铺在一起本来像一堵墙，加上标题才知道哪几颗是一类
+        {
+            const wchar_t* secText[4] = { L"Python 环境", L"外观", L"行为", L"更新" };
+            for (int i = 0; i < 4; i++) {
+                g_sec[i] = CreateWindowExW(0, L"STATIC", secText[i], WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                           0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)(1200 + i), g_inst, NULL);
+                SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            }
+        }
+        for (int i = 0; i < 16; i++)
+            SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
+
         // 隐藏按钮：2×2，无文字，和背景同色，命中率几乎为 0
         g_btnGhost = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                      0, 0, 2, 2, hWnd, (HMENU)(INT_PTR)ID_BTN_GHOST, g_inst, NULL);
@@ -690,30 +731,41 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hWnd, &rc);
         int W = rc.right, H = rc.bottom;
         int pad = 18;
-        MoveWindow(g_title, pad, 14, W - pad * 2, 30, TRUE);
-        MoveWindow(g_info, pad, 50, W - pad * 2, 190, TRUE);
-        int bw = 150, gap = 10, y = 250, rowH = 34;
-        for (int i = 0; i < 4; i++) {
-            MoveWindow(g_btns[i], pad + (i % 2) * (bw + gap), y + (i / 2) * (rowH + gap), bw, rowH, TRUE);
-        }
-        int y2 = y + (rowH + gap) * 2 + 6;
-        for (int i = 4; i < 6; i++) {
-            MoveWindow(g_btns[i], pad + (i - 4) * (100 + gap), y2, 100, rowH, TRUE);
-        }
-        int y3 = y2 + rowH + gap;
-        MoveWindow(g_btns[6], pad, y3, 220, rowH, TRUE);
-        int y4 = y3 + rowH + gap + 6;
-        int tw = 145;
-        for (int i = 7; i < 10; i++)
-            MoveWindow(g_btns[i], pad + (i - 7) * (tw + gap), y4, tw, rowH, TRUE);
-        MoveWindow(g_btns[10], pad, y4 + rowH + gap, 220, rowH, TRUE);
-        int y5 = y4 + (rowH + gap) * 2 + 6;
-        MoveWindow(g_btns[11], pad, y5, 170, rowH, TRUE);
-        MoveWindow(g_btns[12], pad + 170 + gap, y5, 170, rowH, TRUE);
-        int y6 = y5 + rowH + gap;
-        MoveWindow(g_btns[13], pad, y6, 170, rowH, TRUE);
-        MoveWindow(g_btns[14], pad + 170 + gap, y6, 200, rowH, TRUE);
-        MoveWindow(g_btns[15], pad, y6 + rowH + gap, 220, rowH, TRUE);
+        int rowH = 36, gap = 10;
+        int fullW = W - pad * 2;
+        int halfW = (fullW - gap) / 2;
+        int quarterW = (fullW - gap * 3) / 4;
+        MoveWindow(g_title, pad, 14, fullW, 28, TRUE);
+        MoveWindow(g_info, pad, 46, fullW, 168, TRUE);
+
+        int y = 222;
+        // —— Python 环境
+        MoveWindow(g_sec[0], pad, y, fullW, 16, TRUE); y += 18;
+        MoveWindow(g_btns[0], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[1], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[2], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[3], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap + 10;
+
+        // —— 外观
+        MoveWindow(g_sec[1], pad, y, fullW, 16, TRUE); y += 18;
+        MoveWindow(g_btns[4], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[5], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[6], pad, y, fullW, rowH, TRUE); y += rowH + gap;
+        for (int i = 0; i < 4; i++)
+            MoveWindow(g_btns[7 + i], pad + i * (quarterW + gap), y, quarterW, rowH, TRUE);
+        y += rowH + gap;
+        MoveWindow(g_btns[11], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[12], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap + 10;
+
+        // —— 行为
+        MoveWindow(g_sec[2], pad, y, fullW, 16, TRUE); y += 18;
+        MoveWindow(g_btns[13], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[14], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap + 10;
+
+        // —— 更新
+        MoveWindow(g_sec[3], pad, y, fullW, 16, TRUE); y += 18;
+        MoveWindow(g_btns[15], pad, y, halfW, rowH, TRUE);
+
         if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
         (void)H;
         return 0;
@@ -732,6 +784,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 标题用正文色，说明文字用次要色：原来两个分支都写 C_TEXT，正文和标题一样亮，
         // 整页糊成一片，看不出主次
         SetTextColor(dc, ((HWND)lParam == g_title) ? C_TEXT : C_DIM);
+        if (IsWindow((HWND)lParam)) {
+            for (int i = 0; i < 4; i++)
+                if ((HWND)lParam == g_sec[i]) SetTextColor(dc, C_DIM);
+        }
         return (LRESULT)g_brBg;
     }
     case WM_DRAWITEM:
@@ -906,11 +962,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     g_main = CreateWindowExW(0, L"PySettingsWnd", (L"设置 — Python 编辑器 " + std::wstring(APP_VER_TEXT)).c_str(),
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT,
-                             620, 730, NULL, NULL, hInstance, NULL);
+                             620, 760, NULL, NULL, hInstance, NULL);
     if (!g_main) return 0;
     // CW_USEDEFAULT 会让部分系统忽略给定尺寸，装完再明确摆一次位置和大小
     {
-        SetWindowPos(g_main, NULL, 0, 0, 620, 730, SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(g_main, NULL, 0, 0, 620, 760, SWP_NOMOVE | SWP_NOZORDER);
         RECT wr;
         GetWindowRect(g_main, &wr);
         int ww = wr.right - wr.left, wh = wr.bottom - wr.top;

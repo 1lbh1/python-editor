@@ -153,28 +153,44 @@ static bool LaunchTool(const std::wstring& dir, const wchar_t* exeName) {
     return false;
 }
 
+static NOTIFYICONDATAW g_nid;
+static std::wstring     g_trayDir;
+static UINT             g_wmTaskbarCreated = 0;
+
+static void TrayAdd() {
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    // 不声明版本的话，Win10/11 上单击/双击的回调行为不一致，个别机器上还会吞掉单击
+    g_nid.uVersion = 4;   // = NOTIFYICON_VERSION_4（mingw 老头文件里没有这个宏）
+    Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+}
+
 static void TrayQuit(NOTIFYICONDATAW* nid) {
     Shell_NotifyIconW(NIM_DELETE, nid);
     PostQuitMessage(0);
 }
 
 static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    static NOTIFYICONDATAW nid;
-    static std::wstring dir;
+    // 资源管理器重启（或崩溃后重启）会广播 TaskbarCreated：不重建图标的话，
+    // 托盘里那颗豆包就永远消失了，用户只能以为程序坏了
+    if (g_wmTaskbarCreated && m == g_wmTaskbarCreated) {
+        TrayAdd();
+        return 0;
+    }
     switch (m) {
     case WM_CREATE: {
-        dir = SelfDir();
-        ZeroMemory(&nid, sizeof(nid));
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = h;
-        nid.uID = 1;
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.uCallbackMessage = WM_APP + 1;
-        nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                      16, 16, LR_DEFAULTCOLOR);
-        if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-        lstrcpynW(nid.szTip, (L"Python 编辑器 " + VerW() + L"  ·  单击打开，右键更多").c_str(), 128);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        g_trayDir = SelfDir();
+        ZeroMemory(&g_nid, sizeof(g_nid));
+        g_nid.cbSize = sizeof(g_nid);
+        g_nid.hWnd = h;
+        g_nid.uID = 1;
+        g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        g_nid.uCallbackMessage = WM_APP + 1;
+        g_nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                        16, 16, LR_DEFAULTCOLOR);
+        if (!g_nid.hIcon) g_nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+        lstrcpynW(g_nid.szTip, (L"Python 编辑器 " + VerW() + L"  ·  单击打开，右键更多").c_str(), 128);
+        g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        TrayAdd();
         SetTimer(h, 1, 30000, NULL);   // 自启被关掉就自己退，不留在后台
         return 0;
     }
@@ -183,7 +199,7 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_LBUTTONDBLCLK) {
             static DWORD lastClick = 0;
             DWORD now = GetTickCount();
-            if (now - lastClick > 700) { lastClick = now; LaunchEditor(dir); }
+            if (now - lastClick > 700) { lastClick = now; LaunchEditor(g_trayDir); }
         }
         else if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_CONTEXTMENU) {
             POINT pt; GetCursorPos(&pt);
@@ -197,18 +213,19 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetForegroundWindow(h);
             int cmd = (int)TrackPopupMenu(mu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
             DestroyMenu(mu);
-            if (cmd == 1) LaunchEditor(dir);
-            else if (cmd == 3) LaunchTool(dir, L"PyLibMgr.exe");
-            else if (cmd == 4) LaunchTool(dir, L"PySettings.exe");
-            else if (cmd == 2) TrayQuit(&nid);
+            if (cmd == 1) LaunchEditor(g_trayDir);
+            else if (cmd == 3) LaunchTool(g_trayDir, L"PyLibMgr.exe");
+            else if (cmd == 4) LaunchTool(g_trayDir, L"PySettings.exe");
+            else if (cmd == 2) TrayQuit(&g_nid);
         }
         return 0;
     case WM_TIMER:
-        if (!AutoRunOn()) TrayQuit(&nid);
+        if (!AutoRunOn()) TrayQuit(&g_nid);
         return 0;
     case WM_DESTROY:
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
         KillTimer(h, 1);
+        g_wmTaskbarCreated = 0;
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -238,7 +255,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     (void)hPrev; (void)nShow;
     {
         std::wstring cl0 = cmdLine ? cmdLine : L"";
-        if (cl0.find(L"--tray") != std::wstring::npos) return RunTray(hInstance);
+        if (cl0.find(L"--tray") != std::wstring::npos) return RunTray(hInstance);   // 参数里带 --tray 就走托盘模式
     }
     std::wstring dir = SelfDir();
     EnsureUninstaller(dir);   // 有人把 Uninstall.exe 删了也能自己补回来

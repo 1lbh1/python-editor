@@ -264,6 +264,18 @@ static void ApplyThemeColors() {
 #define IDT_SESS       104   // 会话定时落盘
 #define IDT_SHOWFIX    105   // 启动后兜底把窗口从“意外最小化”里拉出来
 #define IDT_UPDATE     106   // 启动 4 秒后自动查一次更新（24 小时内只查一次）
+
+// 自动更新：后台线程只做网络，界面相关的活全部 PostMessage 回主线程做
+#define WM_UPD_FOUND  (WM_APP + 73)   // lParam = new std::string(json 文本)
+#define WM_UPD_FAIL   (WM_APP + 74)   // 三个源一个都没连上
+#define WM_UPD_READY  (WM_APP + 75)   // wParam = 1 下载成功；lParam = new std::wstring(安装包路径)
+static bool  g_updInteractive = false;   // 这次是手动点的，还是启动后自动查的
+static bool  g_updBusy = false;          // 正在查 / 正在下，别重复起线程
+static std::string  g_updUrl;            // 待下载的安装包地址
+static std::string  g_updVer;            // 待安装的版本号
+static std::wstring g_updOldTitle;       // 下载期间被临时改掉的窗口标题
+static void HandleUpdateJson(const std::string& plain, bool interactive);
+static void ApplyDownloadedSetup(const std::wstring& file, bool ok);
 static FILETIME g_prefsStamp = {0, 0};   // prefs.ini 的最后写入时间，用来热重载主题/字号
 static bool g_prefsStampValid = false;
 
@@ -1366,6 +1378,8 @@ static void TabInvalidate() { if (g_hTabs) InvalidateRect(g_hTabs, NULL, TRUE); 
 
 static bool g_hlPending = false;
 
+static void LayoutAll();
+
 static void OnEditorChanged() {
     if (g_loading || g_fmtBusy) return;
     if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
@@ -1382,6 +1396,15 @@ static void OnEditorChanged() {
     if (!g_hlPending) {
         g_hlPending = true;
         PostMessageW(g_hMain, WM_APP_HILITE, 0, 0);
+    }
+    // 行数跨过位数（9→10、99→100、999→1000）行号区得跟着变宽，不然大字号下会被切掉
+    {
+        static int lastDigits = 0;
+        int lines = g_hEdit ? (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0) : 1;
+        if (lines < 1) lines = 1;
+        int d = 1;
+        for (int n = lines; n >= 10; n /= 10) d++;
+        if (d != lastDigits) { lastDigits = d; LayoutAll(); }
     }
 }
 
@@ -2272,7 +2295,7 @@ static void OpenSmart(const std::wstring& path);
 
 // ══ 会话：关掉再开，标签、未保存内容、光标位置都还原 ═══════════
 static std::wstring PrefsPath();
-static void CheckUpdateOnline(bool interactive);
+static void StartUpdateCheck(bool interactive);
 static void AutoUpdateTick();
 static std::wstring HttpGetTextTo(const std::wstring& url, const wchar_t* tmpName);
 static void EnsureVersionFile();
@@ -3714,6 +3737,32 @@ static void PaintGutter(HDC dc, RECT rc) {
 
 static void LayoutPageChildren();
 
+// 行号区宽度：58 打底，但字号调大或行数上千之后，固定 58px 会把行号裁掉
+// （32pt 下一位数字就 22px 左右，"1000" 根本放不下）。按当前字体实测数字宽度撑开。
+static int GutterWidth() {
+    int w = S(58);
+    if (!g_fontEditor || !g_hEdit || !g_hMain) return w;
+    int lines = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
+    if (lines < 1) lines = 1;
+    int digits = 1;
+    for (int n = lines; n >= 10; n /= 10) digits++;
+    if (digits < 2) digits = 2;
+    wchar_t probe[12];
+    for (int i = 0; i < digits && i < 11; i++) probe[i] = L'8';
+    probe[digits] = 0;
+    HDC dc = GetDC(g_hMain);
+    if (dc) {
+        HGDIOBJ of = SelectObject(dc, g_fontEditor);
+        SIZE sz = { 0, 0 };
+        GetTextExtentPoint32W(dc, probe, digits, &sz);
+        SelectObject(dc, of);
+        ReleaseDC(g_hMain, dc);
+        int need = sz.cx + S(20);
+        if (need > w) w = need;
+    }
+    return w;
+}
+
 static void LayoutAll() {
     if (!g_hMain) return;
     RECT rc;
@@ -3736,7 +3785,7 @@ static void LayoutAll() {
     int inputH = S(30);
     int outH = S(g_outHeight);
     int splitH = S(7);
-    int gutterW = S(58);
+    int gutterW = GutterWidth();
 
     // 标签条右边留出一小条给页面导航（编辑器 / 库 / 设置），跟资源管理器的标签栏一个思路
     int navW = S(58), navH = S(30), navGap = S(6);
@@ -4928,7 +4977,7 @@ static void HandleCommand(int id) {
     case IDM_PAGE_EDIT: g_runView = false; ShowPage(0); LayoutAll(); break;
     case IDM_PAGE_LIB: ShowPage(2); break;
     case IDM_PAGE_SET: ShowPage(3); break;
-    case IDM_CHECKUPDATE: CheckUpdateOnline(true); break;
+    case IDM_CHECKUPDATE: StartUpdateCheck(true); break;
     case IDM_ABOUT:
         MessageBoxW(g_hMain,
             L"Python 编辑器  " APP_VERSION_FULL APP_VERSION_TAG L"\n\n"
@@ -5244,6 +5293,35 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             DestroyWindow(hWnd);
         }
         return 0;
+
+    case WM_UPD_FOUND: {
+        // 后台把 update.json 拿回来了：判断、弹框、起下载线程都在这儿做
+        std::string* p = (std::string*)lParam;
+        bool inter = g_updInteractive;
+        g_updBusy = false;
+        if (p) {
+            std::string js = *p;
+            delete p;
+            HandleUpdateJson(js, inter);   // 里面要下载的话会把 busy 重新置上
+        }
+        return 0;
+    }
+
+    case WM_UPD_FAIL:
+        g_updBusy = false;
+        if (g_updInteractive)
+            MessageBoxW(hWnd, L"连不上更新服务器（可能没网或被墙），过会再试。",
+                        L"检查更新", MB_ICONINFORMATION);
+        return 0;
+
+    case WM_UPD_READY: {
+        // 安装包下来了：存会话 → 交给安装程序静默装 → 自己退出
+        std::wstring* p = (std::wstring*)lParam;
+        std::wstring file = p ? *p : std::wstring();
+        delete p;
+        ApplyDownloadedSetup(file, wParam == 1);
+        return 0;
+    }
 
     case WM_APP_PYDONE: {
         UpdateStatus();
@@ -7090,10 +7168,12 @@ static int VerCmpNum(const std::string& a, const std::string& b) {
 // 仓库里放一个 update.json：{"ver":"1.4.8","setup":"<安装包直链>","page":"https://..."}
 // 有新版本就自己下载安装包、静默装回去；没新版本就只提示一句
 // 国内直连 raw.githubusercontent 基本超时，这里按顺序试：raw → jsDelivr → gh-proxy
+// 顺序按实测排的：国内 raw.githubusercontent 直接 20 秒超时，放第一个等于每次启动都白等；
+// jsDelivr 三秒左右就能回，gh-proxy 备用，raw 只留给海外网络兜底。
 static const wchar_t* kUpdateJsonList[] = {
-    L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
     L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
+    L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
 };
 static const wchar_t* kUpdatePage = L"https://github.com/1lbh1/python-editor";
 
@@ -7105,57 +7185,63 @@ static std::wstring InstDirPath() {
     return (p == std::wstring::npos) ? std::wstring(L".") : d.substr(0, p);
 }
 
+// 取值时容忍空格和换行：update.json 在 GitHub 网页上编辑一下就会被自动排成
+// `"ver": "1.5.0"`，老写法只认紧凑格式，一格式化就报“更新信息格式不对”。
 static std::string JsonField(const std::string& js, const char* key) {
-    std::string k = std::string("\"") + key + "\":\"";
+    const std::string k = std::string("\"") + key + "\"";
     size_t p = js.find(k);
     if (p == std::string::npos) return std::string();
     p += k.size();
+    auto skipWs = [&](size_t& q) {
+        while (q < js.size() && (js[q] == ' ' || js[q] == '\t' || js[q] == '\r' || js[q] == '\n')) q++;
+    };
+    skipWs(p);
+    if (p >= js.size() || js[p] != ':') return std::string();
+    p++;
+    skipWs(p);
+    if (p >= js.size() || js[p] != '"') return std::string();
+    p++;
     size_t e = js.find('"', p);
     if (e == std::string::npos) return std::string();
     return js.substr(p, e - p);
 }
 
-// 下载安装包 → 静默装回安装目录。装完由安装程序把主程序重新拉起来，本进程直接退出
-static bool AutoUpdateInstall(const std::string& setupUrl, const std::string& ver) {
-    std::wstring url(setupUrl.begin(), setupUrl.end());
+// ---- 自动更新：网络丢后台线程，界面的事全回主线程做 ----
+// 以前从"取 json"到"弹框 → 下载 → SaveSession → DestroyWindow → ExitProcess"整条链都在工作线程里跑，
+// 启动 4 秒后一旦真检测到新版本，就等于在非 UI 线程弹模态框、拆主窗口、杀自己：轻则窗口假死，重则直接崩。
+// 现在工作线程只负责 HTTP，拿到文本 PostMessage 回来，判断、弹框、下载、退出都由主线程完成。
+static std::wstring UpdStampPath() {
+    wchar_t lad[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    return std::wstring(lad) + L"\\PyEditor\\lastupd.txt";
+}
+
+// 后台：只下安装包，下完把路径 PostMessage 回去
+static DWORD WINAPI UpdDownloadProc(LPVOID) {
+    std::wstring url(g_updUrl.begin(), g_updUrl.end());
+    std::wstring ver(g_updVer.begin(), g_updVer.end());
     wchar_t tmp[MAX_PATH] = L"";
     GetTempPathW(MAX_PATH, tmp);
     std::wstring dirT = std::wstring(tmp) + L"PyEditUpdate";
     CreateDirectoryW(dirT.c_str(), NULL);
-    std::wstring file = dirT + L"\\Setup_" + std::wstring(ver.begin(), ver.end()) + L".exe";
+    std::wstring file = dirT + L"\\Setup_" + ver + L".exe";
     DeleteFileW(file.c_str());
-    if (FAILED(URLDownloadToFileW(NULL, url.c_str(), file.c_str(), 0, NULL))) return false;
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    ZeroMemory(&fa, sizeof(fa));
-    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fa)) return false;
-    unsigned long long sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-    if (sz < 3ull * 1024 * 1024) { DeleteFileW(file.c_str()); return false; }   // 下下来的是错误页，不算成功
-
-    std::wstring params = L"/silent-install \"" + InstDirPath() + L"\"";
-    SHELLEXECUTEINFOW sei;
-    ZeroMemory(&sei, sizeof(sei));
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-    sei.lpVerb = L"runas";              // 安装包要管理员，这一步会弹一次 UAC
-    sei.lpFile = file.c_str();
-    sei.lpParameters = params.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&sei)) return false;
-    if (sei.hProcess) CloseHandle(sei.hProcess);
-    return true;
+    bool ok = SUCCEEDED(URLDownloadToFileW(NULL, url.c_str(), file.c_str(), 0, NULL));
+    if (ok) {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        ZeroMemory(&fa, sizeof(fa));
+        unsigned long long sz = 0;
+        if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fa))
+            sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        if (sz < 3ull * 1024 * 1024) { DeleteFileW(file.c_str()); ok = false; }   // 下到的是错误页
+    }
+    std::wstring* p = new std::wstring(ok ? file : std::wstring());
+    if (!PostMessageW(g_hMain, WM_UPD_READY, ok ? 1 : 0, (LPARAM)p)) delete p;
+    return 0;
 }
 
-// interactive=true 是菜单点进来的（没新版本也要回句话）；false 是启动后自动查的
-static void CheckUpdateOnline(bool interactive) {
-    std::wstring txt;
-    for (int i = 0; i < 3 && txt.empty(); i++) txt = HttpGetTextTo(kUpdateJsonList[i], L"pyedit_upd.json");
-    if (txt.empty()) {
-        if (interactive)
-            MessageBoxW(g_hMain, L"连不上更新服务器（可能没网或被墙），过会再试。",
-                        L"检查更新", MB_ICONINFORMATION);
-        return;
-    }
-    std::string plain = NarrowAscii(txt);
+// 主线程：手里有 update.json 的正文，来决定要不要更新
+static void HandleUpdateJson(const std::string& plain, bool interactive) {
     std::string newest = JsonField(plain, "ver");
     if (newest.empty()) {
         if (interactive) MessageBoxW(g_hMain, L"更新信息格式不对。", L"检查更新", MB_ICONWARNING);
@@ -7169,39 +7255,100 @@ static void CheckUpdateOnline(bool interactive) {
         return;
     }
 
-    // 服务器上版本更高：先存会话，再问一句，然后自己下载安装
+    std::string setupUrl = JsonField(plain, "setup");
     std::wstring msg = L"发现新版本 " + wnew + L"（当前是 " + APP_VERSION + L"）。\n\n"
                        L"现在就更新？会先保存当前会话，装完自动重新打开。";
     if (MessageBoxW(g_hMain, msg.c_str(), L"发现新版本", MB_YESNO | MB_ICONINFORMATION) != IDYES) return;
 
-    std::string setupUrl = JsonField(plain, "setup");
-    if (setupUrl.empty()) {   // 老格式的 update.json，没有直链就退回下载页
+    if (setupUrl.empty()) {   // 老格式的 update.json 没有直链，只能去下载页
         ShellExecuteW(g_hMain, L"open", kUpdatePage, NULL, NULL, SW_SHOWNORMAL);
         return;
     }
-    SaveSession(true);
-    if (!AutoUpdateInstall(setupUrl, newest)) {
+
+    g_updUrl = setupUrl;
+    g_updVer = newest;
+    g_updBusy = true;
+    {
+        wchar_t t[MAX_PATH * 2] = L"";
+        GetWindowTextW(g_hMain, t, MAX_PATH * 2);
+        g_updOldTitle = t;
+        SetWindowTextW(g_hMain, (L"Python 编辑器 — 正在下载更新 " + wnew + L"…").c_str());
+    }
+    HANDLE th = CreateThread(NULL, 0, UpdDownloadProc, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    else {
+        g_updBusy = false;
+        if (!g_updOldTitle.empty()) SetWindowTextW(g_hMain, g_updOldTitle.c_str());
+    }
+}
+
+// 后台：按 raw → jsDelivr → gh-proxy 顺序取 update.json，取到就把正文丢回主线程
+static DWORD WINAPI UpdateCheckProc(LPVOID) {
+    std::wstring txt;
+    for (int i = 0; i < 3 && txt.empty(); i++)
+        txt = HttpGetTextTo(kUpdateJsonList[i], L"pyedit_upd.json");
+    if (txt.empty()) {
+        // 没查成功就把时间戳撤掉，下次启动再试一次，别让一次网络抖动把今天锁死
+        DeleteFileW(UpdStampPath().c_str());
+        if (g_updInteractive) PostMessageW(g_hMain, WM_UPD_FAIL, 0, 0);
+        return 0;
+    }
+    std::string* plain = new std::string(NarrowAscii(txt));
+    if (!PostMessageW(g_hMain, WM_UPD_FOUND, 0, (LPARAM)plain)) delete plain;
+    return 0;
+}
+
+// 主线程：安装包已经躺在磁盘上了，存会话、交安装程序、退出
+static void ApplyDownloadedSetup(const std::wstring& file, bool ok) {
+    g_updBusy = false;
+    if (!g_updOldTitle.empty()) { SetWindowTextW(g_hMain, g_updOldTitle.c_str()); g_updOldTitle.clear(); }
+
+    if (!ok || file.empty()) {
         MessageBoxW(g_hMain, L"安装包没下下来（网络或权限问题）。\n\n要不要打开下载页自己装？",
                     L"自动更新失败", MB_OK | MB_ICONWARNING);
         ShellExecuteW(g_hMain, L"open", kUpdatePage, NULL, NULL, SW_SHOWNORMAL);
         return;
     }
-    // 安装程序已经在跑：本进程马上退出，避免它删不掉被占用的文件
+
+    SaveSession(true);
+    std::wstring params = L"/silent-install \"" + InstDirPath() + L"\"";
+    SHELLEXECUTEINFOW sei;
+    ZeroMemory(&sei, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";              // 安装包要管理员，这一步会弹一次 UAC
+    sei.lpFile = file.c_str();
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        wchar_t m[700];
+        swprintf_s(m, L"启动安装程序失败（错误码 %lu）。\n\n安装包已经下好了，在这里：\n%ls",
+                   GetLastError(), file.c_str());
+        MessageBoxW(g_hMain, m, L"自动更新失败", MB_ICONERROR);
+        return;
+    }
+    if (sei.hProcess) CloseHandle(sei.hProcess);
+    // 安装程序已经在跑：本进程马上退出，免得它删不掉被占用的文件
     DestroyWindow(g_hMain);
     ExitProcess(0);
 }
 
-
-// 启动后的自动检查：24 小时只查一次，网络请求丢到后台线程，别卡住界面
-#define WM_UPD_DONE  (WM_APP + 72)
-static DWORD WINAPI UpdateCheckProc(LPVOID) {
-    CheckUpdateOnline(false);
-    return 0;
+static void StartUpdateCheck(bool interactive) {
+    if (g_updBusy) {
+        if (interactive)
+            MessageBoxW(g_hMain, L"正在检查或下载，稍等一下。", L"检查更新", MB_ICONINFORMATION);
+        return;
+    }
+    g_updBusy = true;
+    g_updInteractive = interactive;
+    HANDLE th = CreateThread(NULL, 0, UpdateCheckProc, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    else g_updBusy = false;
 }
+
+// 启动后的自动检查：24 小时只查一次
 static void AutoUpdateTick() {
-    wchar_t lad[MAX_PATH] = L"";
-    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
-    std::wstring stamp = std::wstring(lad) + L"\\PyEditor\\lastupd.txt";
+    std::wstring stamp = UpdStampPath();
     __int64 last = 0;
     {
         std::string raw;
@@ -7215,8 +7362,7 @@ static void AutoUpdateTick() {
         sprintf_s(buf, "%lld", (long long)now);
         WriteWholeFile(stamp, std::string(buf));
     }
-    HANDLE t = CreateThread(NULL, 0, UpdateCheckProc, NULL, 0, NULL);
-    if (t) CloseHandle(t);
+    StartUpdateCheck(false);
 }
 
 // 单独一个临时文件名，免得跟“下载 Python”抢同一个中转文件

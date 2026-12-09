@@ -246,6 +246,7 @@ static std::wstring KnownFolder(REFKNOWNFOLDERID id) {
 
 // ---------------- 注册表 ----------------
 static std::wstring g_verBad;   // 装完对版本时没对上的组件名
+static bool g_pyBad = false;       // 内置 python 运行时没解出来（主程序“运行”会用不了）
 static const wchar_t* UNINST_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PyEditor";
 
 static void WriteUninstallEntry(const std::wstring& dir) {
@@ -289,8 +290,45 @@ static void RemoveUninstallEntry() {
 }
 
 // ---------------- 安装 ----------------
+// 进度条改成自己画：系统的 PROGRESS_CLASS 在深色底上是浅灰块的直角条，
+// 跟这套深色界面完全不搭。这里画一条圆角轨道 + 强调色填充。
+static int  g_progPct = 0;
+static bool g_progShow = false;
+static RECT g_progRect = { 0, 0, 0, 0 };
+
+static void PaintProgressBar(HDC dc) {
+    if (!g_progShow) return;
+    RECT r = g_progRect;
+    if (r.right - r.left < 4 || r.bottom - r.top < 4) return;
+    int rad = r.bottom - r.top;
+
+    HBRUSH tb = CreateSolidBrush(RGB(38, 40, 48));
+    HRGN tr = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
+    SelectClipRgn(dc, tr);
+    FillRect(dc, &r, tb);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(tr);
+    DeleteObject(tb);
+
+    int pct = g_progPct < 0 ? 0 : (g_progPct > 100 ? 100 : g_progPct);
+    int w = (int)((r.right - r.left) * pct / 100);
+    if (w <= 0) return;
+    if (w < r.bottom - r.top) w = r.bottom - r.top;      // 至少一个圆头，别缩成一条针
+    RECT pr = { r.left, r.top, r.left + w, r.bottom };
+    HBRUSH ab = CreateSolidBrush(C_ACCENT);
+    HRGN prg = CreateRoundRectRgn(pr.left, pr.top, pr.right + 1, pr.bottom + 1, rad, rad);
+    SelectClipRgn(dc, prg);
+    FillRect(dc, &pr, ab);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(prg);
+    DeleteObject(ab);
+}
+
 static void SetProgress(HWND h, int percent) {
-    if (h) SendMessageW(h, PBM_SETPOS, (WPARAM)percent, 0);
+    (void)h;
+    g_progPct = percent;
+    if (g_hMain && g_progRect.right > g_progRect.left)
+        InvalidateRect(g_hMain, &g_progRect, FALSE);
     // 让进度条即时刷新
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -590,6 +628,27 @@ static bool EnsureComponent(HINSTANCE h, int res, const std::wstring& path,
     return false;
 }
 
+// 核心库 pyedit_core.dll 没有版本资源，只能按“和资源里的字节数一致”来判断是不是这一份。
+// 以前完全不校验它：某个安装包忘了重编 dll，装完主程序一起来就“核心库版本对不上”，
+// 整个程序打不开，而且安装器还报“安装完成”。现在补上，装完就能当场发现。
+static bool EnsureCoreDll(HINSTANCE h, int res, const std::wstring& path, std::wstring& bad) {
+    HRSRC hr = FindResourceW(h, MAKEINTRESOURCEW(res), MAKEINTRESOURCEW(10));
+    DWORD want = hr ? SizeofResource(h, hr) : 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        ZeroMemory(&fa, sizeof(fa));
+        if (want > 0 && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) &&
+            fa.nFileSizeHigh == 0 && fa.nFileSizeLow == want)
+            return true;
+        DeleteFileW(path.c_str());
+        ExtractRes(h, res, path);
+        Sleep(200);
+    }
+    if (!bad.empty()) bad += L"、";
+    bad += L"pyedit_core.dll";
+    return false;
+}
+
 // 目标目录里有没有装过我们这套（exe / 卸载器 / 注册表项任一命中）
 static bool HasOldInstall(const std::wstring& dir) {
     if (PathFileExistsW((dir + L"\\PyEditor.exe").c_str())) return true;
@@ -799,13 +858,28 @@ static bool DoInstall(const std::wstring& dir) {
     // 两个独立组件（库管理 / 设置）
     if (!ExtractResRetry(g_hInst, RES_LIBMGR, dir + L"\\PyLibMgr.exe")) return false;
     if (!ExtractResRetry(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe")) return false;
-    // 更新检测程序：只在盘上没有的时候放一份；它没有版本号，更新时不覆盖它自己
-    if (!PathFileExistsW((dir + L"\\Updater.exe").c_str()))
-        ExtractResRetry(g_hInst, RES_UPD, dir + L"\\Updater.exe");
+    // 更新检测程序：它没有版本号，正常情况下更新时不覆盖它自己；
+    // 但盘上那份要是缺了、或者被截成 0 字节（下载/杀软干过这事），就补一份新的，
+    // 否则设置页的「检查更新」会一直点不动。
+    {
+        std::wstring upd = dir + L"\\Updater.exe";
+        bool need = true;
+        if (PathFileExistsW(upd.c_str())) {
+            DWORD resSz = 0;
+            HRSRC hr = FindResourceW(g_hInst, MAKEINTRESOURCEW(RES_UPD), MAKEINTRESOURCEW(10));
+            if (hr) resSz = SizeofResource(g_hInst, hr);
+            WIN32_FILE_ATTRIBUTE_DATA fa;
+            ZeroMemory(&fa, sizeof(fa));
+            if (resSz > 0 && GetFileAttributesExW(upd.c_str(), GetFileExInfoStandard, &fa) &&
+                fa.nFileSizeHigh == 0 && fa.nFileSizeLow == resSz)
+                need = false;
+        }
+        if (need) ExtractResRetry(g_hInst, RES_UPD, upd);
+    }
     // 引导程序：.py 的“打开方式”指向它
     if (!ExtractResRetry(g_hInst, RES_LAUNCH, dir + L"\\PyEditLaunch.exe")) return false;
     // 内置 Python 运行时（首次安装解压一份，更新时已存在就跳过）
-    ExtractPythonRuntime(dir);
+    if (!ExtractPythonRuntime(dir)) g_pyBad = true;   // 解不出来要告诉用户，别装完才发现“运行”用不了
     SetProgress(g_hProg, 84);
 
     // 卸载程序：前面已经放过一次，这里再确认一遍（防止中途被什么清理工具带走）
@@ -855,6 +929,7 @@ static bool DoInstall(const std::wstring& dir) {
         EnsureComponent(g_hInst, RES_EXE,      dir + L"\\PyEditor.exe",  L"PyEditor.exe",  bad);
         EnsureComponent(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe", L"PySettings.exe", bad);
         EnsureComponent(g_hInst, RES_LIBMGR,    dir + L"\\PyLibMgr.exe",  L"PyLibMgr.exe",  bad);
+        EnsureCoreDll(g_hInst, RES_CORE,       dir + L"\\pyedit_core.dll", bad);
         if (!bad.empty()) g_verBad = bad;   // 只记录，不打断安装：装完再提示，别把用户卡在半路
     }
     SetProgress(g_hProg, 100);
@@ -1219,7 +1294,8 @@ static void LayoutControls() {
     MoveWindow(g_hNote, pad, y, W - pad * 2, S(72), TRUE);
 
     int progY = H - S(96);
-    MoveWindow(g_hProg, pad, progY, W - pad * 2, S(20), TRUE);
+    g_progRect.left = pad; g_progRect.top = progY; g_progRect.right = W - pad;
+        g_progRect.bottom = progY + S(20);
 
     int btnW = S(104), btnH = S(38);
     int by = H - S(56);
@@ -1254,6 +1330,13 @@ static LRESULT CALLBACK BtnSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 }
 
 static void FinishAndRun(const std::wstring& dir) {
+    if (g_pyBad) {
+        g_pyBad = false;
+        MessageBoxW(g_hMain,
+            L"内置 Python 运行时没解压完整，主程序能开，但「运行」脚本可能会失败。\n\n"
+            L"一般是解压到一半被杀毒软件拦了。把安装包再跑一遍，或者暂时关掉杀软重试。",
+            L"Python 运行时没装好", MB_ICONWARNING);
+    }
     if (!g_verBad.empty()) {
         std::wstring m = L"这些组件没能更新到 " + PackVersionText() + L"：\n" + g_verBad +
                          L"\n\n程序已经装好了，但这几个还是旧版本。"
@@ -1327,7 +1410,7 @@ static void OnInstallClicked() {
     EnableWindow(g_hBrowse, FALSE);
     SetWindowTextW(g_hInstall, L"处理中…");
     InvalidateRect(g_hInstall, NULL, TRUE);
-    ShowWindow(g_hProg, SW_SHOW);
+    g_progShow = true;
     SetProgress(g_hProg, 0);
     UpdateWindow(g_hMain);
 
@@ -1429,7 +1512,7 @@ static void OnInstallClicked() {
             EnableWindow(g_hBrowse, TRUE);
             SetWindowTextW(g_hInstall, L"安装");
             SetWindowTextW(g_hTitle, (std::wstring(L"Python 编辑器 ") + SETUP_VER_TEXT + L" 安装程序").c_str());
-            ShowWindow(g_hProg, SW_HIDE);
+            g_progShow = false;
             return;
         }
         EnsureUninstaller(dir);   // 装到一半失败也要保住卸载入口
@@ -1450,7 +1533,7 @@ static void OnInstallClicked() {
         EnableWindow(g_hBrowse, TRUE);
         SetWindowTextW(g_hInstall, L"安装");
         SetWindowTextW(g_hTitle, (std::wstring(L"Python 编辑器 ") + SETUP_VER_TEXT + L" 安装程序").c_str());
-        ShowWindow(g_hProg, SW_HIDE);
+        g_progShow = false;
         InvalidateRect(g_hInstall, NULL, TRUE);
     }
 }
@@ -1543,6 +1626,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         LineTo(dc, rc.right, rc.bottom - S(72));
         SelectObject(dc, op);
         DeleteObject(pen);
+        PaintProgressBar(dc);
         EndPaint(hWnd, &ps);
         return 0;
     }
@@ -1590,12 +1674,7 @@ static void CreateChildControls(HWND hWnd) {
         SS_LEFT, IDC_NOTE);
     SendMessageW(g_hNote, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
 
-    g_hProg = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH,
-                              0, 0, 10, 10, hWnd, (HMENU)IDC_PROGRESS, g_hInst, NULL);
-    SendMessageW(g_hProg, PBM_SETBKCOLOR, 0, (LPARAM)RGB(38, 40, 48));
-    SendMessageW(g_hProg, PBM_SETBARCOLOR, 0, (LPARAM)C_ACCENT);
-    SendMessageW(g_hProg, PBM_SETRANGE32, 0, 100);
-    ShowWindow(g_hProg, SW_HIDE);
+    g_hProg = NULL;   // 进度条自己画，见 PaintProgressBar
 
     g_hInstall = mk(L"BUTTON", L"安装", BS_OWNERDRAW, IDC_INSTALL);
     SendMessageW(g_hInstall, WM_SETFONT, (WPARAM)g_fUI, TRUE);
@@ -1855,14 +1934,31 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         }
     }
 
-    // 静默安装（供自动部署/自测使用）：Setup.exe /silent-install "目录"
+    // 静默安装：Setup.exe /silent-install "目录"
+    // 走这条路的是主程序自己（或 Updater）发起的自动更新 —— 编辑器是先退出再交给安装程序的，
+    // 所以装完必须由这里把程序重新拉起来，否则用户刚点完“现在就更新”，桌面上就什么都不剩了。
     if (CmdHasSwitch(cl, L"/silent-install")) {
         std::wstring dir = CmdArgAfter(cl, L"/silent-install");
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L' ')) dir.pop_back();
         if (!dir.empty()) {
             bool ok = true;
             if (HasOldInstall(dir)) ok = RemoveOldInstall(dir, NULL, false);
             if (ok) ok = DoInstall(dir);
-            return ok ? 0 : 2;
+            if (ok) {
+                std::wstring exe = dir + L"\\PyEditor.exe";
+                if (PathFileExistsW(exe.c_str()))
+                    ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+                return 0;
+            }
+            // 失败必须出声：自动更新时界面已经没了，不提示就等于静默失败
+            std::wstring m = g_verBad.empty()
+                ? std::wstring(L"自动更新没完成：旧文件删不掉，或者新文件写不进去。\n\n"
+                               L"一般是编辑器还在后台跑，或者被杀毒软件占着。\n"
+                               L"把编辑器彻底退出（必要时重启一次电脑），再手动跑一遍安装包就行。")
+                : std::wstring(L"自动更新没完成，这些组件还是旧版本：\n") + g_verBad +
+                  L"\n\n把它们关掉（或重启一次电脑），再手动跑一遍安装包。";
+            MessageBoxW(NULL, m.c_str(), L"更新未完成", MB_ICONERROR | MB_OK);
+            return 2;
         }
     }
 

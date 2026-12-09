@@ -221,13 +221,34 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(L'\0');
     // 工作目录固定成安装目录：脚本里的相对路径、日志目录都不会跑到别处
-    if (!CreateProcessW(NULL, buf.data(), NULL, NULL, FALSE, 0, NULL, dir.c_str(), &si, &pi)) {
-        wchar_t msg[256];
-        swprintf_s(msg, L"启动主程序失败（错误码 %lu）。", GetLastError());
-        MessageBoxW(NULL, msg, L"Python 编辑器", MB_ICONERROR | MB_OK);
-        return 3;
+    if (CreateProcessW(NULL, buf.data(), NULL, NULL, FALSE, 0, NULL, dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 0;
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return 0;
+
+    // 主程序是 requireAdministrator，普通权限直接 CreateProcess 会被 740 挡下来，
+    // 这里退一步走 ShellExecuteEx，让系统自己弹 UAC 授权框。
+    DWORD err = GetLastError();
+    std::wstring params = cmd.substr(exe.size() + 2);   // 跳过包在 exe 外面的两个引号，不然参数会多一个引号变脏
+    while (!params.empty() && params[0] == L' ') params.erase(0, 1);
+    SHELLEXECUTEINFOW sei;
+    ZeroMemory(&sei, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe.c_str();
+    sei.lpParameters = params.empty() ? NULL : params.c_str();
+    sei.lpDirectory = dir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&sei)) {
+        if (sei.hProcess) CloseHandle(sei.hProcess);
+        return 0;
+    }
+    DWORD err2 = GetLastError();
+    if (err2 == ERROR_CANCELLED) return 0;   // 用户点了“否”，安静退出就行
+    wchar_t msg[320];
+    swprintf_s(msg, L"启动主程序失败（错误码 %lu / %lu）。", err, err2);
+    MessageBoxW(NULL, msg, L"Python 编辑器", MB_ICONERROR | MB_OK);
+    return 3;
 }

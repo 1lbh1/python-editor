@@ -1,4 +1,4 @@
-// PyEditLaunch.exe —— .py 关联用的引导程序（很小，几十 KB）
+// PyEditLaunch.exe —— .py 关联用的引导程序（只做启动，不内嵌任何组件）
 // 做的事只有三件：
 //   1. 读 prefs.ini 里的 openmode，知道用户要“编辑”还是“直接运行”；
 //   2. 用同一个目录（安装目录）里的 PyEditor.exe 启动；
@@ -22,23 +22,6 @@ static std::wstring VerW() {
     std::wstring w;
     for (; *a; ++a) w.push_back((wchar_t)(unsigned char)*a);
     return w;
-}
-
-// 目录里没有卸载程序就自己放一个出来（本文件体内带着一份，跟安装包同一版）
-static void EnsureUninstaller(const std::wstring& dir) {
-    std::wstring p = dir + L"\\Uninstall.exe";
-    if (PathFileExistsW(p.c_str())) return;
-    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(108), MAKEINTRESOURCEW(10));
-    if (!hr) return;
-    DWORD sz = SizeofResource(NULL, hr);
-    HGLOBAL hg = LoadResource(NULL, hr);
-    void* d = hg ? LockResource(hg) : NULL;
-    if (!d || !sz) return;
-    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(f, d, sz, &w, NULL);
-    CloseHandle(f);
 }
 
 static std::wstring SelfDir() {
@@ -258,7 +241,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         if (cl0.find(L"--tray") != std::wstring::npos) return RunTray(hInstance);   // 参数里带 --tray 就走托盘模式
     }
     std::wstring dir = SelfDir();
-    EnsureUninstaller(dir);   // 有人把 Uninstall.exe 删了也能自己补回来
     std::wstring exe = dir + L"\\PyEditor.exe";
     if (!PathFileExistsW(exe.c_str())) {
         MessageBoxW(NULL,

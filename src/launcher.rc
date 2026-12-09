@@ -6,8 +6,6 @@
 #define VER_NUM_STR S1(VER_MAJOR) "." S1(VER_MINOR) "." S1(VER_PATCH)
 
 1 ICON "pyfile.ico"
-// 内嵌一份卸载程序：安装目录里如果没有 Uninstall.exe，启动器自己放一个出来
-108 RCDATA "Uninstall.exe"
 
 1 VERSIONINFO
 FILEVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0

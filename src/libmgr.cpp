@@ -76,6 +76,7 @@ static void ApplyThemeColors() {
 #define ID_TITLE    1005
 #define ID_HINT     1006
 #define ID_LOG      1007
+#define ID_UPDATE   1008   // 检查更新：拉起 Updater.exe
 
 #define WM_APP_TEXT (WM_APP + 1)
 #define WM_APP_DONE (WM_APP + 2)
@@ -101,6 +102,9 @@ static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
 static std::wstring g_python;
 static volatile LONG g_busy = 0;
 static std::wstring g_cwd;
+static HWND g_hovBtn = NULL;
+static std::wstring g_themeSig;
+static HWND g_btnUpdate = NULL;
 
 // ---------------- 基础工具 ----------------
 static std::string WideToUtf8(const std::wstring& w) {
@@ -318,6 +322,35 @@ static void AppendText(const std::wstring& s) {
     SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
 }
 
+static LRESULT CALLBACK HoverProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_PTR) {
+    switch (m) {
+    case WM_MOUSEMOVE:
+        if (g_hovBtn != h) {
+            HWND old = g_hovBtn;
+            g_hovBtn = h;
+            if (old && IsWindow(old)) InvalidateRect(old, NULL, TRUE);
+            InvalidateRect(h, NULL, TRUE);
+        }
+        {
+            TRACKMOUSEEVENT t; ZeroMemory(&t, sizeof(t));
+            t.cbSize = sizeof(t); t.dwFlags = TME_LEAVE; t.hwndTrack = h;
+            TrackMouseEvent(&t);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (g_hovBtn == h) { g_hovBtn = NULL; InvalidateRect(h, NULL, TRUE); }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(h, NULL, TRUE);
+        break;
+    case WM_NCDESTROY:
+        if (g_hovBtn == h) g_hovBtn = NULL;
+        break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 static void ApplyEditTheme(HWND h) {
     SendMessageW(h, EM_SETBKGNDCOLOR, 0, C_EDIT_BG);
     CHARFORMAT2W cf;
@@ -338,7 +371,8 @@ static void ApplyEditTheme(HWND h) {
 
 static void DrawButton(DRAWITEMSTRUCT* dis) {
     bool primary = (dis->CtlID == ID_INSTALL);
-    bool hover = (dis->itemState & ODS_SELECTED) != 0;
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hover = (g_hovBtn == dis->hwndItem) || pressed;
     COLORREF fill = primary ? (hover ? C_ACCENT_HI : C_ACCENT) : (hover ? C_PANEL_HI : C_PANEL);
     COLORREF border = primary ? fill : C_BORDER;
     COLORREF text = primary ? RGB(255, 255, 255) : C_TEXT;
@@ -711,6 +745,24 @@ static void DoInstallSelected() {
     CreateThread(NULL, 0, CatInstallProc, (LPVOID)(INT_PTR)catIdx, 0, NULL);
 }
 
+// 主题是别的进程（设置页 / 主程序）写的，这里只有轮询才跟得上
+static void ReloadTheme(HWND hWnd) {
+    if (!hWnd) return;
+    wchar_t sig[96];
+    swprintf_s(sig, L"%d|%d|%d|%d", theme::LoadMode(), theme::EffectiveLight(theme::LoadMode()) ? 1 : 0,
+               (int)theme::LoadAccent(), theme::LoadRound() ? 1 : 0);
+    if (g_themeSig == sig) return;
+    g_themeSig = sig;
+    ApplyThemeColors();
+    if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+    g_brBg = CreateSolidBrush(C_BG);
+    if (g_brEdit) { DeleteObject(g_brEdit); g_brEdit = NULL; }
+    g_brEdit = CreateSolidBrush(C_EDIT_BG);
+    if (g_log) ApplyEditTheme(g_log);
+    theme::ApplyDarkTitle(hWnd, !theme::EffectiveLight(theme::LoadMode()));
+    RedrawWindow(hWnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -749,8 +801,16 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         g_btnInstall = CreateWindowExW(0, L"BUTTON", L"安装选中", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                        0, 0, 10, 10, hWnd, (HMENU)ID_INSTALL, g_inst, NULL);
-        g_btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新列表", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g_btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新列表", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                        0, 0, 10, 10, hWnd, (HMENU)ID_REFRESH, g_inst, NULL);
+        // 检查更新：库管理里也能直接查版本，不用退回设置页
+        g_btnUpdate = CreateWindowExW(0, L"BUTTON", L"检查更新", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                      0, 0, 10, 10, hWnd, (HMENU)ID_UPDATE, g_inst, NULL);
+        SetWindowSubclass(g_btnInstall, (SUBCLASSPROC)HoverProc, 301, 0);
+        SetWindowSubclass(g_btnRefresh, (SUBCLASSPROC)HoverProc, 302, 0);
+        SetWindowSubclass(g_btnUpdate, (SUBCLASSPROC)HoverProc, 303, 0);
+        g_themeSig = std::wstring();
+        SetTimer(hWnd, 7, 1200, NULL);   // 别的窗口改了主题，这边跟着变
 
         g_python = FindPython();
         return 0;
@@ -769,14 +829,18 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (listH < 80) listH = 80;
         MoveWindow(g_list, pad, listTop, W - pad * 2, listH, TRUE);
         if (g_log) MoveWindow(g_log, pad, listTop + listH + 8, W - pad * 2, logH, TRUE);
-        int btnW = 100, gap = 8;
-        int inputW = W - pad * 2 - btnW * 2 - gap * 2;
+        int btnW = 96, gap = 8;
+        int inputW = W - pad * 2 - btnW * 3 - gap * 3;
         if (inputW < 120) inputW = 120;
         MoveWindow(g_input, pad, bottomRow, inputW, 34, TRUE);
         MoveWindow(g_btnInstall, pad + inputW + gap, bottomRow, btnW, 34, TRUE);
         MoveWindow(g_btnRefresh, pad + inputW + gap + btnW + gap, bottomRow, btnW, 34, TRUE);
+        if (g_btnUpdate) MoveWindow(g_btnUpdate, pad + inputW + gap + (btnW + gap) * 2, bottomRow, btnW, 34, TRUE);
         return 0;
     }
+    case WM_TIMER:
+        if (wParam == 7) { ReloadTheme(hWnd); return 0; }
+        break;
     case WM_ERASEBKGND: {
         HDC dc = (HDC)wParam;
         RECT rc;
@@ -823,6 +887,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             int sel = (int)SendMessageW(g_list, LB_GETCURSEL, 0, 0);
             if (sel >= 0) DoInstallSelected();
             else DoInstall();
+        } else if (id == ID_UPDATE) {
+            std::wstring upd = AppDirPath() + L"\\Updater.exe";
+            if (PathFileExistsW(upd.c_str()))
+                ShellExecuteW(hWnd, L"open", upd.c_str(), NULL, AppDirPath().c_str(), SW_SHOWNORMAL);
+            else
+                MessageBoxW(hWnd, L"安装目录里没有 Updater.exe，没法自动检查更新。\n\n重装一次安装包就能补上（个人文件不会丢）。",
+                            L"检查更新", MB_OK | MB_ICONWARNING);
+            return 0;
         } else if (id == ID_REFRESH) {
             if (InterlockedCompareExchange(&g_busy, 0, 0) == 0) {
                 SetWindowTextW(g_hint, L"正在刷新…");
@@ -850,11 +922,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* m = (MINMAXINFO*)lParam;
-        m->ptMinTrackSize.x = 520;
-        m->ptMinTrackSize.y = 380;
+        m->ptMinTrackSize.x = 620;
+        m->ptMinTrackSize.y = 420;
         return 0;
     }
     case WM_DESTROY:
+        KillTimer(hWnd, 7);
         PostQuitMessage(0);
         return 0;
     }
@@ -901,6 +974,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        if (IsDialogMessageW(g_main, &msg)) continue;   // Tab 在三颗按钮之间走焦点
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

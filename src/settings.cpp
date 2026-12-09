@@ -105,17 +105,34 @@ static LRESULT CALLBACK BtnHoverProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_P
     (void)idSub;
     switch (m) {
     case WM_MOUSEMOVE: {
-        if (g_hovBtn != h) { g_hovBtn = h; InvalidateRect(h, NULL, TRUE); }
+        // 鼠标快速从 A 划到 B 时，原来只重绘 B，A 的悬停色会一直挂着，
+        // 看起来像“同时选中了两个”。切走时必须把上一颗也刷回去。
+        if (g_hovBtn != h) {
+            HWND old = g_hovBtn;
+            g_hovBtn = h;
+            if (old && IsWindow(old)) InvalidateRect(old, NULL, TRUE);
+            InvalidateRect(h, NULL, TRUE);
+        }
         TRACKMOUSEEVENT t;
         ZeroMemory(&t, sizeof(t));
         t.cbSize = sizeof(t);
         t.dwFlags = TME_LEAVE;
         t.hwndTrack = h;
-        TrackMouseEvent(&t);
+        t.dwFlags |= TME_QUERY;
+        TrackMouseEvent(&t);           // 先查有没有在跟踪
+        if (!(t.dwFlags & TME_LEAVE)) { // 没有就登记，避免每个 mousemove 都重设
+            t.dwFlags = TME_LEAVE;
+            t.hwndTrack = h;
+            TrackMouseEvent(&t);
+        }
         break;
     }
     case WM_MOUSELEAVE:
         if (g_hovBtn == h) { g_hovBtn = NULL; InvalidateRect(h, NULL, TRUE); }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(h, NULL, TRUE);   // 焦点框要跟着焦点走
         break;
     case WM_NCDESTROY:
         if (g_hovBtn == h) g_hovBtn = NULL;
@@ -123,6 +140,21 @@ static LRESULT CALLBACK BtnHoverProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_P
     }
     return DefSubclassProc(h, m, w, l);
 }
+static BOOL CALLBACK InvalChildProc(HWND h, LPARAM) {
+    InvalidateRect(h, NULL, TRUE);
+    return TRUE;
+}
+// 换主题/换强调色之后必须整页刷一次：只刷背景和部分控件会留下“底部还是一条黑”这种半截状态
+static void RepaintAll() {
+    if (!g_main) return;
+    // 连子窗口一起擦：换主题时只擦父窗口，分组标题和底部空白会留着上一套配色，
+    // 看着就是“切白了但底下还有一条黑”
+    RedrawWindow(g_main, NULL, NULL,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    EnumChildWindows(g_main, InvalChildProc, 0);
+    UpdateWindow(g_main);
+}
+
 static HBRUSH g_brBg = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
 static std::wstring g_python;
@@ -309,12 +341,7 @@ static void SaveTheme(const wchar_t* mode, COLORREF custColor) {
     // 背景变了，但按钮是自绘的、静态文本也不会自己重绘 —— 必须逐个 invalidate，
     // 否则只有背景换色、控件还挂着旧配色（看起来像“点了没反应”）
     theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
-    InvalidateRect(g_main, NULL, TRUE);
-    if (g_title) InvalidateRect(g_title, NULL, TRUE);
-    if (g_info)  InvalidateRect(g_info, NULL, TRUE);
-    for (int i = 0; i < 14; i++)
-        if (g_btns[i]) InvalidateRect(g_btns[i], NULL, TRUE);
-    UpdateWindow(g_main);
+    RepaintAll();
 }
 
 
@@ -364,10 +391,7 @@ static void RefreshAfterPrefChange() {
     g_brBg = CreateSolidBrush(C_BG);
     theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
     RefreshInfo();
-    InvalidateRect(g_main, NULL, TRUE);
-    for (int i = 0; i < 14; i++)
-        if (g_btns[i]) InvalidateRect(g_btns[i], NULL, TRUE);
-    UpdateWindow(g_main);
+    RepaintAll();
 }
 
 static bool CaptureCmd(const std::wstring& cmd, std::wstring& out) {
@@ -564,13 +588,43 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
     SelectObject(dis->hDC, op);
     DeleteObject(pen);
 
+    const bool focused = (GetFocus() == dis->hwndItem);
+    const bool isAccent = ((UINT)dis->CtlID == (UINT)ID_BTN_ACCENT);
+
     wchar_t label[64];
     GetWindowTextW(dis->hwndItem, label, 64);
     SetBkMode(dis->hDC, TRANSPARENT);
     SetTextColor(dis->hDC, text);
     SelectObject(dis->hDC, g_fontUI);
     RECT rc = dis->rcItem;
+
+    if (isAccent) {
+        // 强调色按钮左边放一个实心色点：光看文字「强调色：蓝」看不出到底是多蓝
+        int cy = (rc.top + rc.bottom) / 2, cx = rc.left + 16;
+        HBRUSH ab = CreateSolidBrush(C_ACCENT);
+        HGDIOBJ ob2 = SelectObject(dis->hDC, ab);
+        HGDIOBJ op2 = SelectObject(dis->hDC, GetStockObject(NULL_PEN));
+        Ellipse(dis->hDC, cx - 5, cy - 5, cx + 5, cy + 5);
+        SelectObject(dis->hDC, op2);
+        SelectObject(dis->hDC, ob2);
+        DeleteObject(ab);
+        rc.left += 22;
+    }
+
     DrawTextW(dis->hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    if (focused) {
+        // Tab 走到哪颗按钮要看得见，不然键盘操作等于盲走
+        RECT fr = dis->rcItem;
+        InflateRect(&fr, -3, -3);
+        HPEN fp = CreatePen(PS_SOLID, 1, C_ACCENT);
+        HGDIOBJ ofp = SelectObject(dis->hDC, fp);
+        HGDIOBJ ofb = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+        RoundRect(dis->hDC, fr.left, fr.top, fr.right, fr.bottom, rad, rad);
+        SelectObject(dis->hDC, ofb);
+        SelectObject(dis->hDC, ofp);
+        DeleteObject(fp);
+    }
 }
 
 static void RefreshInfo() {
@@ -645,6 +699,23 @@ static void OpenPath(const std::wstring& p) {
     if (!p.empty()) ShellExecuteW(NULL, L"open", p.c_str(), NULL, NULL, SW_SHOWNORMAL);
 }
 
+static std::wstring g_themeSig;
+// 主题可能被别的进程改掉（主程序里切、库管理里切），这里轮询一次就同步
+static void ReloadThemeIfChanged() {
+    if (!g_main) return;
+    wchar_t sig[96];
+    swprintf_s(sig, L"%d|%d|%d|%d", theme::LoadMode(), theme::EffectiveLight(theme::LoadMode()) ? 1 : 0,
+               (int)theme::LoadAccent(), theme::LoadRound() ? 1 : 0);
+    if (g_themeSig == sig) return;
+    g_themeSig = sig;
+    ApplyThemeColors();
+    if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+    g_brBg = CreateSolidBrush(C_BG);
+    RefreshInfo();
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    RepaintAll();
+}
+
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -681,7 +752,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"检查更新", ID_BTN_UPDATE },
         };
         for (int i = 0; i < 16; i++) {
-            g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
@@ -697,6 +768,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         for (int i = 0; i < 16; i++)
             SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
+        // 分组标题是普通 STATIC，主题换了不会自己变；也挂同一个子类拿焦点/悬停刷新
+        for (int i = 0; i < 4; i++)
+            SetWindowSubclass(g_sec[i], (SUBCLASSPROC)BtnHoverProc, 200 + i, 0);
 
         // 隐藏按钮：2×2，无文字，和背景同色，命中率几乎为 0
         g_btnGhost = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -709,6 +783,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 首帧先强制重画一遍，避免刚打开时只看到灰块、要激活窗口后才出字
         InvalidateRect(hWnd, NULL, TRUE);
         UpdateWindow(hWnd);
+        {
+            wchar_t sig[96];
+            swprintf_s(sig, L"%d|%d|%d|%d", theme::LoadMode(), theme::EffectiveLight(theme::LoadMode()) ? 1 : 0,
+                       (int)theme::LoadAccent(), theme::LoadRound() ? 1 : 0);
+            g_themeSig = sig;
+        }
+        SetTimer(hWnd, 7, 1200, NULL);
         return 0;
     }
     case WM_PAINT: {
@@ -731,14 +812,18 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hWnd, &rc);
         int W = rc.right, H = rc.bottom;
         int pad = 18;
-        int rowH = 36, gap = 10;
+        int rowH = 38, gap = 12;
         int fullW = W - pad * 2;
         int halfW = (fullW - gap) / 2;
         int quarterW = (fullW - gap * 3) / 4;
-        MoveWindow(g_title, pad, 14, fullW, 28, TRUE);
-        MoveWindow(g_info, pad, 46, fullW, 168, TRUE);
+        // 窗口拉高时把整块内容往下带一点，别让按钮全挤在顶上半边
+        int off = (H - 720) / 2;
+        if (off < 0) off = 0;
+        if (off > 70) off = 70;
+        MoveWindow(g_title, pad, 14 + off, fullW, 28, TRUE);
+        MoveWindow(g_info, pad, 46 + off, fullW, 168, TRUE);
 
-        int y = 222;
+        int y = 222 + off;
         // —— Python 环境
         MoveWindow(g_sec[0], pad, y, fullW, 16, TRUE); y += 18;
         MoveWindow(g_btns[0], pad, y, halfW, rowH, TRUE);
@@ -770,6 +855,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         (void)H;
         return 0;
     }
+    case WM_TIMER:
+        if (wParam == 7) { ReloadThemeIfChanged(); return 0; }
+        break;
     case WM_ERASEBKGND: {
         HDC dc = (HDC)wParam;
         RECT rc;
@@ -904,15 +992,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_GETMINMAXINFO: {
-        // 设置窗口固定尺寸，不能放大/拉伸
+        // 允许拉伸，但别小到把按钮文字挤断
         MINMAXINFO* m = (MINMAXINFO*)lParam;
-        m->ptMaxTrackSize.x = m->ptMinTrackSize.x = 620;
-        m->ptMaxTrackSize.y = m->ptMinTrackSize.y = 660;
-        m->ptMaxSize.x = 620;
-        m->ptMaxSize.y = 660;
+        m->ptMinTrackSize.x = 560;
+        m->ptMinTrackSize.y = 680;
         return 0;
     }
     case WM_DESTROY:
+        KillTimer(hWnd, 7);
         PostQuitMessage(0);
         return 0;
     }
@@ -960,7 +1047,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     RegisterClassExW(&wc);
 
     g_main = CreateWindowExW(0, L"PySettingsWnd", (L"设置 — Python 编辑器 " + std::wstring(APP_VER_TEXT)).c_str(),
-                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT,
                              620, 760, NULL, NULL, hInstance, NULL);
     if (!g_main) return 0;
@@ -979,6 +1066,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        // 按钮全是自绘的，Tab 不会自己动；交给 IsDialogMessage 在 WS_TABSTOP 控件间转移焦点
+        if (g_main && IsWindow(g_main) && IsDialogMessageW(g_main, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

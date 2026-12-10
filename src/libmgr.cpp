@@ -77,6 +77,7 @@ static void ApplyThemeColors() {
 #define ID_HINT     1006
 #define ID_LOG      1007
 #define ID_UPDATE   1008   // 检查更新：拉起 Updater.exe
+#define ID_DONE     1010   // 安装完成面板上的「确定」
 
 #define WM_APP_TEXT (WM_APP + 1)
 #define WM_APP_DONE (WM_APP + 2)
@@ -105,6 +106,19 @@ static std::wstring g_cwd;
 static HWND g_hovBtn = NULL;
 static std::wstring g_themeSig;
 static HWND g_btnUpdate = NULL;
+static HWND g_btnDone = NULL;          // 安装完成面板上唯一的「确定」
+
+// 安装遮罩：0 没有 / 1 安装中 / 2 成功 / 3 失败
+static int g_ovMode = 0;
+static std::wstring g_ovPkg;
+static int g_ovPct = 0;
+static volatile LONG g_catForce = 0;   // 「刷新列表」按下的那一次：忽略缓存，真扫
+
+static int g_dpiX = 96;
+static int S(int v) { return MulDiv(v, g_dpiX, 96); }
+static void BeginOverlay(const std::wstring& pkg);
+static void LayoutOverlay(HWND h);
+static void DrawOverlay(HDC dc, HWND h);
 
 // ---------------- 基础工具 ----------------
 static std::string WideToUtf8(const std::wstring& w) {
@@ -370,15 +384,24 @@ static void ApplyEditTheme(HWND h) {
 }
 
 static void DrawButton(DRAWITEMSTRUCT* dis) {
-    bool primary = (dis->CtlID == ID_INSTALL);
+    bool primary = (dis->CtlID == ID_INSTALL || dis->CtlID == ID_DONE);
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     bool hover = (g_hovBtn == dis->hwndItem) || pressed;
     COLORREF fill = primary ? (hover ? C_ACCENT_HI : C_ACCENT) : (hover ? C_PANEL_HI : C_PANEL);
     COLORREF border = primary ? fill : C_BORDER;
     COLORREF text = primary ? RGB(255, 255, 255) : C_TEXT;
 
+    int rad = theme::LoadRound() ? 8 : 0;
+    // 圆角之外的四角先铺成窗口底色。以前这里没铺，露出的是子窗口系统白底，
+    // 黑主题下每颗按钮都镶四块白角。
+    {
+        HBRUSH wb = CreateSolidBrush(C_BG);
+        FillRect(dis->hDC, &dis->rcItem, wb);
+        DeleteObject(wb);
+    }
+
     HBRUSH b = CreateSolidBrush(fill);
-    HRGN rgn = CreateRoundRectRgn(0, 0, dis->rcItem.right + 1, dis->rcItem.bottom + 1, 8, 8);
+    HRGN rgn = CreateRoundRectRgn(0, 0, dis->rcItem.right + 1, dis->rcItem.bottom + 1, rad, rad);
     SelectClipRgn(dis->hDC, rgn);
     FillRect(dis->hDC, &dis->rcItem, b);
     DeleteObject(b);
@@ -388,7 +411,7 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HGDIOBJ op = SelectObject(dis->hDC, pen);
     HGDIOBJ ob = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
-    RoundRect(dis->hDC, 0, 0, dis->rcItem.right, dis->rcItem.bottom, 8, 8);
+    RoundRect(dis->hDC, 0, 0, dis->rcItem.right, dis->rcItem.bottom, rad, rad);
     SelectObject(dis->hDC, ob);
     SelectObject(dis->hDC, op);
     DeleteObject(pen);
@@ -476,6 +499,7 @@ static void DoInstall() {
 
     if (InterlockedExchange(&g_busy, 1) != 0) return;
     g_pendingPkg = s;
+    BeginOverlay(s);
     CreateThread(NULL, 0, InstallProc, NULL, 0, NULL);
 }
 
@@ -592,9 +616,73 @@ static void ParseCatalog(const std::string& js) {
     }
 }
 
-static void LoadInstalledList() {
+// ---------------- 扫描缓存 ----------------
+// 每次开窗口都跑一遍 pip list，冷启动要好几秒（起 Python + 扫 site-packages），
+// 用户看到的就是「一直在扫描，扫描不完」。改成落盘缓存：下次先读缓存秒开，
+// 只有缓存过期、手动点「刷新列表」、或者刚装完库，才真去问 pip。
+static std::wstring CacheDir() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring d = std::wstring(lad) + L"\\PyEditor";
+    SHCreateDirectoryExW(NULL, d.c_str(), NULL);
+    return d;
+}
+static std::wstring InstalledCachePath() { return CacheDir() + L"\\libs.cache"; }
+static std::wstring CatCachePath()       { return CacheDir() + L"\\libcat.json"; }
+
+// 缓存过期就当没有：不返回过期内容，宁可老实扫一次
+static bool ReadCacheText(const std::wstring& path, std::string& out, long long maxAgeSec) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    ZeroMemory(&fa, sizeof(fa));
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return false;
+    ULARGE_INTEGER m, n;
+    m.LowPart = fa.ftLastWriteTime.dwLowDateTime; m.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    n.LowPart = now.dwLowDateTime; n.HighPart = now.dwHighDateTime;
+    if (n.QuadPart > m.QuadPart &&
+        (n.QuadPart - m.QuadPart) / 10000000ULL > (unsigned long long)maxAgeSec) return false;
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD sz = GetFileSize(h, NULL), got = 0;
+    if (sz == 0 || sz > 4u * 1024 * 1024) { CloseHandle(h); return false; }
+    std::string buf(sz, '\0');
+    ReadFile(h, &buf[0], sz, &got, NULL);
+    CloseHandle(h);
+    buf.resize(got);
+    out.swap(buf);
+    return !out.empty();
+}
+static void WriteCacheText(const std::wstring& path, const std::string& utf8) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(h, utf8.data(), (DWORD)utf8.size(), &w, NULL);
+    CloseHandle(h);
+}
+
+// force=true：不管缓存，真跑一次 pip list（「刷新列表」和装完库之后用）
+static bool LoadInstalledList(bool force = false) {
     g_installed.clear();
-    if (g_python.empty()) return;
+    if (!force) {
+        std::string cached;
+        if (ReadCacheText(InstalledCachePath(), cached, 7LL * 24 * 3600)) {
+            std::wstring w = BytesToWideUtf8(cached.data(), (int)cached.size());
+            size_t pos = 0;
+            while (pos < w.size()) {
+                size_t e = w.find(L'\n', pos);
+                std::wstring nm = (e == std::wstring::npos) ? w.substr(pos) : w.substr(pos, e - pos);
+                if (!nm.empty() && nm.back() == L'\r') nm.pop_back();
+                nm = TrimW(nm);
+                if (!nm.empty()) g_installed.push_back(nm);
+                if (e == std::wstring::npos) break;
+                pos = e + 1;
+            }
+            if (!g_installed.empty()) return true;   // 命中缓存，一次 pip 都不跑
+        }
+    }
+    if (g_python.empty()) return false;
     std::wstring out;
     CaptureCmd(L"\"" + g_python + L"\" -m pip list --format=freeze --disable-pip-version-check", out);
     size_t pos = 0;
@@ -610,6 +698,136 @@ static void LoadInstalledList() {
         if (e == std::wstring::npos) break;
         pos = e + 1;
     }
+    if (!g_installed.empty()) {
+        std::wstring all;
+        for (size_t i = 0; i < g_installed.size(); i++) all += g_installed[i] + L"\n";
+        WriteCacheText(InstalledCachePath(), WideToUtf8(all));
+    }
+    return true;
+}
+
+// ---------------- 安装遮罩 ----------------
+static void OverlayCard(HWND h, RECT& card) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int cw = S(400), ch = S(184);
+    if (cw > rc.right - S(40)) cw = rc.right - S(40);
+    int cx = (rc.right - cw) / 2;
+    int cy = (rc.bottom - ch) / 2 - S(20);
+    if (cy < S(20)) cy = S(20);
+    card.left = cx; card.top = cy; card.right = cx + cw; card.bottom = cy + ch;
+}
+
+static void LayoutOverlay(HWND h) {
+    RECT card;
+    OverlayCard(h, card);
+    if (g_btnDone) {
+        int bw = S(96), bh = S(34);
+        MoveWindow(g_btnDone, card.right - S(20) - bw, card.bottom - S(18) - bh, bw, bh, TRUE);
+    }
+}
+
+static void BeginOverlay(const std::wstring& pkg) {
+    g_ovMode = 1;
+    g_ovPkg = pkg;
+    g_ovPct = 0;
+    // 安装期间下面这些都不该点，避免叠着装两个
+    EnableWindow(g_input, FALSE);
+    EnableWindow(g_list, FALSE);
+    EnableWindow(g_btnInstall, FALSE);
+    EnableWindow(g_btnRefresh, FALSE);
+    if (g_btnUpdate) EnableWindow(g_btnUpdate, FALSE);
+    if (g_btnDone) ShowWindow(g_btnDone, SW_HIDE);
+    LayoutOverlay(g_main);
+    SetTimer(g_main, 9, 120, NULL);
+    InvalidateRect(g_main, NULL, TRUE);
+}
+
+static void FinishOverlay(bool ok) {
+    KillTimer(g_main, 9);
+    g_ovMode = ok ? 2 : 3;
+    g_ovPct = 100;
+    if (g_btnDone) {
+        SetWindowTextW(g_btnDone, ok ? L"确定" : L"再试一次");
+        ShowWindow(g_btnDone, SW_SHOW);
+        LayoutOverlay(g_main);
+    }
+    InvalidateRect(g_main, NULL, TRUE);
+}
+
+static void CloseOverlay() {
+    g_ovMode = 0;
+    KillTimer(g_main, 9);
+    if (g_btnDone) ShowWindow(g_btnDone, SW_HIDE);
+    EnableWindow(g_input, TRUE);
+    EnableWindow(g_list, TRUE);
+    EnableWindow(g_btnInstall, TRUE);
+    EnableWindow(g_btnRefresh, TRUE);
+    if (g_btnUpdate) EnableWindow(g_btnUpdate, TRUE);
+    InvalidateRect(g_main, NULL, TRUE);
+}
+
+static void DrawOverlay(HDC dc, HWND h) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    HBRUSH bg = CreateSolidBrush(C_BG);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+
+    RECT card;
+    OverlayCard(h, card);
+    HBRUSH cb = CreateSolidBrush(C_PANEL);
+    HPEN   cp = CreatePen(PS_SOLID, 1, C_BORDER);
+    HGDIOBJ ob = SelectObject(dc, cb), op = SelectObject(dc, cp);
+    RoundRect(dc, card.left, card.top, card.right, card.bottom, S(12), S(12));
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(cb); DeleteObject(cp);
+
+    wchar_t title[256];
+    if (g_ovMode == 1)      swprintf_s(title, L"正在安装 %ls", g_ovPkg.c_str());
+    else if (g_ovMode == 2) wcscpy_s(title, L"安装完成");
+    else                    wcscpy_s(title, L"安装失败");
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g_ovMode == 3 ? RGB(226, 96, 96) : C_TEXT);
+    HGDIOBJ of = SelectObject(dc, g_fontTitle);
+    RECT tr = { card.left + S(20), card.top + S(16), card.right - S(20), card.top + S(50) };
+    DrawTextW(dc, title, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    SelectObject(dc, g_fontUI);
+    SetTextColor(dc, C_DIM);
+    std::wstring sub = (g_ovMode == 1) ? L"pip 正在下载并安装，装完会自动刷新列表"
+                     : (g_ovMode == 2) ? (g_ovPkg + L" 已经装好了")
+                                       : L"下面输出区有原因，可以再试一次";
+    RECT sr = { card.left + S(20), card.top + S(52), card.right - S(20), card.top + S(76) };
+    DrawTextW(dc, sub.c_str(), -1, &sr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    // 进度条：安装中按时间往前爬（pip 不给百分比），完成时直接满
+    int bx = card.left + S(20), by = card.top + S(88);
+    int bw = (card.right - S(20)) - bx, bh = S(8);
+    RECT trk = { bx, by, bx + bw, by + bh };
+    HBRUSH tb = CreateSolidBrush(C_BORDER);
+    HRGN r1 = CreateRoundRectRgn(trk.left, trk.top, trk.right + 1, trk.bottom + 1, bh, bh);
+    SelectClipRgn(dc, r1);
+    FillRect(dc, &trk, tb);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(r1); DeleteObject(tb);
+    if (g_ovPct > 0) {
+        int fw = bw * g_ovPct / 100;
+        if (fw < bh) fw = bh;
+        RECT fb = { bx, by, bx + fw, by + bh };
+        HBRUSH fbb = CreateSolidBrush(g_ovMode == 3 ? RGB(210, 76, 76) : C_ACCENT);
+        HRGN r2 = CreateRoundRectRgn(trk.left, trk.top, trk.right + 1, trk.bottom + 1, bh, bh);
+        SelectClipRgn(dc, r2);
+        FillRect(dc, &fb, fbb);
+        SelectClipRgn(dc, NULL);
+        DeleteObject(r2); DeleteObject(fbb);
+    }
+    wchar_t pct[32];
+    swprintf_s(pct, L"%d%%", g_ovPct);
+    RECT pr = { bx, by + S(14), bx + bw, by + S(34) };
+    DrawTextW(dc, pct, -1, &pr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, of);
 }
 
 static bool IsInstalled(const std::wstring& name) {
@@ -658,7 +876,23 @@ static void PostLog(const std::wstring& s) {
 
 static DWORD WINAPI CatLoadProc(LPVOID) {
     g_python = FindPython();
-    LoadInstalledList();
+    bool force = (InterlockedExchange(&g_catForce, 0) != 0);
+    LoadInstalledList(force);
+
+    // 仓库清单也缓存一天：每次打开都去 GitHub 拉一遍，国内网络下经常要等好几秒
+    if (!force) {
+        std::string cached;
+        if (ReadCacheText(CatCachePath(), cached, 24LL * 3600)) {
+            ParseCatalog(cached);
+            if (!g_cat.empty()) {
+                g_catErr.clear();
+                g_catReady = true;
+                InterlockedExchange(&g_busy, 0);
+                PostMessageW(g_main, WM_APP_CAT, 0, 0);
+                return 0;
+            }
+        }
+    }
     wchar_t tmp[MAX_PATH * 2] = L"";
     GetTempPathW(MAX_PATH * 2, tmp);
     std::wstring jf = std::wstring(tmp) + L"pyedit_libs.json";
@@ -676,12 +910,14 @@ static DWORD WINAPI CatLoadProc(LPVOID) {
         }
         ParseCatalog(js);
         g_catErr = g_cat.empty() ? L"清单是空的" : L"";
+        if (!g_cat.empty() && !js.empty()) WriteCacheText(CatCachePath(), js);
     } else {
         g_catErr = L"连不上 GitHub";
         g_cat.clear();
     }
     DeleteFileW(jf.c_str());
     g_catReady = true;
+    InterlockedExchange(&g_busy, 0);
     PostMessageW(g_main, WM_APP_CAT, 0, 0);
     return 0;
 }
@@ -742,6 +978,9 @@ static void DoInstallSelected() {
                g_cat[catIdx].ver.c_str(), g_python.c_str());
     if (MessageBoxW(g_main, ask, L"确认安装", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     if (InterlockedExchange(&g_busy, 1) != 0) return;
+    wchar_t ovb[256];
+    swprintf_s(ovb, L"%ls %ls", g_cat[catIdx].name.c_str(), g_cat[catIdx].ver.c_str());
+    BeginOverlay(ovb);
     CreateThread(NULL, 0, CatInstallProc, (LPVOID)(INT_PTR)catIdx, 0, NULL);
 }
 
@@ -806,6 +1045,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 检查更新：库管理里也能直接查版本，不用退回设置页
         g_btnUpdate = CreateWindowExW(0, L"BUTTON", L"检查更新", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                       0, 0, 10, 10, hWnd, (HMENU)ID_UPDATE, g_inst, NULL);
+        g_btnDone = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | BS_OWNERDRAW,
+                                    0, 0, 10, 10, hWnd, (HMENU)ID_DONE, g_inst, NULL);
+        SetWindowSubclass(g_btnDone, (SUBCLASSPROC)HoverProc, 304, 0);
         SetWindowSubclass(g_btnInstall, (SUBCLASSPROC)HoverProc, 301, 0);
         SetWindowSubclass(g_btnRefresh, (SUBCLASSPROC)HoverProc, 302, 0);
         SetWindowSubclass(g_btnUpdate, (SUBCLASSPROC)HoverProc, 303, 0);
@@ -836,10 +1078,20 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_btnInstall, pad + inputW + gap, bottomRow, btnW, 34, TRUE);
         MoveWindow(g_btnRefresh, pad + inputW + gap + btnW + gap, bottomRow, btnW, 34, TRUE);
         if (g_btnUpdate) MoveWindow(g_btnUpdate, pad + inputW + gap + (btnW + gap) * 2, bottomRow, btnW, 34, TRUE);
+        if (g_ovMode) LayoutOverlay(hWnd);
         return 0;
     }
     case WM_TIMER:
         if (wParam == 7) { ReloadTheme(hWnd); return 0; }
+        if (wParam == 9) {
+            // pip 不吐百分比，按时间往前爬；爬到 90 停住，等安装真的结束再补到 100
+            if (g_ovMode == 1 && g_ovPct < 90) {
+                g_ovPct += 2;
+                if (g_ovPct > 90) g_ovPct = 90;
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+            return 0;
+        }
         break;
     case WM_ERASEBKGND: {
         HDC dc = (HDC)wParam;
@@ -847,6 +1099,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hWnd, &rc);
         FillRect(dc, &rc, g_brBg);
         return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        if (g_ovMode) DrawOverlay(dc, hWnd);
+        EndPaint(hWnd, &ps);
+        return 0;
     }
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wParam;
@@ -882,6 +1141,23 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
         if (id == ID_LIST && code == LBN_DBLCLK) { DoInstallSelected(); return 0; }
+        if (id == ID_DONE) {
+            bool retry = (g_ovMode == 3);
+            std::wstring pkg = g_ovPkg;
+            CloseOverlay();
+            if (retry && !pkg.empty()) {
+                // 失败后「再试一次」：同一个库再走一遍 pip
+                if (InterlockedExchange(&g_busy, 1) == 0) {
+                    g_pendingPkg = pkg;
+                    BeginOverlay(pkg);
+                    CreateThread(NULL, 0, InstallProc, NULL, 0, NULL);
+                }
+            } else if (InterlockedExchange(&g_busy, 1) == 0) {
+                SetWindowTextW(g_hint, L"正在更新列表…");
+                CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
+            }
+            return 0;
+        }
         if (id == ID_INSTALL) {
             // 列表里选中了就装选中那个；没选就按输入框里的库名走 pip
             int sel = (int)SendMessageW(g_list, LB_GETCURSEL, 0, 0);
@@ -897,8 +1173,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         } else if (id == ID_REFRESH) {
             if (InterlockedCompareExchange(&g_busy, 0, 0) == 0) {
-                SetWindowTextW(g_hint, L"正在刷新…");
+                SetWindowTextW(g_hint, L"正在重新扫描…");
                 g_catReady = false;
+                InterlockedExchange(&g_busy, 1);
+                InterlockedExchange(&g_catForce, 1);
+                DeleteFileW(InstalledCachePath().c_str());
+                DeleteFileW(CatCachePath().c_str());
                 CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
             }
         }
@@ -912,9 +1192,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_DONE: {
         InterlockedExchange(&g_busy, 0);
         g_python = FindPython();
+        if (g_ovMode == 1) FinishOverlay(wParam == 1);
         if (wParam == 1) {
             // 安装完成：清空输入，重新算一遍“缺什么”
             SetWindowTextW(g_input, L"");
+            DeleteFileW(InstalledCachePath().c_str());   // 刚装完，缓存不能再用
             SetWindowTextW(g_hint, L"刷新中…");
             CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
         }
@@ -948,6 +1230,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     HMODULE rich = LoadLibraryW(L"Msftedit.dll");
     (void)rich;
 
+    {
+        HDC scr = GetDC(NULL);
+        if (scr) { g_dpiX = GetDeviceCaps(scr, LOGPIXELSX); ReleaseDC(NULL, scr); }
+        if (g_dpiX < 96) g_dpiX = 96;
+    }
     g_cwd = AppDirPath();
     ApplyThemeColors();
 

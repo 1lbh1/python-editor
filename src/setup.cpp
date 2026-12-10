@@ -425,29 +425,46 @@ static void RequestEditorQuit(int waitMs) {
 }
 
 // 结束正在运行的编辑器（不弹任何窗口）：taskkill + 逐进程 TerminateProcess 双保险
+// 覆盖安装前，凡是会挡住文件写入的自家进程都得先请走。
+// 以前只结束了主程序，设置页/库管理/命令行/更新器还开着的时候，
+// 那几个文件就会被占用，安装器只能重试，重试完还是失败。
+static const wchar_t* kOurProcs[] = {
+    L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe",
+    L"PyEditShell.exe", L"Updater.exe", L"PyEditLaunch.exe"
+};
+static const int kOurProcCount = (int)(sizeof(kOurProcs) / sizeof(kOurProcs[0]));
+
 static void KillEditorProcesses() {
-    RunHidden(L"taskkill /IM PyEditor.exe /F", 3000);
+    for (int i = 0; i < kOurProcCount; i++) {
+        std::wstring cmd = std::wstring(L"taskkill /IM ") + kOurProcs[i] + L" /F";
+        RunHidden(cmd.c_str(), 2000);
+    }
     for (int pass = 0; pass < 5; pass++) {
+        bool alive = false;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe;
             pe.dwSize = sizeof(pe);
             if (Process32FirstW(snap, &pe)) {
                 do {
-                    if (_wcsicmp(pe.szExeFile, L"PyEditor.exe") == 0) {
-                        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
-                        if (h) {
-                            TerminateProcess(h, 1);
-                            WaitForSingleObject(h, 2000);
-                            CloseHandle(h);
+                    for (int i = 0; i < kOurProcCount; i++) {
+                        if (_wcsicmp(pe.szExeFile, kOurProcs[i]) == 0) {
+                            alive = true;
+                            HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                            if (h) {
+                                TerminateProcess(h, 1);
+                                WaitForSingleObject(h, 1500);
+                                CloseHandle(h);
+                            }
+                            break;
                         }
                     }
                 } while (Process32NextW(snap, &pe));
             }
             CloseHandle(snap);
         }
-        Sleep(500);
-        if (CountEditorProcesses() == 0) break;
+        Sleep(400);
+        if (!alive) break;
     }
 }
 

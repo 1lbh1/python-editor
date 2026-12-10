@@ -316,6 +316,7 @@ static HACCEL g_hAccel = NULL;
 static HFONT g_fontUI = NULL;
 static HFONT g_fontEditor = NULL;
 static HFONT g_fontGutter = NULL;
+static HFONT g_fontPlus = NULL;   // 标签栏那颗加号，比正文大一点才像个按钮
 static HBRUSH g_brBg = NULL;
 static HPEN   g_penBorder = NULL;
 static HBRUSH g_brEditMain = NULL;   // 主窗口里 EDIT 的背景刷（热换主题时要重建）
@@ -2165,18 +2166,17 @@ static void DrawTabs(HDC dc, const RECT& rc) {
         ar.left = bx; ar.right = bx + wbtn; ar.top = y; ar.bottom = y + hgt;
         g_tabAddRect = ar;
 
-        HBRUSH br = CreateSolidBrush(g_tabAddHover ? C_PANEL_HI : C_BG);
+        // 只留一个加号，不画任何边框：之前那个方框把它框成了一颗按钮，太笨重
+        HBRUSH br = CreateSolidBrush(C_BG);
         FillRect(dc, &ar, br);
         DeleteObject(br);
 
-        HPEN oldPen = (HPEN)SelectObject(dc, g_penBorder);
-        HBRUSH oldBr = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, ar.left, ar.top, ar.right, ar.bottom);
-        SelectObject(dc, oldBr);
-        SelectObject(dc, oldPen);
-
-        SetTextColor(dc, g_tabAddHover ? C_TEXT : C_DIM);
-        DrawTextW(dc, L"+", 1, &ar, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        SetTextColor(dc, g_tabAddHover ? C_ACCENT : C_DIM);
+        HGDIOBJ oldFont2 = SelectObject(dc, g_fontPlus);
+        RECT tr2 = ar;
+        tr2.top += S(1);          // 加号在字框里偏低，往上提一像素视觉上才居中
+        DrawTextW(dc, L"+", 1, &tr2, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        SelectObject(dc, oldFont2);
     }
 
     SelectObject(dc, oldFont);
@@ -6897,13 +6897,13 @@ static LRESULT CALLBACK SplashProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         HDC dc = BeginPaint(hWnd, &ps);
         RECT rc;
         GetClientRect(hWnd, &rc);
-        HBRUSH bg = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+        HBRUSH bg = CreateSolidBrush(C_BG);
         FillRect(dc, &rc, bg);
         DeleteObject(bg);
-        HPEN pen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_BTNSHADOW));
+        HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
         HGDIOBJ op = SelectObject(dc, pen);
         HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+        RoundRect(dc, rc.left, rc.top, rc.right - 1, rc.bottom - 1, S(12), S(12));
         SelectObject(dc, op);
         SelectObject(dc, ob);
         DeleteObject(pen);
@@ -6911,17 +6911,17 @@ static LRESULT CALLBACK SplashProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         if (g_hIconBig) DrawIconEx(dc, S(24), S(34), g_hIconBig, S(56), S(56), 0, NULL, DI_NORMAL);
 
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+        SetTextColor(dc, C_TEXT);
         HGDIOBJ of = SelectObject(dc, g_fontSpTitle);
         RECT tr = { S(96), S(30), rc.right - S(20), S(70) };
         DrawTextW(dc, L"Python 编辑器", -1, &tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         SelectObject(dc, g_fontSpSub);
-        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetTextColor(dc, C_DIM);
         RECT sr = { S(96), S(68), rc.right - S(20), S(98) };
         std::wstring subText = APP_VERSION_LABEL;
         subText += L"   正在加载…";
         DrawTextW(dc, subText.c_str(), -1, &sr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+        SetTextColor(dc, C_TEXT);
         RECT hr = { S(24), S(104), rc.right - S(20), S(130) };
         DrawTextW(dc, L"正在初始化界面，请稍候", -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
@@ -6931,7 +6931,10 @@ static LRESULT CALLBACK SplashProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             int idx = (i + g_splashStep) % 8;
             int shade = 235 - idx * 22;
             if (shade < 70) shade = 70;
-            COLORREF c = RGB(shade, shade, shade + 8 > 255 ? 255 : shade + 8);
+            COLORREF ab = C_ACCENT;
+            COLORREF c = RGB(GetRValue(ab) * shade / 255,
+                             GetGValue(ab) * shade / 255,
+                             GetBValue(ab) * shade / 255);
             HBRUSH b = CreateSolidBrush(c);
             HGDIOBJ ob2 = SelectObject(dc, b);
             double ang = i * 3.14159265 / 4.0;
@@ -7702,12 +7705,44 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     // 否则窗口背景刷、字体都会用默认值（浅色主题下会露出深色底、字号设置也不生效）
     LoadPrefs();
     ApplyThemeColors();
+
+    int w = S(1180), h = S(800);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+
+    // 先把“正在加载”提示挂出来，界面初始化完再换成主窗口
+    WNDCLASSEXW wcs;
+    ZeroMemory(&wcs, sizeof(wcs));
+    wcs.cbSize = sizeof(wcs);
+    wcs.style = CS_HREDRAW | CS_VREDRAW;
+    wcs.lpfnWndProc = SplashProc;
+    wcs.hInstance = hInstance;
+    wcs.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wcs.hbrBackground = NULL;
+    wcs.lpszClassName = L"PySplash";
+    RegisterClassExW(&wcs);
+
+    DWORD tStart = GetTickCount();
+    int spW = S(430), spH = S(172);
+    int spX = wa.left + ((wa.right - wa.left) - spW) / 2;
+    int spY = wa.top + ((wa.bottom - wa.top) - spH) / 2 - S(40);
+    g_hSplash = CreateWindowExW(WS_EX_TOOLWINDOW, L"PySplash", L"Python 编辑器",
+                                WS_POPUP, spX, spY, spW, spH,
+                                NULL, NULL, hInstance, NULL);
+    if (g_hSplash) {
+        // 自己画圆角，系统那条白边框在深色主题下太扎眼
+        HRGN srg = CreateRoundRectRgn(0, 0, spW + 1, spH + 1, S(12), S(12));
+        SetWindowRgn(g_hSplash, srg, TRUE);   // 成功后区域归系统管，不用自己删
+        ShowWindow(g_hSplash, SW_SHOW);
+        UpdateWindow(g_hSplash);
+        PumpUI();
+    }
+
     CleanOldTemp();
     // hosts 加速：后台 ping 候选 IP 挑延迟最低的写进系统 hosts（要管理员权限），
     // 之后每 30~50 分钟自己再复查一次，IP 变了才更新
     CreateThread(NULL, 0, HostsLoopProc, NULL, 0, NULL);
     EnsureVersionFile();      // version.json 不在就补一份，版本号跟主程序对齐
-    SelfCheckInstall();       // 缺组件直接报出来
     MigrateLegacySession();
     g_sessSlot = ClaimSessionSlot();
 
@@ -7723,6 +7758,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     g_fontSpSub = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
     g_fontEditor = MakeFont(g_fontPt, FW_NORMAL, L"Consolas");
     g_fontGutter = MakeFont(9, FW_NORMAL, L"Consolas");
+    g_fontPlus = MakeFont(13, FW_NORMAL, L"Segoe UI");
     g_brBg = CreateSolidBrush(C_BG);
     g_penBorder = CreatePen(PS_SOLID, 1, C_BORDER);
 
@@ -7812,34 +7848,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     wc5.lpszClassName = L"PyPage";
     RegisterClassExW(&wc5);
 
-    int w = S(1180), h = S(800);
-    RECT wa;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-
-    // 先把“正在加载”提示挂出来，界面初始化完再换成主窗口
-    WNDCLASSEXW wcs;
-    ZeroMemory(&wcs, sizeof(wcs));
-    wcs.cbSize = sizeof(wcs);
-    wcs.style = CS_HREDRAW | CS_VREDRAW;
-    wcs.lpfnWndProc = SplashProc;
-    wcs.hInstance = hInstance;
-    wcs.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wcs.hbrBackground = NULL;
-    wcs.lpszClassName = L"PySplash";
-    RegisterClassExW(&wcs);
-
-    DWORD tStart = GetTickCount();
-    int spW = S(430), spH = S(172);
-    int spX = wa.left + ((wa.right - wa.left) - spW) / 2;
-    int spY = wa.top + ((wa.bottom - wa.top) - spH) / 2 - S(40);
-    g_hSplash = CreateWindowExW(WS_EX_TOOLWINDOW, L"PySplash", L"Python 编辑器",
-                                WS_POPUP | WS_BORDER, spX, spY, spW, spH,
-                                NULL, NULL, hInstance, NULL);
-    if (g_hSplash) {
-        ShowWindow(g_hSplash, SW_SHOW);
-        UpdateWindow(g_hSplash);
-        PumpUI();
-    }
     int availW = wa.right - wa.left - S(40);
     int availH = wa.bottom - wa.top - S(40);
     if (availW > 0 && w > availW) w = availW;
@@ -7868,6 +7876,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     g_hAccel = BuildAccel();
 
     CreateControls(g_hMain);
+
+    // 控件建完就把窗口亮出来：恢复会话、写日志、探测 Python 都往后放。
+    // 以前窗口要等这一长串全干完才 Show，期间主线程不转消息，
+    // 任务管理器里就挂着「未响应」，用户以为卡死了。
+    {
+        int show = (nShow == SW_SHOWMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        // 顺序很重要：那个浮窗是 WS_EX_TOOLWINDOW，还占着前台。
+        // 不先把它关掉就 Show 主窗口，任务栏按钮不会登记，得关了重开才出现。
+        if (g_hSplash) {
+            DestroyWindow(g_hSplash);
+            g_hSplash = NULL;
+        }
+        ShowWindow(g_hMain, show);
+        SetForegroundWindow(g_hMain);
+        UpdateWindow(g_hMain);
+        PumpUI();
+    }
 
     // 命令行解析必须放在这里：argv[0] 是 exe 自己的路径，以前没跳过，
     // 结果双击 .py 打开的是 PyEditor.exe 本体，设置里的“编辑/运行”自然也不生效
@@ -7929,23 +7954,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         SetTimer(g_hMain, 3, 1400, NULL);
     }
 
-    // 加载完了：至少让提示窗停留 600ms，避免一闪而过（PYED_SPLASH_MS 仅供自检延长）
-    int holdMin = 600;
-    {
-        const wchar_t* env = _wgetenv(L"PYED_SPLASH_MS");
-        if (env) {
-            int v = _wtoi(env);
-            if (v > 0 && v < 30000) holdMin = v;
-        }
-    }
-    while ((int)(GetTickCount() - tStart) < holdMin) {
-        PumpUI();
-        Sleep(8);
-    }
-    if (g_hSplash) {
-        DestroyWindow(g_hSplash);
-        g_hSplash = NULL;
-    }
     PumpUI();
     theme::ApplyDarkTitle(g_hMain, !theme::EffectiveLight(theme::LoadMode()));
         // 启动显示方式：从快捷方式 / 别的程序（ShellExecute、RunAs）拉起来时，nShow 常常是
@@ -7953,8 +7961,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     // STARTUPINFO 里的 wShowWindow 覆盖，窗口就缩在屏幕外，看着跟“双击没反应、闪一下就没了”一样。
     // 所以：先按正常显示，再用 SetWindowPlacement 钉一次，最后挂个 600ms 的定时器兜底。
     {
-        wchar_t dbg[96];
-        wsprintfW(dbg, L"[启动] nShow=%d\n", nShow);
+        wchar_t dbg[128];
+        wsprintfW(dbg, L"[启动] nShow=%d 耗时=%lums\n", nShow,
+                  (unsigned long)(GetTickCount() - tStart));
         LogText(dbg);
         int show = (nShow == SW_SHOWMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
         ShowWindow(g_hMain, show);
@@ -7981,6 +7990,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     }
     SetTimer(g_hMain, IDT_SESS, 20000, NULL);   // 会话自动落盘
     SetTimer(g_hMain, IDT_UPDATE, 4000, NULL);   // 主程序正常起来了才去查更新
+
+    // 缺组件自检放到窗口出来之后：真缺东西时弹提醒，也不耽误先把界面给用户
+    SelfCheckInstall();
+    PumpUI();
 
     SetFocus(g_hEdit);
     if (g_shotPath.empty()) ShowUpdateAnnouncement();

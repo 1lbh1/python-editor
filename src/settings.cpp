@@ -570,8 +570,13 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
     COLORREF text = C_TEXT;
 
     int rad = theme::LoadRound() ? 8 : 0;
-    // 圆角裁掉的四角先擦成窗口底色，黑主题下不会再露系统按钮色
-    FillRect(dis->hDC, &dis->rcItem, g_brBg);
+    // 圆角裁掉的四角先擦成窗口底色。这里现建现用，不依赖缓存的背景刷：
+    // 切主题后如果刷子还没重建，旧刷子会把四角涂成上一套配色（看着就是四个白角）
+    {
+        HBRUSH wb = CreateSolidBrush(C_BG);
+        FillRect(dis->hDC, &dis->rcItem, wb);
+        DeleteObject(wb);
+    }
     HBRUSH b = CreateSolidBrush(fill);
     HRGN rgn = CreateRoundRectRgn(0, 0, dis->rcItem.right + 1, dis->rcItem.bottom + 1, rad, rad);
     SelectClipRgn(dis->hDC, rgn);

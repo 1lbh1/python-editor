@@ -1,21 +1,22 @@
-// Updater.exe —— 只管“有没有新版本”这件事的小程序，没有自己的版本号
-// 流程：读 update.json（raw → jsDelivr → gh-proxy）→ 跟同目录 PyEditor.exe 的文件版本比
-//   · 远端更高：问一句，然后下载安装包，交给安装程序 /silent-install 装（真正替换文件的是安装程序）
-//   · 一样高：提示已经是最新
-// 它自己永远不替换自己；安装包里有新 Updater.exe 且本地缺失/损坏时才会被补上。
+// Updater.exe —— 检查有没有新版本、把安装包下下来交给安装程序
 //
-// 线程约定：窗口和弹框只有主线程能碰。网络和下载都丢后台线程，干完 PostMessage 回来。
-// （之前是在工作线程里直接 MessageBoxW，那个模态框会让主窗口一直没响应。）
+// 这一版把界面整个重做了：跟随设置里的主题（浅色/深色/自定义 + 强调色 + 直角圆角），
+// 自绘窗口，下载时有真实进度条（按 Content-Length 算，不再是干巴巴一行字）。
+// 以前用 URLDownloadToFile 取不到进度，进度条根本画不出来，只能干等。
+//
+// 线程约定：窗口、弹框只有主线程能碰。网络和下载都在后台线程，进度用 PostMessage 回主线程。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlwapi.h>
 #include <shellapi.h>
-#include <urlmon.h>
+#include <wininet.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
+#include <math.h>
 
-// 国内能通的排前面（raw 基本超时），海外网络最后兜底
+#include "theme.h"
+
 static const wchar_t* kJ[] = {
     L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
@@ -23,14 +24,58 @@ static const wchar_t* kJ[] = {
 };
 static const wchar_t* kPage = L"https://github.com/1lbh1/python-editor";
 
-// 后台 → 主线程
-#define WM_UPD_INFO (WM_APP + 1)   // wParam: 1 拿到 json / 0 失败；lParam = new std::string(json)
-#define WM_UPD_FILE (WM_APP + 2)   // wParam: 1 下载成功 / 0 失败；lParam = new std::wstring(路径)
+#define WM_UPD_INFO (WM_APP + 1)   // wParam: 1 拿到 / 0 失败；lParam = new std::string(json)
+#define WM_UPD_PCT  (WM_APP + 2)   // wParam: 百分比（-1 表示总长度未知）；lParam: 1 有确定总长
+#define WM_UPD_FILE (WM_APP + 3)   // wParam: 1 成功 / 0 失败；lParam = new std::wstring(路径)
 
-static HWND g_hw = NULL, g_txt = NULL;
-static std::string  g_url;      // 待下载地址
-static std::string  g_newest;   // 远端版本号
-static std::wstring g_wnew, g_wcur;
+// ── 配色（跟三端统一）───────────────────────────────────────────
+static COLORREF C_BG, C_CARD, C_BORDER, C_TEXT, C_DIM, C_ACCENT, C_ACCENT_HI, C_TRACK;
+
+static int g_dpi = 96;
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static void LoadPalette() {
+    int mode = theme::LoadMode();
+    bool light = theme::EffectiveLight(mode);
+    C_ACCENT = theme::LoadAccent();
+    C_ACCENT_HI = theme::Shade(C_ACCENT, light ? -18 : 24);
+    if (mode == THEME_CUSTOM) {
+        COLORREF c = theme::LoadCustomColor();
+        C_BG = c;
+        C_CARD = theme::Shade(c, light ? -12 : 12);
+        C_BORDER = theme::Shade(c, light ? -30 : 36);
+        C_TRACK = theme::Shade(c, light ? -24 : 26);
+        C_TEXT = light ? RGB(28, 32, 40) : RGB(232, 234, 240);
+        C_DIM = light ? RGB(108, 116, 128) : RGB(150, 155, 168);
+    } else if (light) {
+        C_BG = RGB(247, 248, 250);
+        C_CARD = RGB(255, 255, 255);
+        C_BORDER = RGB(216, 221, 229);
+        C_TRACK = RGB(228, 232, 238);
+        C_TEXT = RGB(28, 32, 40);
+        C_DIM = RGB(112, 120, 132);
+    } else {
+        C_BG = RGB(26, 28, 34);
+        C_CARD = RGB(38, 41, 49);
+        C_BORDER = RGB(60, 64, 76);
+        C_TRACK = RGB(54, 58, 68);
+        C_TEXT = RGB(228, 230, 236);
+        C_DIM = RGB(146, 151, 164);
+    }
+}
+
+// ── 状态 ────────────────────────────────────────────────────────
+enum { ST_CHECK = 0, ST_UPTODATE, ST_NEW, ST_DOWN, ST_DONE, ST_FAIL };
+
+static HWND g_hw = NULL;
+static HFONT g_fTitle = NULL, g_fState = NULL, g_fBody = NULL, g_fBtn = NULL;
+static int  g_state = ST_CHECK;
+static int  g_pct = 0, g_known = 0;
+static int  g_hover = 0;           // 1 主按钮 / 2 次按钮 / 3 关闭
+static volatile LONG g_cancel = 0;
+static std::string  g_url, g_newest;
+static std::wstring g_wnew, g_wcur, g_err;
+static HBRUSH g_brBg = NULL;
 
 static std::wstring SelfDir() {
     wchar_t p[MAX_PATH * 2] = L"";
@@ -40,7 +85,6 @@ static std::wstring SelfDir() {
     return (k == std::wstring::npos) ? std::wstring(L".") : s.substr(0, k);
 }
 
-// 读 PyEditor.exe 的文件版本，比如 "1.5.0"
 static std::string InstalledVer(const std::wstring& dir) {
     std::wstring exe = dir + L"\\PyEditor.exe";
     DWORD dummy = 0, sz = GetFileVersionInfoSizeW(exe.c_str(), &dummy);
@@ -73,7 +117,6 @@ static int CmpVer(const std::string& a, const std::string& b) {
     return 0;
 }
 
-// 容忍 `"ver": "1.5.0"` 这种被格式化过的写法
 static std::string Field(const std::string& js, const char* key) {
     const std::string k = std::string("\"") + key + "\"";
     size_t p = js.find(k);
@@ -92,197 +135,530 @@ static std::string Field(const std::string& js, const char* key) {
     return (e == std::string::npos) ? std::string() : js.substr(p, e - p);
 }
 
-static std::string ReadText(const std::wstring& f) {
-    std::string d;
-    FILE* fp = NULL;
-    if (_wfopen_s(&fp, f.c_str(), L"rb") == 0 && fp) {
-        char b[8192]; size_t n;
-        while ((n = fread(b, 1, sizeof(b), fp)) > 0) d.append(b, n);
-        fclose(fp);
-    }
-    return d;
+// ── HTTP（WinINet：带超时，也不会像 urlmon 那样把线程挂死）────────
+static HINTERNET OpenUrl(const std::wstring& url) {
+    HINTERNET ses = InternetOpenW(L"PyEditUpdater/1.0", INTERNET_OPEN_TYPE_PRECONFIG,
+                                  NULL, NULL, 0);
+    if (!ses) return NULL;
+    DWORD to = 15000;
+    InternetSetOptionW(ses, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
+    InternetSetOptionW(ses, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
+    DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
+                  INTERNET_FLAG_KEEP_CONNECTION;
+    HINTERNET r = InternetOpenUrlW(ses, url.c_str(), NULL, 0, flags, 0);
+    if (!r) { InternetCloseHandle(ses); return NULL; }
+    // 句柄要能同时关掉会话，这里把 ses 存进上下文太绕，直接用一个静态配对表
+    static HINTERNET lastSes = NULL;
+    if (lastSes) InternetCloseHandle(lastSes);
+    lastSes = ses;
+    return r;
 }
 
-static void Say(const std::wstring& s) { if (g_txt) SetWindowTextW(g_txt, s.c_str()); }
-
-static void PostStr(UINT msg, WPARAM w, std::string* p) {
-    if (!PostMessageW(g_hw, msg, w, (LPARAM)p)) delete p;
+static bool GetText(const std::wstring& url, std::string& out) {
+    HINTERNET r = OpenUrl(url);
+    if (!r) return false;
+    char buf[4096];
+    DWORD rd = 0;
+    out.clear();
+    while (InternetReadFile(r, buf, sizeof(buf), &rd) && rd > 0) {
+        out.append(buf, rd);
+        if (out.size() > 1u << 20) break;
+    }
+    InternetCloseHandle(r);
+    return !out.empty();
 }
 
-// 后台：只把 update.json 取回来
-static DWORD WINAPI CheckWork(LPVOID) {
-    wchar_t tmp[MAX_PATH] = L"";
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring jf = std::wstring(tmp) + L"pyedit_upd_check.json";
-    // 三个源都问一遍，取版本号最高的：jsDelivr 缓存滞后时会一直回旧版本号，
-    // 只看第一个源就会误判“已经是最新”
-    std::string best, bestVer;
-    std::string cur = InstalledVer(SelfDir());
-    for (int i = 0; i < 3; i++) {
-        DeleteFileW(jf.c_str());
-        if (FAILED(URLDownloadToFileW(NULL, kJ[i], jf.c_str(), 0, NULL))) continue;
-        std::string js = ReadText(jf);
-        if (js.empty()) continue;
-        std::string v = Field(js, "ver");
-        if (v.empty()) continue;
-        if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
-        if (!cur.empty() && CmpVer(v, cur) > 0) break;
-    }
-    DeleteFileW(jf.c_str());
-    PostStr(WM_UPD_INFO, best.empty() ? 0 : 1, new std::string(best));
+static unsigned long long ContentLength(HINTERNET r) {
+    wchar_t cl[64] = L"";
+    DWORD cbl = sizeof(cl), idx = 0;
+    if (HttpQueryInfoW(r, HTTP_QUERY_CONTENT_LENGTH, cl, &cbl, &idx))
+        return _wcstoui64(cl, NULL, 10);
     return 0;
 }
 
-// 后台：只下安装包
+static bool DownloadFile(const std::wstring& url, const std::wstring& dst) {
+    HINTERNET r = OpenUrl(url);
+    if (!r) return false;
+    unsigned long long total = ContentLength(r);
+    HANDLE f = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) { InternetCloseHandle(r); return false; }
+
+    if (!PostMessageW(g_hw, WM_UPD_PCT, 0, (LPARAM)(total ? 1 : 0))) { /* 窗口没了就照下 */ }
+
+    std::vector<char> buf(64 * 1024);
+    unsigned long long got = 0;
+    bool ok = true;
+    for (;;) {
+        if (InterlockedCompareExchange(&g_cancel, 0, 0) != 0) { ok = false; break; }
+        DWORD rd = 0;
+        if (!InternetReadFile(r, buf.data(), (DWORD)buf.size(), &rd)) { ok = false; break; }
+        if (rd == 0) break;
+        DWORD wr = 0;
+        WriteFile(f, buf.data(), rd, &wr, NULL);
+        got += rd;
+        int pct = total ? (int)(got * 100 / total) : 0;
+        if (pct > 99) pct = 99;
+        PostMessageW(g_hw, WM_UPD_PCT, (WPARAM)pct, (LPARAM)(total ? 1 : 0));
+    }
+    CloseHandle(f);
+    InternetCloseHandle(r);
+    if (!ok || got < 3ull * 1024 * 1024) { DeleteFileW(dst.c_str()); return false; }
+    return true;
+}
+
+// ── 后台线程 ────────────────────────────────────────────────────
+static DWORD WINAPI CheckWork(LPVOID) {
+    std::string best, bestVer;
+    std::string cur = InstalledVer(SelfDir());
+    for (int i = 0; i < 3; i++) {
+        std::string js;
+        if (!GetText(kJ[i], js)) continue;
+        std::string v = Field(js, "ver");
+        if (v.empty()) continue;
+        if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
+        // 已经比本机高了就不用再问后面的源（jsDelivr 缓存滞后时靠这个跳过）
+        if (!cur.empty() && CmpVer(v, cur) > 0) break;
+    }
+    std::string* p = new std::string(best);
+    if (!PostMessageW(g_hw, WM_UPD_INFO, best.empty() ? 0 : 1, (LPARAM)p)) delete p;
+    return 0;
+}
+
 static DWORD WINAPI DownloadWork(LPVOID) {
     wchar_t tmp[MAX_PATH] = L"";
     GetTempPathW(MAX_PATH, tmp);
     std::wstring sf = std::wstring(tmp) + L"PyEditSetup_" + g_wnew + L".exe";
     DeleteFileW(sf.c_str());
     std::wstring wurl(g_url.begin(), g_url.end());
-    bool ok = SUCCEEDED(URLDownloadToFileW(NULL, wurl.c_str(), sf.c_str(), 0, NULL));
-    if (ok) {
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        ZeroMemory(&fa, sizeof(fa));
-        unsigned long long sz = 0;
-        if (GetFileAttributesExW(sf.c_str(), GetFileExInfoStandard, &fa))
-            sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-        if (sz < 3ull * 1024 * 1024) { DeleteFileW(sf.c_str()); ok = false; }
-    }
+    bool ok = DownloadFile(wurl, sf);
     if (!ok) sf.clear();
     std::wstring* p = new std::wstring(sf);
     if (!PostMessageW(g_hw, WM_UPD_FILE, ok ? 1 : 0, (LPARAM)p)) delete p;
     return 0;
 }
 
-static void CloseSoon() { PostMessageW(g_hw, WM_CLOSE, 0, 0); }
+// ── 布局 ────────────────────────────────────────────────────────
+struct Layout {
+    RECT card, btnMain, btnSub, btnX, bar;
+};
+static Layout L;
+
+static void CalcLayout(HWND h) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    L.card = rc;
+    L.btnX.left = rc.right - S(44); L.btnX.top = S(10);
+    L.btnX.right = rc.right - S(12); L.btnX.bottom = S(42);
+
+    int bw = S(112), bh = S(38), gap = S(10);
+    L.btnMain.right = rc.right - S(24);
+    L.btnMain.left = L.btnMain.right - bw;
+    L.btnMain.top = rc.bottom - S(24) - bh;
+    L.btnMain.bottom = rc.bottom - S(24);
+    L.btnSub.right = L.btnMain.left - gap;
+    L.btnSub.left = L.btnSub.right - bw;
+    L.btnSub.top = L.btnMain.top;
+    L.btnSub.bottom = L.btnMain.bottom;
+
+    L.bar.left = S(28);
+    L.bar.right = rc.right - S(28);
+    L.bar.top = rc.bottom - S(24) - bh - S(46);
+    L.bar.bottom = L.bar.top + S(8);
+}
+
+static void CenterCard(HWND h) {
+    RECT pr = { 0, 0, 0, 0 };
+    if (GetWindowRect(h, &pr)) { /* 保持原地 */ }
+}
+
+// ── 绘制 ────────────────────────────────────────────────────────
+static void Fill(HDC dc, const RECT& r, COLORREF c) {
+    HBRUSH b = CreateSolidBrush(c);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+static void RoundFill(HDC dc, const RECT& r, int rad, COLORREF c) {
+    HBRUSH b = CreateSolidBrush(c);
+    HGDIOBJ ob = SelectObject(dc, b);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, rad, rad);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(b);
+}
+
+static void TextIn(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, UINT fmt) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, c);
+    HGDIOBJ of = SelectObject(dc, f);
+    DrawTextW(dc, s.c_str(), -1, &r, fmt | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+
+static void DrawUI(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+
+    // 整个窗口就是一张卡片：圆角背景 + 一道细边
+    int rad = theme::LoadRound() ? S(14) : 0;
+    RoundFill(dc, rc, rad, C_BG);
+    HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, 0, 0, rc.right - 1, rc.bottom - 1, rad, rad);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(pen);
+
+    // 标题
+    RECT tr = { S(28), S(18), rc.right - S(56), S(50) };
+    TextIn(dc, L"检查更新", tr, C_TEXT, g_fTitle, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    // 关闭按钮
+    if (g_hover == 3) RoundFill(dc, L.btnX, S(6), C_TRACK);
+    {
+        int cx = (L.btnX.left + L.btnX.right) / 2, cy = (L.btnX.top + L.btnX.bottom) / 2;
+        int d = S(5);
+        HPEN xp = CreatePen(PS_SOLID, S(2), g_hover == 3 ? C_TEXT : C_DIM);
+        HGDIOBJ oxp = SelectObject(dc, xp);
+        MoveToEx(dc, cx - d, cy - d, NULL); LineTo(dc, cx + d, cy + d);
+        MoveToEx(dc, cx + d, cy - d, NULL); LineTo(dc, cx - d, cy + d);
+        SelectObject(dc, oxp);
+        DeleteObject(xp);
+    }
+
+    // 状态主行 + 说明行
+    std::wstring line1, line2;
+    switch (g_state) {
+    case ST_CHECK:
+        line1 = L"正在检查…";
+        line2 = L"当前版本 " + (g_wcur.empty() ? std::wstring(L"读不到") : g_wcur);
+        break;
+    case ST_UPTODATE:
+        line1 = L"已经是最新版本";
+        line2 = L"当前 " + g_wcur + L" · 没有可更新的内容";
+        break;
+    case ST_NEW:
+        line1 = L"发现新版本 " + g_wnew;
+        line2 = L"当前 " + g_wcur + L" → 可以点右边直接更新";
+        break;
+    case ST_DOWN:
+        line1 = L"正在下载 " + g_wnew;
+        line2 = g_known ? (L"安装包正在下载，进度 " + std::to_wstring(g_pct) + L"%")
+                        : std::wstring(L"正在下载安装包…");
+        break;
+    case ST_DONE:
+        line1 = L"正在安装";
+        line2 = L"安装程序会接管，编辑器装完自己会重新打开";
+        break;
+    case ST_FAIL:
+        line1 = L"没能完成";
+        line2 = g_err;
+        break;
+    }
+
+    RECT r1 = { S(28), S(62), rc.right - S(28), S(96) };
+    COLORREF c1 = (g_state == ST_FAIL) ? RGB(226, 96, 96) : C_TEXT;
+    TextIn(dc, line1, r1, c1, g_fState, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    RECT r2 = { S(28), S(98), rc.right - S(28), S(122) };
+    TextIn(dc, line2, r2, C_DIM, g_fBody, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    // 进度条
+    {
+        RECT trk = L.bar;
+        int bh = trk.bottom - trk.top;
+        RoundFill(dc, trk, bh, C_TRACK);
+        if (g_state == ST_CHECK) {
+            // 不确定态：一小段高亮在轨道上来回跑，别让界面看着死了
+            static int phase = 0;
+            int wq = (trk.right - trk.left) / 4;
+            int x = trk.left + (int)((trk.right - trk.left - wq) *
+                                     (double)(phase % 100) / 100.0);
+            phase += 6;
+            RECT seg = { x, trk.top, x + wq, trk.bottom };
+            RoundFill(dc, seg, bh, C_ACCENT);
+        } else if (g_pct > 0) {
+            int fw = (trk.right - trk.left) * g_pct / 100;
+            if (fw < bh) fw = bh;
+            RECT fb = { trk.left, trk.top, trk.left + fw, trk.bottom };
+            RoundFill(dc, fb, bh, (g_state == ST_FAIL) ? RGB(210, 76, 76) : C_ACCENT);
+        }
+    }
+
+    // 按钮
+    auto drawBtn = [&](const RECT& r, const std::wstring& label, bool primary, bool hov) {
+        int br = theme::LoadRound() ? S(8) : 0;
+        COLORREF fill = primary ? (hov ? C_ACCENT_HI : C_ACCENT) : (hov ? C_TRACK : C_BG);
+        RoundFill(dc, r, br, fill);
+        if (!primary) {
+            HPEN bp = CreatePen(PS_SOLID, 1, C_BORDER);
+            HGDIOBJ obp = SelectObject(dc, bp);
+            HGDIOBJ obb = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            RoundRect(dc, r.left, r.top, r.right, r.bottom, br, br);
+            SelectObject(dc, obb); SelectObject(dc, obp);
+            DeleteObject(bp);
+        }
+        TextIn(dc, label, r, primary ? RGB(255, 255, 255) : C_TEXT, g_fBtn,
+               DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    };
+
+    std::wstring mLabel, sLabel;
+    switch (g_state) {
+    case ST_CHECK:    mLabel = L"取消";                        break;
+    case ST_UPTODATE: mLabel = L"关闭";                        break;
+    case ST_NEW:      mLabel = L"立即更新"; sLabel = L"稍后";   break;
+    case ST_DOWN:     mLabel = L"取消下载"; sLabel = L"发布页"; break;
+    case ST_DONE:     mLabel = L"关闭";                        break;
+    case ST_FAIL:     mLabel = L"重试";     sLabel = L"发布页"; break;
+    }
+    drawBtn(L.btnMain, mLabel, true, g_hover == 1);
+    if (!sLabel.empty()) drawBtn(L.btnSub, sLabel, false, g_hover == 2);
+
+    EndPaint(h, &ps);
+}
+
+// ── 窗口过程 ────────────────────────────────────────────────────
+static void SetState(int st) {
+    g_state = st;
+    CalcLayout(g_hw);
+    InvalidateRect(g_hw, NULL, TRUE);
+}
+
+static void StartCheck() {
+    InterlockedExchange(&g_cancel, 0);
+    g_pct = 0;
+    g_state = ST_CHECK;
+    HANDLE t = CreateThread(NULL, 0, CheckWork, NULL, 0, NULL);
+    if (t) CloseHandle(t); else SetState(ST_FAIL);
+}
+
+static void StartDownload() {
+    InterlockedExchange(&g_cancel, 0);
+    g_pct = 0;
+    g_known = 0;
+    SetState(ST_DOWN);
+    HANDLE t = CreateThread(NULL, 0, DownloadWork, NULL, 0, NULL);
+    if (t) CloseHandle(t); else { g_err = L"下载线程起不来"; SetState(ST_FAIL); }
+}
+
+static void LaunchInstall(const std::wstring& setup) {
+    std::wstring params = L"/silent-install \"" + SelfDir() + L"\"";
+    SHELLEXECUTEINFOW sei;
+    ZeroMemory(&sei, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = setup.c_str();
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) {
+        g_err = L"启动安装程序失败（可能取消了管理员授权）";
+        SetState(ST_FAIL);
+        return;
+    }
+    if (sei.hProcess) CloseHandle(sei.hProcess);
+    SetState(ST_DONE);
+    SetTimer(g_hw, 3, 900, NULL);   // 停一下让「正在安装」看得见，然后自己退出
+}
+
+static int HitTest(POINT pt) {
+    if (PtInRect(&L.btnX, pt)) return 3;
+    if (PtInRect(&L.btnMain, pt)) return 1;
+    if (!IsRectEmpty(&L.btnSub) && PtInRect(&L.btnSub, pt)) return 2;
+    return 0;
+}
 
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
         g_hw = h;
-        g_txt = CreateWindowExW(0, L"STATIC", L"正在检查更新…", WS_CHILD | WS_VISIBLE | SS_CENTER,
-                                0, 0, 10, 10, h, NULL, NULL, NULL);
-        HDC dc = GetDC(h);
-        if (dc) {
-            LOGFONTW lf; ZeroMemory(&lf, sizeof(lf));
-            lf.lfHeight = -MulDiv(10, GetDeviceCaps(dc, LOGPIXELSY), 72);
-            lf.lfWeight = FW_NORMAL;
-            lstrcpynW(lf.lfFaceName, L"Microsoft YaHei UI", 32);
-            ReleaseDC(h, dc);
-            HFONT f = CreateFontIndirectW(&lf);
-            SendMessageW(g_txt, WM_SETFONT, (WPARAM)f, TRUE);
-        }
-        HANDLE th = CreateThread(NULL, 0, CheckWork, NULL, 0, NULL);
-        if (th) CloseHandle(th);
-        SetTimer(h, 1, 120, NULL);
+        LoadPalette();
+        g_brBg = CreateSolidBrush(C_BG);
+        g_fTitle = CreateFontW(-S(20), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        g_fState = CreateFontW(-S(17), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        g_fBody = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        g_fBtn = CreateFontW(-S(14), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                             DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+
+        g_wcur.assign(InstalledVer(SelfDir()).begin(), InstalledVer(SelfDir()).end());
+        CalcLayout(h);
+        // 圆角窗口：四角交给系统裁掉，不然是一块方块
+        RECT rc;
+        GetClientRect(h, &rc);
+        HRGN rg = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, S(14), S(14));
+        SetWindowRgn(h, rg, TRUE);
+
+        theme::ApplyDarkTitle(h, !theme::EffectiveLight(theme::LoadMode()));
+        SetTimer(h, 1, 60, NULL);   // 不确定进度动画
+        StartCheck();
         return 0;
     }
 
+    case WM_TIMER:
+        if (w == 1) {
+            if (g_state == ST_CHECK) InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
+        if (w == 3) {
+            KillTimer(h, 3);
+            PostMessageW(h, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        return 0;
+
     case WM_UPD_INFO: {
-        // 主线程：拿到（或没拿到）update.json
         std::string* p = (std::string*)l;
         std::string js = p ? *p : std::string();
         delete p;
         if (w != 1 || js.empty()) {
-            Say(L"连不上更新服务器");
-            MessageBoxW(h, L"连不上更新服务器（没网或被墙）。\n\n可以过一会再试，或者直接去发布页看。",
-                        L"检查更新", MB_OK | MB_ICONINFORMATION);
-            CloseSoon();
+            // 失败不弹框：窗口里写清楚，按钮给「重试」和「发布页」
+            g_err = L"连不上更新服务器（没网或被墙），稍后再试";
+            SetState(ST_FAIL);
             return 0;
         }
         std::string newest = Field(js, "ver");
         std::string cur = InstalledVer(SelfDir());
         if (newest.empty() || cur.empty()) {
-            Say(L"版本信息读不出来");
-            MessageBoxW(h, cur.empty()
-                        ? L"读不到 PyEditor.exe 的版本号，可能文件被删了或损坏，建议重装一次。"
-                        : L"更新信息格式不对，没法判断要不要更新。",
-                        L"检查更新", MB_OK | MB_ICONWARNING);
-            CloseSoon();
+            g_err = cur.empty() ? L"读不到 PyEditor.exe 的版本号，建议重装一次"
+                                : L"更新信息格式不对";
+            SetState(ST_FAIL);
             return 0;
         }
         g_newest = newest;
         g_wnew.assign(newest.begin(), newest.end());
         g_wcur.assign(cur.begin(), cur.end());
-
-        if (CmpVer(newest, cur) <= 0) {
-            Say(L"已经是最新版本");
-            std::wstring msg = L"已经是最新版本了（" + g_wcur + L"）。";
-            MessageBoxW(h, msg.c_str(), L"检查更新", MB_OK | MB_ICONINFORMATION);
-            CloseSoon();
-            return 0;
-        }
-
-        std::wstring ask = L"有新版本 " + g_wnew + L"（现在是 " + g_wcur + L"）。\n\n现在安装吗？";
-        if (MessageBoxW(h, ask.c_str(), L"发现新版本", MB_YESNO | MB_ICONQUESTION) != IDYES) {
-            CloseSoon();
-            return 0;
-        }
+        if (CmpVer(newest, cur) <= 0) { SetState(ST_UPTODATE); return 0; }
 
         g_url = Field(js, "setup");
         if (g_url.empty()) {
-            Say(L"没有直链，打开下载页");
-            ShellExecuteW(h, L"open", kPage, NULL, NULL, SW_SHOWNORMAL);
-            CloseSoon();
+            g_err = L"更新信息里没有安装包直链";
+            SetState(ST_FAIL);
             return 0;
         }
-        Say(L"正在下载 " + g_wnew + L" …");
-        {
-            HANDLE th = CreateThread(NULL, 0, DownloadWork, NULL, 0, NULL);
-            if (th) CloseHandle(th);
-            else CloseSoon();
-        }
+        SetState(ST_NEW);
         return 0;
     }
 
+    case WM_UPD_PCT:
+        if (g_state != ST_DOWN) return 0;
+        g_known = (int)l;
+        if ((int)w >= 0) g_pct = (int)w;
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+
     case WM_UPD_FILE: {
-        // 主线程：安装包下来了，交给安装程序
         std::wstring* p = (std::wstring*)l;
         std::wstring sf = p ? *p : std::wstring();
         delete p;
         if (w != 1 || sf.empty()) {
-            Say(L"下载失败");
-            MessageBoxW(h, L"安装包没下下来（网络问题）。要不要打开下载页自己装？",
-                        L"更新失败", MB_OK | MB_ICONWARNING);
-            ShellExecuteW(h, L"open", kPage, NULL, NULL, SW_SHOWNORMAL);
-            CloseSoon();
+            if (InterlockedCompareExchange(&g_cancel, 0, 0) != 0) { SetState(ST_NEW); return 0; }
+            g_err = L"安装包没下下来（网络断了或者文件不对）";
+            SetState(ST_FAIL);
             return 0;
         }
-        Say(L"正在安装 " + g_wnew + L" …");
-        // 真正替换文件的是安装程序：/silent-install <目录>，它自己会切到更新模式
-        std::wstring params = L"/silent-install \"" + SelfDir() + L"\"";
-        SHELLEXECUTEINFOW sei;
-        ZeroMemory(&sei, sizeof(sei));
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-        sei.lpVerb = L"runas";
-        sei.lpFile = sf.c_str();
-        sei.lpParameters = params.c_str();
-        sei.nShow = SW_HIDE;
-        if (!ShellExecuteExW(&sei)) {
-            wchar_t mm[700];
-            swprintf_s(mm, L"启动安装程序失败（错误码 %lu）。\n\n安装包已经下好了：\n%ls",
-                       GetLastError(), sf.c_str());
-            MessageBoxW(h, mm, L"更新失败", MB_OK | MB_ICONERROR);
-            CloseSoon();
-            return 0;
-        }
-        if (sei.hProcess) CloseHandle(sei.hProcess);
-        CloseSoon();
+        g_pct = 100;
+        LaunchInstall(sf);
         return 0;
     }
 
-    case WM_TIMER: {
-        RECT rc; GetClientRect(g_hw, &rc);
-        MoveWindow(g_txt, 16, rc.bottom / 2 - 14, rc.right - 32, 28, TRUE);
+    case WM_MOUSEMOVE: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        int hv = HitTest(pt);
+        if (hv != g_hover) {
+            g_hover = hv;
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = h;
+            tme.dwHoverTime = 0;
+            TrackMouseEvent(&tme);
+            InvalidateRect(h, NULL, FALSE);
+        }
         return 0;
     }
+    case WM_MOUSELEAVE:
+        if (g_hover) { g_hover = 0; InvalidateRect(h, NULL, FALSE); }
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(NULL, IDC_ARROW)); return TRUE; }
+        break;
+
+    case WM_NCHITTEST: {
+        LRESULT r = DefWindowProcW(h, m, w, l);
+        if (r != HTCLIENT) return r;
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        ScreenToClient(h, &pt);
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (pt.y < S(54) && !PtInRect(&L.btnX, pt)) return HTCAPTION;   // 顶部空白处可以拖窗口
+        return HTCLIENT;
+    }
+
+    case WM_LBUTTONUP: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        int hv = HitTest(pt);
+        if (hv == 3) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
+        if (hv == 2) {
+            if (g_state == ST_NEW) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
+            ShellExecuteW(h, L"open", kPage, NULL, NULL, SW_SHOWNORMAL);
+            return 0;
+        }
+        if (hv == 1) {
+            switch (g_state) {
+            case ST_CHECK:
+                InterlockedExchange(&g_cancel, 1);
+                PostMessageW(h, WM_CLOSE, 0, 0);
+                break;
+            case ST_NEW:      StartDownload(); break;
+            case ST_DOWN:
+                InterlockedExchange(&g_cancel, 1);
+                g_pct = 0;
+                SetState(ST_NEW);
+                break;
+            case ST_FAIL:
+                g_err.clear();
+                StartCheck();
+                break;
+            default:
+                PostMessageW(h, WM_CLOSE, 0, 0);
+                break;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
+        break;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+        DrawUI(h);
+        return 0;
+
     case WM_CLOSE:
         KillTimer(h, 1);
+        KillTimer(h, 3);
+        InterlockedExchange(&g_cancel, 1);
         DestroyWindow(h);
         return 0;
+
     case WM_DESTROY:
+        if (g_brBg) DeleteObject(g_brBg);
         PostQuitMessage(0);
         return 0;
     }
@@ -290,24 +666,39 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int nShow) {
-    (void)prev; (void)cmd; (void)nShow;
+    (void)prev; (void)cmd;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+
+    {
+        typedef BOOL(WINAPI* SetCtxFn)(void*);
+        auto setCtx = (SetCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"),
+                                               "SetProcessDpiAwarenessContext");
+        if (setCtx) setCtx((void*)-4);
+    }
+    HDC scr = GetDC(NULL);
+    if (scr) { g_dpi = GetDeviceCaps(scr, LOGPIXELSX); ReleaseDC(NULL, scr); }
+    if (g_dpi < 96) g_dpi = 96;
+
+    WNDCLASSW wc;
+    ZeroMemory(&wc, sizeof(wc));
     wc.lpfnWndProc = Proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = L"PyEditUpdaterWnd";
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = L"PyEditUpdaterWnd2";
     RegisterClassW(&wc);
 
-    int W = 420, H = 120;
-    int x = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
-    int y = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
-    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"PyEditUpdaterWnd", L"检查更新",
-                             WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, W, H, NULL, NULL, inst, NULL);
+    int W = S(520), H = S(250);
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    int x = (sw - W) / 2, y = (sh - H) / 2 - S(30);
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"PyEditUpdaterWnd2", L"检查更新",
+                             WS_POPUP, x, y, W, H, NULL, NULL, inst, NULL);
     if (!h) return 0;
-    ShowWindow(h, SW_SHOWNORMAL);
+    ShowWindow(h, nShow == SW_SHOWMINIMIZED ? SW_SHOWNORMAL : SW_SHOW);
     UpdateWindow(h);
+    SetForegroundWindow(h);
+
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

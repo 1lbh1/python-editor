@@ -1,0 +1,33 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "version.h"
+#define S2(x) #x
+#define S1(x) S2(x)
+#define VER_NUM_STR S1(VER_MAJOR) "." S1(VER_MINOR) "." S1(VER_PATCH)
+
+1 ICON "pyfile.ico"
+
+1 VERSIONINFO
+FILEVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
+PRODUCTVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "PyEdit"
+      VALUE "FileDescription", "Python 命令行"
+      VALUE "FileVersion", VER_NUM_STR ".0"
+      VALUE "InternalName", "PyEditShell"
+      VALUE "OriginalFilename", "PyEditShell.exe"
+      VALUE "ProductName", "Python 编辑器"
+      VALUE "ProductVersion", VER_NUM_STR ".0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END

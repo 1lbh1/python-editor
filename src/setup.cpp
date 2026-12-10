@@ -62,6 +62,7 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 #define RES_LAUNCH  107
 #define RES_UNINST  108
 #define RES_UPD     110   // 独立更新检测程序 Updater.exe（没有版本号，更新时不动它）
+#define RES_SHELL   111   // 命令行入口 PyEditShell.exe，双击直接进 Python
 #define RES_CORE    109   // 自带核心动态库 pyedit_core.dll   // 独立卸载程序（垃圾桶图标，装的时候释放成 Uninstall.exe）
 #define RES_PYRT    200   // 内置 Python 运行时（runtime.zip，11 MB）
 #define RT_RCDATA_ID 10
@@ -504,12 +505,12 @@ static void WaitProcessGoneByName(const wchar_t* name, int totalMs) {
 
 // 删掉本产品的 4 个文件（重试，防止句柄没释放）
 static void DeleteOurFiles(const std::wstring& dir, int rounds) {
-    const wchar_t* names[7] = {L"PyEditor.exe", L"Updater.exe", L"libstdc++-6.dll",
+    const wchar_t* names[8] = {L"PyEditor.exe", L"Updater.exe", L"libstdc++-6.dll",
                                L"libgcc_s_seh-1.dll", L"Uninstall.exe", L"PyEditLaunch.exe",
-                               L"pyedit_core.dll"};
+                               L"pyedit_core.dll", L"PyEditShell.exe"};
     for (int r = 0; r < rounds; r++) {
         bool allGone = true;
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 8; i++) {
             std::wstring p = dir + L"\\" + names[i];
             if (PathFileExistsW(p.c_str())) {
                 if (!DeleteFileW(p.c_str())) allGone = false;
@@ -878,6 +879,8 @@ static bool DoInstall(const std::wstring& dir) {
     }
     // 引导程序：.py 的“打开方式”指向它
     if (!ExtractResRetry(g_hInst, RES_LAUNCH, dir + L"\\PyEditLaunch.exe")) return false;
+    // 命令行入口：双击就是一个干净的 Python shell，不加载编辑器界面
+    if (!ExtractResRetry(g_hInst, RES_SHELL, dir + L"\\PyEditShell.exe")) return false;
     // 内置 Python 运行时（首次安装解压一份，更新时已存在就跳过）
     if (!ExtractPythonRuntime(dir)) g_pyBad = true;   // 解不出来要告诉用户，别装完才发现“运行”用不了
     SetProgress(g_hProg, 84);
@@ -898,6 +901,8 @@ static bool DoInstall(const std::wstring& dir) {
         CreateDirectoryW(menuDir.c_str(), NULL);
         CreateShortcut(menuDir + L"\\Python 编辑器.lnk", dir + L"\\PyEditor.exe",
                        dir, dir + L"\\PyEditor.exe");
+        CreateShortcut(menuDir + L"\\Python 命令行.lnk", dir + L"\\PyEditShell.exe",
+                       dir, dir + L"\\PyEditShell.exe");
         CreateShortcut(menuDir + L"\\卸载 Python 编辑器.lnk", uninst,
                        dir, uninst);
     }
@@ -929,6 +934,7 @@ static bool DoInstall(const std::wstring& dir) {
         EnsureComponent(g_hInst, RES_EXE,      dir + L"\\PyEditor.exe",  L"PyEditor.exe",  bad);
         EnsureComponent(g_hInst, RES_SETTINGS, dir + L"\\PySettings.exe", L"PySettings.exe", bad);
         EnsureComponent(g_hInst, RES_LIBMGR,    dir + L"\\PyLibMgr.exe",  L"PyLibMgr.exe",  bad);
+        EnsureComponent(g_hInst, RES_SHELL,     dir + L"\\PyEditShell.exe", L"PyEditShell.exe", bad);
         EnsureCoreDll(g_hInst, RES_CORE,       dir + L"\\pyedit_core.dll", bad);
         if (!bad.empty()) g_verBad = bad;   // 只记录，不打断安装：装完再提示，别把用户卡在半路
     }
@@ -1092,10 +1098,10 @@ static bool KeepListHas(const std::wstring& keepLower, const std::wstring& name)
 static void PartialRemoveFiles(const std::wstring& dir, const std::wstring& keepLower) {
     const wchar_t* names[] = {
         L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe", L"PyEditLaunch.exe",
-        L"pyfile.ico", L"Uninstall.exe", L"pyedit_core.dll",
+        L"PyEditShell.exe", L"pyfile.ico", L"Uninstall.exe", L"pyedit_core.dll",
         L"libstdc++-6.dll", L"libgcc_s_seh-1.dll", L"libwinpthread-1.dll"
     };
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 11; i++) {
         std::wstring name = names[i];
         if (KeepListHas(keepLower, name)) continue;
         std::wstring p = dir + L"\\" + name;

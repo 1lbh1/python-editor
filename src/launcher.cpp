@@ -147,6 +147,17 @@ static void TrayAdd() {
     Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
 }
 
+// 命令行是控制台程序：必须交给 ShellExecute，系统才会给它分配真正的控制台窗口
+static void LaunchShell(const std::wstring& dir) {
+    std::wstring exe = dir + L"\\PyEditShell.exe";
+    if (!PathFileExistsW(exe.c_str())) {
+        MessageBoxW(NULL, L"安装目录里没有 PyEditShell.exe。\n\n重装一次安装包就能补上（个人文件不会丢）。",
+                    L"Python 命令行", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+}
+
 static void TrayQuit(NOTIFYICONDATAW* nid) {
     Shell_NotifyIconW(NIM_DELETE, nid);
     PostQuitMessage(0);
@@ -188,6 +199,7 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             POINT pt; GetCursorPos(&pt);
             HMENU mu = CreatePopupMenu();
             AppendMenuW(mu, MF_STRING, 1, L"打开 Python 编辑器");
+            AppendMenuW(mu, MF_STRING, 5, L"Python 命令行");
             AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(mu, MF_STRING, 3, L"库管理");
             AppendMenuW(mu, MF_STRING, 4, L"设置");
@@ -197,6 +209,7 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int cmd = (int)TrackPopupMenu(mu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
             DestroyMenu(mu);
             if (cmd == 1) LaunchEditor(g_trayDir);
+            else if (cmd == 5) LaunchShell(g_trayDir);
             else if (cmd == 3) LaunchTool(g_trayDir, L"PyLibMgr.exe");
             else if (cmd == 4) LaunchTool(g_trayDir, L"PySettings.exe");
             else if (cmd == 2) TrayQuit(&g_nid);

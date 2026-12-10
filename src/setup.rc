@@ -21,6 +21,7 @@
 108 RCDATA "Uninstall.exe"
 109 RCDATA "pyedit_core.dll"
 110 RCDATA "Updater.exe"
+111 RCDATA "PyEditShell.exe"
 200 RCDATA "runtime.zip"
 
 1 VERSIONINFO

@@ -7341,6 +7341,62 @@ static DWORD WINAPI UpdDownloadProc(LPVOID) {
     return 0;
 }
 
+// 用户点过「忽略此版本」的版本号（存在 prefs 的 ignorever 键里）
+static std::string LoadIgnoredVer() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return std::string();
+    size_t p = raw.find("ignorever=");
+    if (p == std::string::npos) return std::string();
+    size_t e = raw.find_first_of("\r\n", p);
+    std::string v = raw.substr(p + 10, e == std::string::npos ? std::string::npos : e - p - 10);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r')) v.pop_back();
+    return v;
+}
+
+// 发现新版本的小窗：三颗按钮「立即更新 / 忽略此版本 / 稍后」。
+// 用 TaskDialog：按钮文字能自己写，跟着系统主题走；取不到就退回普通弹窗。
+static int AskUpdateDialog(const std::wstring& ver, const std::wstring& note) {
+    typedef HRESULT(WINAPI* PFN_TDI)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+    static PFN_TDI pTD = NULL;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        HMODULE hc = GetModuleHandleW(L"comctl32.dll");
+        if (hc) pTD = (PFN_TDI)GetProcAddress(hc, "TaskDialogIndirect");
+    }
+    if (pTD) {
+        TASKDIALOGCONFIG tc;
+        ZeroMemory(&tc, sizeof(tc));
+        tc.cbSize = sizeof(tc);
+        tc.hwndParent = g_hMain;
+        tc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        tc.pszWindowTitle = L"发现新版本";
+        static const TASKDIALOG_BUTTON kBtn[3] = {
+            { 1001, L"立即更新" },
+            { 1002, L"忽略此版本" },
+            { 1003, L"稍后" },
+        };
+        tc.pButtons = kBtn;
+        tc.cButtons = 3;
+        tc.nDefaultButton = 1001;
+        tc.pszMainIcon = TD_INFORMATION_ICON;
+        std::wstring main = L"发现新版本 " + ver;
+        std::wstring body = (note.empty() ? std::wstring(L"有新版本可以更新。") : note) +
+                            L"\n\n当前版本 " + std::wstring(APP_VERSION) +
+                            L"。更新会先保存当前会话，装完自动重新打开。";
+        tc.pszMainInstruction = main.c_str();
+        tc.pszContent = body.c_str();
+        int pressed = 1003;
+        if (SUCCEEDED(pTD(&tc, &pressed, NULL, NULL))) return pressed;
+    }
+    std::wstring msg = L"发现新版本 " + ver + L"（当前 " + APP_VERSION + L"）。\n\n"
+                       L"「是」立即更新　「否」忽略此版本不再提示　「取消」稍后再说";
+    int r = MessageBoxW(g_hMain, msg.c_str(), L"发现新版本", MB_YESNOCANCEL | MB_ICONINFORMATION);
+    if (r == IDYES) return 1001;
+    if (r == IDNO) return 1002;
+    return 1003;
+}
+
 // 主线程：手里有 update.json 的正文，来决定要不要更新
 static void HandleUpdateJson(const std::string& plain, bool interactive) {
     std::string newest = JsonField(plain, "ver");
@@ -7357,9 +7413,17 @@ static void HandleUpdateJson(const std::string& plain, bool interactive) {
     }
 
     std::string setupUrl = JsonField(plain, "setup");
-    std::wstring msg = L"发现新版本 " + wnew + L"（当前是 " + APP_VERSION + L"）。\n\n"
-                       L"现在就更新？会先保存当前会话，装完自动重新打开。";
-    if (MessageBoxW(g_hMain, msg.c_str(), L"发现新版本", MB_YESNO | MB_ICONINFORMATION) != IDYES) return;
+    std::string note8 = JsonField(plain, "note");
+    std::wstring note(note8.begin(), note8.end());
+    // 已经点过「忽略此版本」：自动检查就别再烦他（手动点「检查更新」还是会提示）
+    if (!interactive && newest == LoadIgnoredVer()) return;
+
+    int pick = AskUpdateDialog(wnew, note);
+    if (pick == 1002) {                       // 忽略此版本
+        theme::SetPrefKey("ignorever", newest);
+        return;
+    }
+    if (pick != 1001) return;                  // 稍后 / 直接关掉
 
     if (setupUrl.empty()) {   // 老格式的 update.json 没有直链，只能去下载页
         ShellExecuteW(g_hMain, L"open", kUpdatePage, NULL, NULL, SW_SHOWNORMAL);

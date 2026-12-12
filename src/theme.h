@@ -152,10 +152,32 @@ inline std::wstring AccentNameW() {
     std::string n = AccentName();
     return std::wstring(n.begin(), n.end());
 }
-// 把强调色/圆角两个键追加到 prefs 全文（各组件写 prefs 时调用，避免被覆盖丢失）
+// 读一个键的当前值（没有就返回空）
+inline std::string GetPrefKey(const char* key) {
+    std::string raw;
+    if (!ReadAllW(PrefsPathW(), raw)) return std::string();
+    std::string k = std::string(key) + "=";
+    size_t pos = 0;
+    std::string found;
+    while (pos < raw.size()) {
+        size_t e = raw.find('\n', pos);
+        std::string line = raw.substr(pos, (e == std::string::npos ? raw.size() : e) - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind(k, 0) == 0) found = line.substr(k.size());   // 同名键以最后一行为准
+        if (e == std::string::npos) break;
+        pos = e + 1;
+    }
+    return found;
+}
+
+// 把强调色/圆角/已忽略版本这几个键追加到 prefs 全文（各组件写 prefs 时调用，避免被覆盖丢失）
 inline void AppendExtraKeys(std::wstring& s) {
     s += L"accent=" + AccentNameW() + L"\r\n";
     s += std::wstring(L"corner=") + (LoadRound() ? L"round" : L"flat") + L"\r\n";
+    // ignorever（用户点过「忽略此版本」）以前没人带，主程序一存设置就被冲掉了，
+    // 结果每次启动又弹一遍同样的更新提示
+    std::string ig = GetPrefKey("ignorever");
+    if (!ig.empty()) s += L"ignorever=" + std::wstring(ig.begin(), ig.end()) + L"\r\n";
 }
 // 只改一个键，保留其它所有行
 inline bool SetPrefKey(const char* key, const std::string& val) {

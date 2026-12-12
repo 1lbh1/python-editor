@@ -85,7 +85,10 @@ static void ApplyThemeColors() {
 #define ID_BTN_CMPTGL   1117   // 代码补全 开/关
 #define ID_BTN_AUTORUN  1118   // 开机自启（托盘小启动器）
 #define ID_BTN_UPDATE   1119   // 检查更新：拉起 Updater.exe，由它判断有没有新版
+#define ID_BTN_FEEDBACK 1120   // 反馈：写内容 → 打开 GitHub 反馈页（内容同时存进仓库 反馈.txt）
 #define ID_BTN_GHOST    1199   // 隐藏按钮：2×2 像素，和背景同色，几乎点不到
+#define ID_FB_SEND      1201   // 反馈窗口：发送
+#define ID_FB_CANCEL    1202   // 反馈窗口：取消
 
 #define BTN_FIRST 1101
 #define BTN_LAST  1107
@@ -95,7 +98,7 @@ static void ApplyThemeColors() {
 static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_info = NULL, g_title = NULL;
 static HWND g_btnGhost = NULL;
-static HWND g_btns[16] = {0};
+static HWND g_btns[17] = {0};
 static HWND g_sec[4] = {0};        // 分组小标题：Python / 外观 / 行为 / 更新
 static HWND g_hovBtn = NULL;       // 鼠标现在停在哪颗按钮上（自己画悬停色）
 
@@ -721,6 +724,128 @@ static void ReloadThemeIfChanged() {
     RepaintAll();
 }
 
+// ---------------- 反馈窗 ----------------
+// 写内容 → 本地留一份 %LOCALAPPDATA%\PyEditor\feedback.txt → 打开 GitHub 提交页
+// （客户端不内置任何写权限 token，编译进 exe 等于公开，所以走 issue 页 + 仓库侧汇总）
+static HWND g_hFb = NULL, g_hFbEdit = NULL, g_hFbSend = NULL, g_hFbCancel = NULL;
+static bool g_fbClassDone = false;
+
+static std::wstring FeedbackPath() {
+    wchar_t p[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", p, MAX_PATH * 2);
+    return std::wstring(p) + L"\\PyEditor\\feedback.txt";
+}
+
+static std::wstring UrlEnc(const std::string& s) {
+    static const char* hx = "0123456789ABCDEF";
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') o += (wchar_t)c;
+        else { o += L'%'; o += (wchar_t)hx[c >> 4]; o += (wchar_t)hx[c & 15]; }
+    }
+    return o;
+}
+
+static void SubmitFeedback(HWND h) {
+    int n = GetWindowTextLengthW(g_hFbEdit);
+    if (n <= 0) { MessageBoxW(h, L"先写点内容再发。", L"反馈", MB_ICONINFORMATION); return; }
+    std::wstring w((size_t)n + 1, L'\0');
+    GetWindowTextW(g_hFbEdit, &w[0], n + 1);
+    w.resize((size_t)n);
+    std::string u8 = WideToUtf8(w);
+
+    // 本地留底：网络挂了内容也不至于白写
+    std::wstring path = FeedbackPath();
+    std::wstring dir = path.substr(0, path.rfind(L'\\'));
+    CreateDirectoryW(dir.c_str(), NULL);
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        char head[96];
+        sprintf_s(head, "[%04d-%02d-%02d %02d:%02d] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+        DWORD wr = 0;
+        WriteFile(f, head, (DWORD)strlen(head), &wr, NULL);
+        WriteFile(f, u8.data(), (DWORD)u8.size(), &wr, NULL);
+        WriteFile(f, "\r\n", 2, &wr, NULL);
+        CloseHandle(f);
+    }
+
+    // GitHub 提交页：正文太长就截断，URL 有长度上限
+    std::string body = u8.size() > 1200 ? u8.substr(0, 1200) + "\n(后面太长，已截断，完整内容见本机 feedback.txt)" : u8;
+    std::wstring url = L"https://github.com/1lbh1/python-editor/issues/new?title=feedback&body=" + UrlEnc(body);
+    ShellExecuteW(h, L"open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    MessageBoxW(h, L"内容已存到本机 feedback.txt。\n\n浏览器里会打开提交页，点「Submit new issue」就发出去了。",
+                L"反馈", MB_ICONINFORMATION);
+    DestroyWindow(h);
+}
+
+static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_CREATE: {
+        g_hFbEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            0, 0, 10, 10, h, (HMENU)1301, NULL, NULL);
+        g_hFbSend = CreateWindowW(L"BUTTON", L"发送", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                  0, 0, 10, 10, h, (HMENU)ID_FB_SEND, NULL, NULL);
+        g_hFbCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                    0, 0, 10, 10, h, (HMENU)ID_FB_CANCEL, NULL, NULL);
+        if (g_fontUI) {
+            SendMessageW(g_hFbEdit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFbSend, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFbCancel, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        }
+        SetFocus(g_hFbEdit);
+        return 0;
+    }
+    case WM_SIZE: {
+        int W = LOWORD(lp), H = HIWORD(lp), pad = 14, bh = 34, bw = 96;
+        if (g_hFbEdit) MoveWindow(g_hFbEdit, pad, pad, W - pad * 2, H - pad * 2 - bh - 12, TRUE);
+        if (g_hFbSend) MoveWindow(g_hFbSend, W - pad - bw, H - pad - bh, bw, bh, TRUE);
+        if (g_hFbCancel) MoveWindow(g_hFbCancel, W - pad - bw * 2 - 10, H - pad - bh, bw, bh, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_FB_SEND) { SubmitFeedback(h); return 0; }
+        if (LOWORD(wp) == ID_FB_CANCEL || LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
+        break;
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_PANEL);
+        static HBRUSH b = NULL;
+        if (!b) b = CreateSolidBrush(C_PANEL);
+        return (LRESULT)b;
+    }
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: g_hFb = NULL; g_hFbEdit = NULL; return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void OpenFeedback(HWND owner) {
+    if (g_hFb && IsWindow(g_hFb)) { SetForegroundWindow(g_hFb); return; }
+    if (!g_fbClassDone) {
+        WNDCLASSW c; ZeroMemory(&c, sizeof(c));
+        c.lpfnWndProc = FbProc;
+        c.hInstance = GetModuleHandleW(NULL);
+        c.hCursor = LoadCursor(NULL, IDC_ARROW);
+        c.hbrBackground = g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1);
+        c.lpszClassName = L"PyFbWnd";
+        RegisterClassW(&c);
+        g_fbClassDone = true;
+    }
+    g_hFb = CreateWindowExW(0, L"PyFbWnd", L"反馈",
+                            WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
+                            560, 460, owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_hFb) return;
+    theme::ApplyDarkTitle(g_hFb, !theme::EffectiveLight(theme::LoadMode()));
+    ShowWindow(g_hFb, SW_SHOW);
+    UpdateWindow(g_hFb);
+}
+
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -738,7 +863,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                  0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
         SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
-        struct { const wchar_t* text; int id; } defs[16] = {
+        struct { const wchar_t* text; int id; } defs[17] = {
             { L"重新检测 Python", ID_BTN_DET },
             { L"安装 / 重装 Python", ID_BTN_PY },
             { L"打开程序目录", ID_BTN_APP },
@@ -755,8 +880,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"代码补全：开", ID_BTN_CMPTGL },
             { L"开机自启：关", ID_BTN_AUTORUN },
             { L"检查更新", ID_BTN_UPDATE },
+            { L"反馈", ID_BTN_FEEDBACK },
         };
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 17; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -771,7 +897,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             }
         }
-        for (int i = 0; i < 16; i++)
+        for (int i = 0; i < 17; i++)
             SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
         // 分组标题是普通 STATIC，主题换了不会自己变；也挂同一个子类拿焦点/悬停刷新
         for (int i = 0; i < 4; i++)
@@ -855,6 +981,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         // —— 更新
         MoveWindow(g_sec[3], pad, y, fullW, 16, TRUE); y += 18;
         MoveWindow(g_btns[15], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[16], pad + halfW + gap, y, halfW, rowH, TRUE);
 
         if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
         (void)H;
@@ -906,6 +1033,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
         }
+        case ID_BTN_FEEDBACK: OpenFeedback(hWnd); break;
         case ID_BTN_APP: OpenPath(AppDirPath()); break;
         case ID_BTN_LOG: {
             SHCreateDirectoryExW(NULL, LogDirPath().c_str(), NULL);
@@ -1054,11 +1182,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     g_main = CreateWindowExW(0, L"PySettingsWnd", (L"设置 — Python 编辑器 " + std::wstring(APP_VER_TEXT)).c_str(),
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT,
-                             620, 760, NULL, NULL, hInstance, NULL);
+                             620, 830, NULL, NULL, hInstance, NULL);
     if (!g_main) return 0;
     // CW_USEDEFAULT 会让部分系统忽略给定尺寸，装完再明确摆一次位置和大小
     {
-        SetWindowPos(g_main, NULL, 0, 0, 620, 760, SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(g_main, NULL, 0, 0, 620, 830, SWP_NOMOVE | SWP_NOZORDER);
         RECT wr;
         GetWindowRect(g_main, &wr);
         int ww = wr.right - wr.left, wh = wr.bottom - wr.top;

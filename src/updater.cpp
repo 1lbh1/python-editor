@@ -691,8 +691,53 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// /silent：只检查，不建窗口。结果写到 %LOCALAPPDATA%\PyEditor\update.state，
+// 主程序读这个文件就知道有没有新版。
+// 退出码：0 = 有新版，1 = 已是最新，2 = 检查失败（没网/三个源都挂了）。
+static int RunSilentCheck() {
+    std::string best, bestVer;
+    std::string cur = InstalledVer(SelfDir());
+    for (int i = 0; i < 3; i++) {
+        std::string js;
+        if (!GetText(kJ[i], js)) continue;
+        std::string v = Field(js, "ver");
+        if (v.empty()) continue;
+        if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
+        if (!cur.empty() && CmpVer(v, cur) > 0) break;   // 已经比本机高了，不用再问后面的源
+    }
+
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring dir = std::wstring(lad) + L"\\PyEditor";
+    CreateDirectoryW(dir.c_str(), NULL);
+    std::wstring path = dir + L"\\update.state";
+
+    int code = 2;
+    std::string out;
+    if (!best.empty()) {
+        code = (CmpVer(bestVer, cur) > 0) ? 0 : 1;
+        out = best;                                     // ver / setup / note 原样带过去
+        if (!out.empty() && out.back() != '\n') out += "\r\n";
+    }
+    out += "cur=" + cur + "\r\n";
+    out += "checked=1\r\n";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(f, out.data(), (DWORD)out.size(), &wr, NULL);
+        CloseHandle(f);
+    }
+    return code;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int nShow) {
     (void)prev; (void)cmd;
+    // Updater.exe /silent —— 静默检查，检查完直接退，不弹任何窗口
+    {
+        std::wstring cl = GetCommandLineW();
+        if (cl.find(L"/silent") != std::wstring::npos) return RunSilentCheck();
+    }
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
 

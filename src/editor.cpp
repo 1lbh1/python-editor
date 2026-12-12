@@ -230,6 +230,9 @@ static void ApplyThemeColors() {
 #define IDM_TIDYVARS   3025
 #define IDM_ENCTOGGLE  3026
 #define IDM_CHECKUPDATE 3027
+#define IDM_FIND       3028
+#define IDM_REPLACE    3029
+#define IDM_GOTO       3030
 #define WM_APP_TAB     (WM_APP + 12)
 #define WM_APP_HILITE  (WM_APP + 13)
 #define WM_APP_CLEANMOD (WM_APP + 14)
@@ -3683,6 +3686,10 @@ static const MEntry kEditItems[] = {
     { L"粘贴",     IDM_PASTE,     false },
     { L"全选",     IDM_SELECTALL, false },
     { L"",         0,             true  },
+    { L"查找…\tCtrl+F",   IDM_FIND,    false },
+    { L"替换…\tCtrl+H",   IDM_REPLACE, false },
+    { L"转到行…\tCtrl+G", IDM_GOTO,    false },
+    { L"",         0,             true  },
     { L"放大字号", IDM_FONT_BIG,  false },
     { L"缩小字号", IDM_FONT_SMALL,false },
 };
@@ -4388,11 +4395,33 @@ static void GutterFollowScroll(HWND hEdit, bool force) {
     if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
 }
 
+static void RefreshEditorFont();
+static void FndOpen(bool replace);
+static bool FndStep(bool forward);
+static void GotoOpen();
+
 static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // 代码补全：Ctrl+空格 展开/收起，ESC 收起（键盘触发也必须手动挑一行才会插入）
     if (msg == WM_CHAR && g_cmpSkipSpace) {
         g_cmpSkipSpace = false;
         if (wParam == L' ') return 0;   // TranslateMessage 已经排好一个空格，这里拦掉
+    }
+    // Ctrl+滚轮：编辑区直接缩放字号（跟设置里那句「字号」是同一个值）
+    if (msg == WM_MOUSEWHEEL && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        int d = (short)HIWORD(wParam);
+        int old = g_fontPt;
+        if (d > 0 && g_fontPt < 32) g_fontPt += 1;
+        else if (d < 0 && g_fontPt > 6) g_fontPt -= 1;
+        if (g_fontPt != old) {
+            RefreshEditorFont();
+            Highlight();
+            UpdateStatus();
+            // 连着滚的时候别每格都写盘
+            static DWORD lastSave = 0;
+            DWORD now = GetTickCount();
+            if (now - lastSave > 400) { lastSave = now; SavePrefs(); }
+        }
+        return 0;
     }
     if (msg == WM_KEYDOWN) {
         // 补全面板开着时按 F5：先收起面板，再让 F5 正常去跑程序
@@ -4409,6 +4438,13 @@ static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             SetFocus(g_hEdit);
             return 0;
         }
+        // 查找 / 替换 / 转到行 / 上下一个
+        if (GetKeyState(VK_CONTROL) & 0x8000) {
+            if (wParam == 'F') { FndOpen(false); return 0; }
+            if (wParam == 'H') { FndOpen(true);  return 0; }
+            if (wParam == 'G') { GotoOpen();     return 0; }
+        }
+        if (wParam == VK_F3) { FndStep(!(GetKeyState(VK_SHIFT) & 0x8000)); return 0; }
         if (g_cmpOpen) {
             // Tab 在面板开着时用来往下挑，不再当缩进用（要缩进先 Esc 收面板）
             if (wParam == VK_TAB && g_cmpCount > 0) {
@@ -4433,6 +4469,8 @@ static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         AppendMenuW(m, MF_STRING, 4, L"删除\tDel");
         AppendMenuW(m, MF_SEPARATOR, 0, NULL);
         AppendMenuW(m, MF_STRING, 5, L"全选\tCtrl+A");
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(m, MF_STRING, 6, L"查找…\tCtrl+F");
         POINT pt; GetCursorPos(&pt);
         SetForegroundWindow(g_hMain);
         int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hMain, NULL);
@@ -4442,6 +4480,7 @@ static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         else if (cmd == 3) SendMessageW(hWnd, WM_PASTE, 0, 0);
         else if (cmd == 4) SendMessageW(hWnd, WM_CLEAR, 0, 0);
         else if (cmd == 5) SendMessageW(hWnd, EM_SETSEL, 0, -1);
+        if (cmd == 6) FndOpen(false);
         PostMessageW(g_hMain, WM_NULL, 0, 0);
         return 0;
     }
@@ -5092,6 +5131,9 @@ static void HandleCommand(int id) {
     case IDM_COPY: SendMessageW(g_hEdit, WM_COPY, 0, 0); SetFocus(g_hEdit); break;
     case IDM_PASTE: SendMessageW(g_hEdit, WM_PASTE, 0, 0); SetFocus(g_hEdit); break;
     case IDM_SELECTALL: SendMessageW(g_hEdit, EM_SETSEL, 0, -1); SetFocus(g_hEdit); break;
+    case IDM_FIND:    FndOpen(false); break;
+    case IDM_REPLACE: FndOpen(true);  break;
+    case IDM_GOTO:    GotoOpen();     break;
     case IDM_FONT_BIG:
         if (g_fontPt < 32) { g_fontPt += 1; RefreshEditorFont(); Highlight(); UpdateStatus(); SavePrefs(); }
         break;
@@ -5168,6 +5210,407 @@ static void HandlePageCommand(int id) {
     }
 }
 
+// ---------------- 查找 / 替换 / 转到行 ----------------
+// Ctrl+F 查找、Ctrl+H 替换、F3 下一个、Shift+F3 上一个、Ctrl+G 跳到指定行。
+// 浮层跟着主题走，按钮自绘，深色主题下不会突然白一块。
+#define FIND_EDIT  1301
+#define FIND_REP   1302
+#define FIND_CASE  1303
+#define FIND_NEXT  1304
+#define FIND_PREV  1305
+#define FIND_ONE   1306
+#define FIND_ALL   1307
+#define GOTO_EDIT  1308
+#define GOTO_OK    1309
+#define GOTO_CANC  1310
+
+static HWND g_hFnd = NULL, g_hFndEdit = NULL, g_hFndRep = NULL, g_hFndCase = NULL;
+static HWND g_hGoto = NULL, g_hGotoEdit = NULL;
+static bool g_fndRepMode = false, g_fndClassDone = false, g_gotoClassDone = false;
+
+static void FndDrawButton(const DRAWITEMSTRUCT* dis) {
+    RECT r = dis->rcItem;
+    bool down = (dis->itemState & ODS_SELECTED) != 0;
+    HBRUSH b = CreateSolidBrush(down ? C_ACCENT : C_PANEL_HI);
+    FillRect(dis->hDC, &r, b);
+    DeleteObject(b);
+    HPEN pen = CreatePen(PS_SOLID, 1, down ? C_ACCENT : C_BORDER);
+    HGDIOBJ op = SelectObject(dis->hDC, pen);
+    HGDIOBJ ob = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+    Rectangle(dis->hDC, r.left, r.top, r.right, r.bottom);
+    SelectObject(dis->hDC, op);
+    SelectObject(dis->hDC, ob);
+    DeleteObject(pen);
+    wchar_t t[64] = L"";
+    GetWindowTextW(dis->hwndItem, t, 64);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, down ? RGB(255, 255, 255) : C_TEXT);
+    HGDIOBJ of = SelectObject(dis->hDC, g_fontUI ? g_fontUI : GetStockObject(DEFAULT_GUI_FONT));
+    DrawTextW(dis->hDC, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dis->hDC, of);
+}
+
+static bool FndQuery(wchar_t* q, int cap, bool* cs) {
+    if (!g_hFndEdit) return false;
+    GetWindowTextW(g_hFndEdit, q, cap);
+    if (!q[0]) return false;
+    *cs = g_hFndCase && SendMessageW(g_hFndCase, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    return true;
+}
+
+// forward=true 往下找，false 往上找；到顶/到底绕回另一头再找一次
+static bool FndStep(bool forward) {
+    if (!g_hEdit) return false;
+    wchar_t q[512] = L"";
+    bool cs = false;
+    if (!FndQuery(q, 512, &cs)) return false;
+
+    CHARRANGE sel = { 0, 0 };
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&sel);
+    FINDTEXTEXW ft;
+    DWORD fl = (cs ? FR_MATCHCASE : 0) | (forward ? FR_DOWN : 0);
+
+    for (int pass = 0; pass < 2; pass++) {
+        ZeroMemory(&ft, sizeof(ft));
+        ft.lpstrText = q;
+        if (forward) {
+            ft.chrg.cpMin = (pass == 0) ? sel.cpMax : 0;
+            ft.chrg.cpMax = (pass == 0) ? -1 : sel.cpMax;
+        } else {
+            ft.chrg.cpMin = (pass == 0) ? 0 : sel.cpMin;
+            ft.chrg.cpMax = (pass == 0) ? sel.cpMin : -1;
+        }
+        if (SendMessageW(g_hEdit, EM_FINDTEXTEXW, (WPARAM)fl, (LPARAM)&ft) >= 0) {
+            SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&ft.chrgText);
+            SendMessageW(g_hEdit, EM_SCROLLCARET, 0, 0);
+            SetFocus(g_hEdit);
+            return true;
+        }
+    }
+    MessageBeep(MB_ICONASTERISK);
+    return false;
+}
+
+static bool FndReplaceOne() {
+    if (!g_hEdit || !g_hFndEdit) return false;
+    wchar_t q[512] = L"", rp[512] = L"";
+    bool cs = false;
+    if (!FndQuery(q, 512, &cs)) return false;
+    GetWindowTextW(g_hFndRep, rp, 512);
+
+    // 当前选区正好就是查找词，直接换掉；否则先跳到下一个
+    CHARRANGE sel = { 0, 0 };
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&sel);
+    bool hit = false;
+    if (sel.cpMax > sel.cpMin) {
+        wchar_t cur[1024] = L"";
+        SendMessageW(g_hEdit, EM_GETSELTEXT, 0, (LPARAM)cur);
+        hit = (cs ? wcscmp(cur, q) == 0 : _wcsicmp(cur, q) == 0);
+    }
+    if (!hit) return FndStep(true);
+    SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)rp);
+    FndStep(true);
+    return true;
+}
+
+static int FndReplaceAll() {
+    if (!g_hEdit || !g_hFndEdit) return 0;
+    wchar_t q[512] = L"", rp[512] = L"";
+    bool cs = false;
+    if (!FndQuery(q, 512, &cs)) return 0;
+    GetWindowTextW(g_hFndRep, rp, 512);
+
+    CHARRANGE st = { 0, 0 };
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&st);
+    int cnt = 0;
+    while (cnt < 20000) {                 // 防「替换词里又包含查找词」转不出来
+        if (!FndStep(true)) break;
+        SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)rp);
+        cnt++;
+        if (!rp[0] && !q[0]) break;
+    }
+    return cnt;
+}
+
+static void FndLayout(HWND h) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int pad = S(12), eh = S(28), bh = S(30);
+    int W = rc.right, H = rc.bottom;
+    MoveWindow(g_hFndEdit, pad, pad, W - pad * 2, eh, TRUE);
+    int y = pad + eh + S(10);
+    if (g_fndRepMode && g_hFndRep) {
+        MoveWindow(g_hFndRep, pad, y, W - pad * 2, eh, TRUE);
+        y += eh + S(10);
+    }
+    if (g_hFndCase) MoveWindow(g_hFndCase, pad, y, S(150), S(22), TRUE);
+
+    int by = H - pad - bh, x = W - pad;
+    HWND hAll = GetDlgItem(h, FIND_ALL), hOne = GetDlgItem(h, FIND_ONE);
+    HWND hNext = GetDlgItem(h, FIND_NEXT), hPrev = GetDlgItem(h, FIND_PREV);
+    if (g_fndRepMode) {
+        if (hAll)  { x -= S(104); MoveWindow(hAll, x, by, S(104), bh, TRUE); ShowWindow(hAll, SW_SHOW); }
+        if (hOne)  { x -= S(88);  MoveWindow(hOne, x, by, S(88), bh, TRUE);  ShowWindow(hOne, SW_SHOW); }
+        if (hNext) ShowWindow(hNext, SW_HIDE);
+        if (hPrev) ShowWindow(hPrev, SW_HIDE);
+    } else {
+        if (hNext) { x -= S(88); MoveWindow(hNext, x, by, S(88), bh, TRUE); ShowWindow(hNext, SW_SHOW); }
+        if (hPrev) { x -= S(88); MoveWindow(hPrev, x, by, S(88), bh, TRUE); ShowWindow(hPrev, SW_SHOW); }
+        if (hOne)  ShowWindow(hOne, SW_HIDE);
+        if (hAll)  ShowWindow(hAll, SW_HIDE);
+    }
+}
+
+static LRESULT CALLBACK FndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_CREATE: {
+        g_hFndEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                     0, 0, 10, 10, h, (HMENU)FIND_EDIT, NULL, NULL);
+        g_hFndRep = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | (g_fndRepMode ? WS_VISIBLE : 0) | ES_AUTOHSCROLL,
+                                    0, 0, 10, 10, h, (HMENU)FIND_REP, NULL, NULL);
+        g_hFndCase = CreateWindowExW(0, L"BUTTON", L"区分大小写",
+                                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                     0, 0, 10, 10, h, (HMENU)FIND_CASE, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", L"下一个", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 10, 10, h, (HMENU)FIND_NEXT, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", L"上一个", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 10, 10, h, (HMENU)FIND_PREV, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", L"替换", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 10, 10, h, (HMENU)FIND_ONE, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", L"全部替换", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 10, 10, h, (HMENU)FIND_ALL, NULL, NULL);
+        if (g_fontUI) {
+            SendMessageW(g_hFndEdit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFndRep, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFndCase, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        }
+        FndLayout(h);
+        SetFocus(g_hFndEdit);
+        return 0;
+    }
+    case WM_SIZE:
+        FndLayout(h);
+        return 0;
+    case WM_DRAWITEM:
+        FndDrawButton((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_EDIT_BG);
+        static HBRUSH be = NULL;
+        if (!be) be = CreateSolidBrush(C_EDIT_BG);
+        return (LRESULT)be;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_PANEL);
+        static HBRUSH bp = NULL;
+        if (!bp) bp = CreateSolidBrush(C_PANEL);
+        return (LRESULT)bp;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HBRUSH b = CreateSolidBrush(C_PANEL);
+        FillRect(dc, &rc, b);
+        DeleteObject(b);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == FIND_NEXT) { FndStep(true); return 0; }
+        if (id == FIND_PREV) { FndStep(false); return 0; }
+        if (id == FIND_ONE) { FndReplaceOne(); return 0; }
+        if (id == FIND_ALL) {
+            int n = FndReplaceAll();
+            wchar_t msg[128];
+            swprintf_s(msg, L"一共替换了 %d 处。", n);
+            MessageBoxW(h, msg, L"全部替换", MB_ICONINFORMATION);
+            return 0;
+        }
+        if (id == FIND_EDIT && HIWORD(wp) == EN_CHANGE) return 0;
+        break;
+    }
+    case WM_CLOSE:
+        ShowWindow(h, SW_HIDE);
+        if (g_hEdit) SetFocus(g_hEdit);
+        return 0;
+    case WM_DESTROY:
+        g_hFnd = NULL;
+        g_hFndEdit = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void FndOpen(bool replace) {
+    g_fndRepMode = replace;
+    if (g_hFnd && IsWindow(g_hFnd)) {
+        if (g_fndRepMode && g_hFndRep) ShowWindow(g_hFndRep, SW_SHOW);
+        LayoutAll();
+        ShowWindow(g_hFnd, SW_SHOW);
+        FndLayout(g_hFnd);
+        SetForegroundWindow(g_hFnd);
+        SetFocus(g_hFndEdit);
+        if (g_hEdit) {
+            CHARRANGE sel = { 0, 0 };
+            SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&sel);
+            if (sel.cpMax > sel.cpMin) {
+                wchar_t cur[256] = L"";
+                SendMessageW(g_hEdit, EM_GETSELTEXT, 0, (LPARAM)cur);
+                if (cur[0] && wcslen(cur) < 200) SetWindowTextW(g_hFndEdit, cur);
+            }
+        }
+        return;
+    }
+    if (!g_fndClassDone) {
+        WNDCLASSW c;
+        ZeroMemory(&c, sizeof(c));
+        c.lpfnWndProc = FndProc;
+        c.hInstance = GetModuleHandleW(NULL);
+        c.hCursor = LoadCursor(NULL, IDC_ARROW);
+        c.lpszClassName = L"PyFndWnd";
+        RegisterClassW(&c);
+        g_fndClassDone = true;
+    }
+    int hgt = replace ? S(178) : S(132);
+    g_hFnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"PyFndWnd", replace ? L"替换" : L"查找",
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(470), hgt,
+                             g_hMain, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_hFnd) return;
+    // 摆在主窗口右上角，别挡住代码开头
+    RECT mr;
+    GetWindowRect(g_hMain, &mr);
+    SetWindowPos(g_hFnd, HWND_TOP, mr.right - S(500), mr.top + S(90), 0, 0,
+                 SWP_NOSIZE | SWP_SHOWWINDOW);
+    theme::ApplyDarkTitle(g_hFnd, !theme::EffectiveLight(theme::LoadMode()));
+    if (g_hEdit) {
+        CHARRANGE sel = { 0, 0 };
+        SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&sel);
+        if (sel.cpMax > sel.cpMin) {
+            wchar_t cur[256] = L"";
+            SendMessageW(g_hEdit, EM_GETSELTEXT, 0, (LPARAM)cur);
+            if (cur[0] && wcslen(cur) < 200) SetWindowTextW(g_hFndEdit, cur);
+        }
+    }
+    SetFocus(g_hFndEdit);
+}
+
+static void GotoDo() {
+    if (!g_hGotoEdit || !g_hEdit) return;
+    wchar_t t[32] = L"";
+    GetWindowTextW(g_hGotoEdit, t, 32);
+    int line = _wtoi(t);
+    int total = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
+    if (line < 1) line = 1;
+    if (line > total) line = total;
+    int pos = (int)SendMessageW(g_hEdit, EM_LINEINDEX, line - 1, 0);
+    if (pos < 0) pos = 0;
+    CHARRANGE cr = { pos, pos };
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&cr);
+    SendMessageW(g_hEdit, EM_SCROLLCARET, 0, 0);
+    if (g_hGoto) ShowWindow(g_hGoto, SW_HIDE);
+    SetFocus(g_hEdit);
+}
+
+static LRESULT CALLBACK GotoProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_CREATE:
+        g_hGotoEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_NUMBER,
+                                      0, 0, 10, 10, h, (HMENU)GOTO_EDIT, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", L"跳到", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 10, 10, h, (HMENU)GOTO_OK, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 10, 10, h, (HMENU)GOTO_CANC, NULL, NULL);
+        if (g_fontUI) SendMessageW(g_hGotoEdit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SetFocus(g_hGotoEdit);
+        return 0;
+    case WM_SIZE: {
+        int W = LOWORD(lp), H = HIWORD(lp), pad = S(12), bh = S(30);
+        MoveWindow(g_hGotoEdit, pad, pad, W - pad * 2, S(28), TRUE);
+        MoveWindow(GetDlgItem(h, GOTO_OK), pad, H - pad - bh, (W - pad * 3) / 2, bh, TRUE);
+        MoveWindow(GetDlgItem(h, GOTO_CANC), pad * 2 + (W - pad * 3) / 2, H - pad - bh,
+                   (W - pad * 3) / 2, bh, TRUE);
+        return 0;
+    }
+    case WM_DRAWITEM:
+        FndDrawButton((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HBRUSH b = CreateSolidBrush(C_PANEL);
+        FillRect(dc, &rc, b);
+        DeleteObject(b);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_EDIT_BG);
+        static HBRUSH be = NULL;
+        if (!be) be = CreateSolidBrush(C_EDIT_BG);
+        return (LRESULT)be;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == GOTO_OK) { GotoDo(); return 0; }
+        if (LOWORD(wp) == GOTO_CANC || LOWORD(wp) == IDCANCEL) { ShowWindow(h, SW_HIDE); SetFocus(g_hEdit); return 0; }
+        break;
+    case WM_CLOSE:
+        ShowWindow(h, SW_HIDE);
+        if (g_hEdit) SetFocus(g_hEdit);
+        return 0;
+    case WM_DESTROY:
+        g_hGoto = NULL;
+        g_hGotoEdit = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void GotoOpen() {
+    if (g_hGoto && IsWindow(g_hGoto)) { ShowWindow(g_hGoto, SW_SHOW); SetForegroundWindow(g_hGoto); SetFocus(g_hGotoEdit); return; }
+    if (!g_gotoClassDone) {
+        WNDCLASSW c;
+        ZeroMemory(&c, sizeof(c));
+        c.lpfnWndProc = GotoProc;
+        c.hInstance = GetModuleHandleW(NULL);
+        c.hCursor = LoadCursor(NULL, IDC_ARROW);
+        c.lpszClassName = L"PyGotoWnd";
+        RegisterClassW(&c);
+        g_gotoClassDone = true;
+    }
+    g_hGoto = CreateWindowExW(WS_EX_TOOLWINDOW, L"PyGotoWnd", L"转到行",
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(300), S(130),
+                              g_hMain, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_hGoto) return;
+    RECT mr;
+    GetWindowRect(g_hMain, &mr);
+    SetWindowPos(g_hGoto, HWND_TOP, mr.right - S(330), mr.top + S(90), 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+    theme::ApplyDarkTitle(g_hGoto, !theme::EffectiveLight(theme::LoadMode()));
+    if (g_hEdit) {
+        int line = (int)SendMessageW(g_hEdit, EM_LINEFROMCHAR, -1, 0) + 1;
+        wchar_t t[16];
+        swprintf_s(t, L"%d", line);
+        SetWindowTextW(g_hGotoEdit, t);
+        SendMessageW(g_hGotoEdit, EM_SETSEL, 0, -1);
+    }
+    SetFocus(g_hGotoEdit);
+}
 static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_ERASEBKGND:

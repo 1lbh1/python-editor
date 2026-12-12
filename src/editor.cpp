@@ -819,23 +819,21 @@ static bool IsWine() {
 static void OutScrollToBottom() {
     if (!g_hOut) return;
     InterlockedExchange(&g_outSelfScroll, 1);
-    // 只按“差多少行”滚：EM_LINESCROLL 是控件内部处理，不会回调 WM_VSCROLL 造成重入。
-    // 之前那套 WM_VSCROLL/EM_SCROLL 叠着发，会把消息循环卡死（界面直接不刷新）
-    // 让 RichEdit 自己把插入符（始终在末尾）滚进可视区：控件原生跟随，一行一行地推，
-    // 不会像之前那样整屏跳过去
+    // 滚到底只发两条消息：插入符移到末尾，再把滚动位置设成「无穷远」（控件自己夹到末尾）。
+    // 以前还额外算 EM_GETLINECOUNT / EM_GETFIRSTVISIBLELINE，再补一次大数值的
+    // EM_LINESCROLL —— 刷屏时等于每批都做一次全文统计 + 大跨度滚动，主线程一忙，
+    // 鼠标就显示成转圈、画面出拖影，有时还滚过头看不到新文字。
     long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
     SendMessageW(g_hOut, EM_SETSEL, (WPARAM)len, (LPARAM)len);
-    if (!IsWine()) SendMessageW(g_hOut, EM_SCROLLCARET, 0, 0);  // Wine 的 RichEdit 收这条会卡死消息循环
-    // 还差几行就补几行（EM_SCROLLCARET 有时停在“插入符可见”而不是真正末尾）
-    int total = (int)SendMessageW(g_hOut, EM_GETLINECOUNT, 0, 0);
-    int first = (int)SendMessageW(g_hOut, EM_GETFIRSTVISIBLELINE, 0, 0);
-    if (total - first > 0) SendMessageW(g_hOut, EM_LINESCROLL, 0, (LPARAM)(total - first));
     if (!IsWine()) {
-        // Wine 的 RichEdit 收到这条会直接崩，真机才是真正好使的那一招
-        POINTL pt;
-        pt.x = 0;
-        pt.y = 0x7FFFFFFF;
-        SendMessageW(g_hOut, EM_SETSCROLLPOS, 0, (LPARAM)&pt);
+        // 老老实实让控件把自己滚到底：插入符在末尾 → 先保证它可见，再补一条 SB_BOTTOM。
+        // 以前用 EM_SETSCROLLPOS 把 y 设成 0x7FFFFFFF，部分 RichEdit 版本会把这个位置
+        // 当成「内容以下」，直接给你一片空白 —— 用户看到的就是「文字突然消失，
+        // 得手动往上滑一下才重新出现」，而且之后再也不跟着滚了。
+        SendMessageW(g_hOut, EM_SCROLLCARET, 0, 0);
+        SendMessageW(g_hOut, WM_VSCROLL, SB_BOTTOM, 0);
+    } else {
+        SendMessageW(g_hOut, EM_LINESCROLL, 0, 0x7FFF);
     }
     InterlockedExchange(&g_outSelfScroll, 0);
 }
@@ -896,13 +894,21 @@ static void AppendOutput(const std::wstring& text) {
     long len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
     // 界面只留最后一小段（约 64KB）：日志永远停在「最新的在下面」，
     // 不用依赖 RichEdit 的滚动 API，全量内容在 g_outAll 和日志文件里
-    const long kKeep = 64 * 1024;
-    if (len > kKeep) {
+    // 界面只留最近一段。以前是「一超过 64K，每插一批就删 32K」：
+// 输出一长，之后每一批都要整段重排一次 RichEdit，界面开始卡、文字成段消失、
+// 鼠标在按钮上疯狂闪成等待光标。现在攒到 2 倍上限才裁一次，一次裁回上限。
+    const long kKeep = 96 * 1024;
+    if (len > kKeep * 2) {
         // 先记住用户当前的选区：裁掉最老的半截之后，把选区按偏移量平移回去，
         // 否则用户正选着日志、或者光标停在中间时会被强行跳到别处
         CHARRANGE cr;
         SendMessageW(g_hOut, EM_EXGETSEL, 0, (LPARAM)&cr);
-        long cut = kKeep / 2;
+        long cut = len - kKeep;
+        // 别把 UTF-16 代理对（emoji 之类）劈成两半
+        wchar_t chk[2] = { 0, 0 };
+        SendMessageW(g_hOut, EM_SETSEL, (WPARAM)cut, (LPARAM)(cut + 1));
+        SendMessageW(g_hOut, WM_GETTEXT, 2, (LPARAM)chk);
+        if (chk[0] >= 0xDC00 && chk[0] <= 0xDFFF) cut++;
         SendMessageW(g_hOut, EM_SETSEL, 0, (LPARAM)cut);
         SendMessageW(g_hOut, EM_REPLACESEL, FALSE, (LPARAM)L"");
         len = (long)SendMessageW(g_hOut, WM_GETTEXTLENGTH, 0, 0);
@@ -922,7 +928,16 @@ static void AppendOutput(const std::wstring& text) {
 
     SendMessageW(g_hOut, EM_SETSEL, (WPARAM)len, (LPARAM)len);
     SendMessageW(g_hOut, EM_REPLACESEL, FALSE, (LPARAM)text.c_str());
-    if (follow || atBottom) OutScrollToBottom();
+    if (follow || atBottom) {
+        // 刷屏时每批都整段滚一次太贵（这是之前主线程卡、光标转圈的另一半原因）：
+        // 60ms 内只滚一次，剩下的交给运行时的 IDT_RUNFOLLOW 兜底
+        static DWORD s_lastScroll = 0;
+        DWORD nowTick = GetTickCount();
+        if (nowTick - s_lastScroll >= 60) {
+            s_lastScroll = nowTick;
+            OutScrollToBottom();
+        }
+    }
     else if (keepScroll) SendMessageW(g_hOut, EM_SETSCROLLPOS, 0, (LPARAM)&keepSp);
     InvalidateRect(g_hOut, NULL, FALSE);
 }
@@ -1252,6 +1267,21 @@ static void Highlight() {
     std::wstring text = GetEditText();
     if (text.size() > 150000) return;
     if (text.empty()) return;
+
+    // 文本没变就别重新着色：光标移动、点选、滚动都会把高亮定时器叫起来，
+    // 每次都整篇重刷字符格式，文档一长就卡、拖动时出残影。
+    {
+        static size_t s_hlSize = (size_t)-1;
+        static unsigned s_hlHash = 0;
+        unsigned hh = 2166136261u;
+        for (size_t k = 0; k < text.size(); k++) {
+            hh ^= (unsigned)text[k];
+            hh *= 16777619u;
+        }
+        if (text.size() == s_hlSize && hh == s_hlHash) return;
+        s_hlSize = text.size();
+        s_hlHash = hh;
+    }
 
     SendMessageW(g_hEdit, WM_SETREDRAW, FALSE, 0);
 
@@ -2789,7 +2819,17 @@ static void LoadPrefs() {
     g_openModeRun = false;
     g_cmpEnabled = true;
     std::string raw;
-    if (ReadWholeFile(PrefsPath(), raw)) {
+    bool have = ReadWholeFile(PrefsPath(), raw);
+    if (!have) {
+        // 首次运行就由程序自己按默认值落一份设置文件：安装程序不预写 prefs.ini，
+        // 个人配置归程序运行时创建。以前装完压根没有这个文件，改设置也只是内存里生效一半，
+        // 看着就像“设置永远不动”。
+        raw.assign("openmode=run\r\nfontsize=11\r\ncomplete=on\r\n"
+                   "theme=system\r\naccent=blue\r\ncorner=round\r\n");
+        WriteWholeFile(PrefsPath(), raw);
+        have = true;
+    }
+    if (have) {
         std::wstring w = raw.empty() ? std::wstring() : BytesToWideUtf8(raw.data(), (int)raw.size());
         // 按行解析、同名键以最后一行为准：以前是全文 find，文件里只要残留一行旧的
         // openmode=run，用户把设置改成“编辑”也会被它盖掉，双击还是直接运行

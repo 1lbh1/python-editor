@@ -407,7 +407,9 @@ static void DrawUI(HWND h) {
         COLORREF fill = primary ? (hov ? C_ACCENT_HI : C_ACCENT) : (hov ? C_TRACK : C_BG);
         RoundFill(dc, r, br, fill);
         if (!primary) {
-            HPEN bp = CreatePen(PS_SOLID, 1, C_BORDER);
+            // 悬停时边框也换成强调色：只换填充色在浅色主题下几乎看不出来，
+            // 用户会以为按钮根本没有悬停效果
+            HPEN bp = CreatePen(PS_SOLID, 1, hov ? C_ACCENT : C_BORDER);
             HGDIOBJ obp = SelectObject(dc, bp);
             HGDIOBJ obb = SelectObject(dc, GetStockObject(NULL_BRUSH));
             RoundRect(dc, r.left, r.top, r.right, r.bottom, br, br);

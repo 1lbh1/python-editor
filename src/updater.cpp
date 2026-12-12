@@ -16,8 +16,12 @@
 #include <math.h>
 
 #include "theme.h"
+#include "updjson.h"
 
+// 五份更新信息：明文 update.json + 两份「两段 base64、顺序相反」的加密版，各带两个入口
 static const wchar_t* kJ[] = {
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
+    L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update3.json",
     L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
@@ -211,9 +215,11 @@ static bool DownloadFile(const std::wstring& url, const std::wstring& dst) {
 static DWORD WINAPI CheckWork(LPVOID) {
     std::string best, bestVer;
     std::string cur = InstalledVer(SelfDir());
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 5; i++) {
         std::string js;
         if (!GetText(kJ[i], js)) continue;
+        js = updjson::Normalize(js);
+        if (js.empty()) continue;
         std::string v = Field(js, "ver");
         if (v.empty()) continue;
         if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
@@ -697,9 +703,11 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static int RunSilentCheck() {
     std::string best, bestVer;
     std::string cur = InstalledVer(SelfDir());
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 5; i++) {
         std::string js;
         if (!GetText(kJ[i], js)) continue;
+        js = updjson::Normalize(js);
+        if (js.empty()) continue;
         std::string v = Field(js, "ver");
         if (v.empty()) continue;
         if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }

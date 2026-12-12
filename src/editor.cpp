@@ -36,6 +36,7 @@
 
 // ---------------- 配色 ----------------
 #include "theme.h"
+#include "updjson.h"
 #include "verfile.h"
 #include "hostsopt.h"
 #include "logjanitor.h"
@@ -7714,7 +7715,11 @@ static int VerCmpNum(const std::string& a, const std::string& b) {
 // 国内直连 raw.githubusercontent 基本超时，这里按顺序试：raw → jsDelivr → gh-proxy
 // 顺序按实测排的：国内 raw.githubusercontent 直接 20 秒超时，放第一个等于每次启动都白等；
 // jsDelivr 三秒左右就能回，gh-proxy 备用，raw 只留给海外网络兜底。
+// 五份更新信息：update.json 明文，update2/update3 是「两段 base64、拼接顺序相反」的加密版，
+// 各自配 jsDelivr 与 gh-proxy 两个入口，任一份能解出来就够
 static const wchar_t* kUpdateJsonList[] = {
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
+    L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update3.json",
     L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
@@ -7896,10 +7901,11 @@ static DWORD WINAPI UpdateCheckProc(LPVOID) {
     // 只信第一个源的话会“怎么点都说不更新”。只要某个源比本机新，就不再往下问。
     std::string best, bestVer;
     const std::string cur = NarrowAscii(APP_VERSION);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 5; i++) {
         std::wstring txt = HttpGetTextTo(kUpdateJsonList[i], L"pyedit_upd.json");
         if (txt.empty()) continue;
-        std::string plain = NarrowAscii(txt);
+        std::string plain = updjson::Normalize(NarrowAscii(txt));
+        if (plain.empty()) continue;
         std::string v = JsonField(plain, "ver");
         if (v.empty()) continue;
         if (best.empty() || VerCmpNum(v, bestVer) > 0) { best = plain; bestVer = v; }

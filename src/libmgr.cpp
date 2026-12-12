@@ -75,6 +75,8 @@ static void ApplyThemeColors() {
 #define ID_REFRESH  1004
 #define ID_TITLE    1005
 #define ID_HINT     1006
+#define ID_SEARCH   1011   // 列表上方的搜索框
+#define ID_FEEDBACK 1012   // 反馈：打开提交页
 #define ID_LOG      1007
 #define ID_UPDATE   1008   // 检查更新：拉起 Updater.exe
 #define ID_DONE     1010   // 安装完成面板上的「确定」
@@ -104,6 +106,9 @@ static std::wstring g_python;
 static volatile LONG g_busy = 0;
 static std::wstring g_cwd;
 static HWND g_hovBtn = NULL;
+static HWND g_search = NULL;      // 搜索框
+static int  g_hovRow = -1;        // 列表里鼠标停在哪一行
+static std::wstring g_flt;        // 当前过滤词（小写）
 static std::wstring g_themeSig;
 static HWND g_btnUpdate = NULL;
 static HWND g_btnDone = NULL;          // 安装完成面板上唯一的「确定」
@@ -423,6 +428,111 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
     SelectObject(dis->hDC, g_fontUI);
     RECT rc = dis->rcItem;
     DrawTextW(dis->hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// ---------------- 列表行自绘 ----------------
+// 以前是 LISTBOX 里一行等宽字：包名、版本、来源全挤在一起，还带一圈系统白边。
+// 现在每行是一张卡片：左边包名，右边版本和来源标签，选中整行填强调色。
+static int LibRowH() { return S(46); }
+
+static void DrawLibRow(const DRAWITEMSTRUCT* dis) {
+    if ((int)dis->itemID < 0) return;
+    int dataIdx = (int)SendMessageW(g_list, LB_GETITEMDATA, dis->itemID, 0);
+    bool sel = (dis->itemState & ODS_SELECTED) != 0;
+    bool hot = (g_hovRow == (int)dis->itemID);
+    RECT r = dis->rcItem;
+
+    COLORREF bg;
+    if (sel) bg = C_ACCENT;
+    else if (hot) bg = C_PANEL_HI;
+    else bg = (dis->itemID & 1) ? C_PANEL : C_BG;
+    HBRUSH b = CreateSolidBrush(bg);
+    FillRect(dis->hDC, &r, b);
+    DeleteObject(b);
+
+    std::wstring name, ver, tag;
+    bool repo = false;
+    double mb = 0;
+    if (dataIdx >= 0 && dataIdx < (int)g_cat.size()) {
+        const CatItem& it = g_cat[dataIdx];
+        name = it.name;
+        ver = it.ver;
+        repo = !it.file.empty();
+        mb = it.size / 1048576.0;
+    }
+    if (repo) {
+        wchar_t t[64];
+        swprintf_s(t, L"仓库自带 · %.1f MB", mb);
+        tag = t;
+    } else {
+        tag = L"联网 pip";
+    }
+
+    SetBkMode(dis->hDC, TRANSPARENT);
+    // 包名
+    RECT rn = r;
+    rn.left += S(16);
+    rn.right -= S(210);
+    SelectObject(dis->hDC, g_fontUI);
+    SetTextColor(dis->hDC, sel ? RGB(255, 255, 255) : C_TEXT);
+    DrawTextW(dis->hDC, name.c_str(), -1, &rn, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 版本号（包名右边一小段，浅色）
+    if (!ver.empty()) {
+        RECT rv = r;
+        rv.left = rn.right + S(4);
+        rv.right = r.right - S(120);
+        SetTextColor(dis->hDC, sel ? RGB(230, 238, 255) : C_DIM);
+        DrawTextW(dis->hDC, (L"v" + ver).c_str(), -1, &rv, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // 右侧来源标签：小圆角块
+    {
+        RECT rt = r;
+        rt.right -= S(14);
+        rt.left = rt.right - S(120);
+        int th = S(22);
+        rt.top = (r.top + r.bottom) / 2 - th / 2;
+        rt.bottom = rt.top + th;
+        COLORREF tb = sel ? RGB(255, 255, 255) : (repo ? C_ACCENT : C_PANEL_HI);
+        COLORREF tt = sel ? C_ACCENT : (repo ? RGB(255, 255, 255) : C_TEXT);
+        HRGN rg = CreateRoundRectRgn(rt.left, rt.top, rt.right + 1, rt.bottom + 1, S(11), S(11));
+        HBRUSH bb = CreateSolidBrush(tb);
+        HGDIOBJ oc = SelectObject(dis->hDC, rg);
+        FillRect(dis->hDC, &rt, bb);
+        SelectObject(dis->hDC, oc);
+        DeleteObject(bb);
+        DeleteObject(rg);
+        SetTextColor(dis->hDC, tt);
+        SelectObject(dis->hDC, g_fontMono);
+        DrawTextW(dis->hDC, tag.c_str(), -1, &rt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // 行底一条淡分隔线
+    HPEN pen = CreatePen(PS_SOLID, 1, sel ? C_ACCENT : C_BORDER);
+    HGDIOBJ op = SelectObject(dis->hDC, pen);
+    MoveToEx(dis->hDC, r.left + S(8), r.bottom - 1, NULL);
+    LineTo(dis->hDC, r.right - S(8), r.bottom - 1);
+    SelectObject(dis->hDC, op);
+    DeleteObject(pen);
+}
+
+static LRESULT CALLBACK ListSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_MOUSEMOVE) {
+        LRESULT pos = SendMessageW(h, LB_ITEMFROMPOINT, 0, l);
+        int idx = (int)LOWORD(pos);
+        if (HIWORD(pos)) idx = -1;
+        if (idx != g_hovRow) { g_hovRow = idx; InvalidateRect(h, NULL, FALSE); }
+        TRACKMOUSEEVENT t;
+        ZeroMemory(&t, sizeof(t));
+        t.cbSize = sizeof(t);
+        t.dwFlags = TME_LEAVE;
+        t.hwndTrack = h;
+        TrackMouseEvent(&t);
+    } else if (m == WM_MOUSELEAVE) {
+        if (g_hovRow != -1) { g_hovRow = -1; InvalidateRect(h, NULL, FALSE); }
+    }
+    return DefSubclassProc(h, m, w, l);
 }
 
 // ---------------- 后台任务 ----------------
@@ -843,24 +953,34 @@ static void RebuildMissingList() {
     if (!g_list) return;
     SendMessageW(g_list, LB_RESETCONTENT, 0, 0);
     g_selected = -1;
-    int shown = 0;
+    g_hovRow = -1;
+    int shown = 0, missing = 0;
     for (size_t i = 0; i < g_cat.size(); i++) {
         const CatItem& it = g_cat[i];
         if (IsInstalled(it.name)) continue;
-        wchar_t line[256];
-        if (!it.file.empty()) {
-            swprintf_s(line, L"%-22ls %-10ls  仓库自带 · %.1f MB", it.name.c_str(),
-                       it.ver.c_str(), it.size / 1048576.0);
-        } else {
-            swprintf_s(line, L"%-22ls %-10ls  联网 pip 安装", it.name.c_str(), it.ver.c_str());
+        missing++;
+        if (!g_flt.empty()) {
+            std::wstring low = it.name;
+            for (size_t k = 0; k < low.size(); k++) low[k] = towlower(low[k]);
+            if (low.find(g_flt) == std::wstring::npos) continue;
         }
+        // 自绘行只认 item data，这串文字留给无障碍/键盘搜索用
+        wchar_t line[256];
+        if (!it.file.empty())
+            swprintf_s(line, L"%ls %ls 仓库自带 %.1f MB", it.name.c_str(), it.ver.c_str(), it.size / 1048576.0);
+        else
+            swprintf_s(line, L"%ls %ls 联网 pip 安装", it.name.c_str(), it.ver.c_str());
         int idx = (int)SendMessageW(g_list, LB_ADDSTRING, 0, (LPARAM)line);
         SendMessageW(g_list, LB_SETITEMDATA, idx, (LPARAM)i);
         shown++;
     }
-    wchar_t hint[256];
+    InvalidateRect(g_list, NULL, FALSE);
+
+    wchar_t hint[320];
     if (!g_catErr.empty()) {
         swprintf_s(hint, L"清单没取到（%ls）；下面还能手动填库名装", g_catErr.c_str());
+    } else if (!g_flt.empty()) {
+        swprintf_s(hint, L"搜到 %d 个可装的库（本机缺 %d 个）", shown, missing);
     } else if (shown == 0) {
         swprintf_s(hint, L"仓库里的 %zu 个库本机全都有，没啥要装的", g_cat.size());
     } else {
@@ -1020,12 +1140,20 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                  0, 0, 10, 10, hWnd, (HMENU)ID_HINT, g_inst, NULL);
         SendMessageW(g_hint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
+        // 搜索：库多了以后靠滚动找太慢，直接按名字筛
+        g_search = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                   0, 0, 10, 10, hWnd, (HMENU)ID_SEARCH, g_inst, NULL);
+        SendMessageW(g_search, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"搜索库名…");
+
         // 上面是“本机缺的库”列表（本机已有的不显示），下面是装的时候的输出
         g_list = CreateWindowExW(0, L"LISTBOX", L"",
-                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | LBS_NOTIFY |
+                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
                                  LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
                                  0, 0, 10, 10, hWnd, (HMENU)ID_LIST, g_inst, NULL);
-        SendMessageW(g_list, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+        SendMessageW(g_list, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(g_list, LB_SETITEMHEIGHT, 0, LibRowH());
+        SetWindowSubclass(g_list, (SUBCLASSPROC)ListSubProc, 310, 0);
 
         g_log = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
@@ -1045,6 +1173,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 检查更新：库管理里也能直接查版本，不用退回设置页
         g_btnUpdate = CreateWindowExW(0, L"BUTTON", L"检查更新", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                       0, 0, 10, 10, hWnd, (HMENU)ID_UPDATE, g_inst, NULL);
+        {   // 反馈：和设置页一样，打开 GitHub 提交页
+            HWND fb = CreateWindowExW(0, L"BUTTON", L"反馈", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                      0, 0, 10, 10, hWnd, (HMENU)ID_FEEDBACK, g_inst, NULL);
+            SetWindowSubclass(fb, (SUBCLASSPROC)HoverProc, 305, 0);
+        }
         g_btnDone = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | BS_OWNERDRAW,
                                     0, 0, 10, 10, hWnd, (HMENU)ID_DONE, g_inst, NULL);
         SetWindowSubclass(g_btnDone, (SUBCLASSPROC)HoverProc, 304, 0);
@@ -1066,18 +1199,25 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hint, pad, 48, W - pad * 2, 20, TRUE);
         int bottomRow = H - 18 - 34;
         int listTop = 74;
+        if (g_search) {
+            MoveWindow(g_search, pad, 74, W - pad * 2, 30, TRUE);
+            listTop = 74 + 30 + 10;
+        }
         int logH = 84;
         int listH = bottomRow - 10 - logH - 8 - listTop;
         if (listH < 80) listH = 80;
         MoveWindow(g_list, pad, listTop, W - pad * 2, listH, TRUE);
         if (g_log) MoveWindow(g_log, pad, listTop + listH + 8, W - pad * 2, logH, TRUE);
-        int btnW = 96, gap = 8;
-        int inputW = W - pad * 2 - btnW * 3 - gap * 3;
+        int btnW = 92, gap = 8;
+        int inputW = W - pad * 2 - btnW * 4 - gap * 4;
         if (inputW < 120) inputW = 120;
         MoveWindow(g_input, pad, bottomRow, inputW, 34, TRUE);
-        MoveWindow(g_btnInstall, pad + inputW + gap, bottomRow, btnW, 34, TRUE);
-        MoveWindow(g_btnRefresh, pad + inputW + gap + btnW + gap, bottomRow, btnW, 34, TRUE);
-        if (g_btnUpdate) MoveWindow(g_btnUpdate, pad + inputW + gap + (btnW + gap) * 2, bottomRow, btnW, 34, TRUE);
+        int bx = pad + inputW + gap;
+        MoveWindow(g_btnInstall, bx, bottomRow, btnW, 34, TRUE);
+        MoveWindow(g_btnRefresh, bx + btnW + gap, bottomRow, btnW, 34, TRUE);
+        if (g_btnUpdate) MoveWindow(g_btnUpdate, bx + (btnW + gap) * 2, bottomRow, btnW, 34, TRUE);
+        HWND fb = GetDlgItem(hWnd, ID_FEEDBACK);
+        if (fb) MoveWindow(fb, bx + (btnW + gap) * 3, bottomRow, btnW, 34, TRUE);
         if (g_ovMode) LayoutOverlay(hWnd);
         return 0;
     }
@@ -1103,6 +1243,19 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hWnd, &ps);
+        // 列表去掉了系统边框（深色下是一条白线），改成自己画一圈细边
+        if (g_list && IsWindowVisible(g_list)) {
+            RECT lr;
+            GetWindowRect(g_list, &lr);
+            MapWindowPoints(NULL, hWnd, (POINT*)&lr, 2);
+            HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+            HGDIOBJ op = SelectObject(dc, pen);
+            HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, lr.left - 1, lr.top - 1, lr.right + 1, lr.bottom + 1);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(pen);
+        }
         if (g_ovMode) DrawOverlay(dc, hWnd);
         EndPaint(hWnd, &ps);
         return 0;
@@ -1130,9 +1283,17 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetBkColor(dc, C_EDIT_BG);
         return (LRESULT)g_brEdit;
     }
-    case WM_DRAWITEM:
-        DrawButton((DRAWITEMSTRUCT*)lParam);
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+        if (mis->CtlID == ID_LIST) { mis->itemHeight = LibRowH(); return TRUE; }
+        break;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
+        if (dis->CtlID == ID_LIST) { DrawLibRow(dis); return TRUE; }
+        DrawButton(dis);
         return TRUE;
+    }
     case WM_APP_CAT: {
         RebuildMissingList();
         return 0;
@@ -1141,6 +1302,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
         if (id == ID_LIST && code == LBN_DBLCLK) { DoInstallSelected(); return 0; }
+        if (id == ID_SEARCH && code == EN_CHANGE) {
+            wchar_t t[128] = L"";
+            GetWindowTextW(g_search, t, 128);
+            g_flt = t;
+            for (size_t i = 0; i < g_flt.size(); i++) g_flt[i] = towlower(g_flt[i]);
+            RebuildMissingList();
+            return 0;
+        }
         if (id == ID_DONE) {
             bool retry = (g_ovMode == 3);
             std::wstring pkg = g_ovPkg;
@@ -1170,6 +1339,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             else
                 MessageBoxW(hWnd, L"安装目录里没有 Updater.exe，没法自动检查更新。\n\n重装一次安装包就能补上（个人文件不会丢）。",
                             L"检查更新", MB_OK | MB_ICONWARNING);
+            return 0;
+        } else if (id == ID_FEEDBACK) {
+            ShellExecuteW(hWnd, L"open", L"https://github.com/1lbh1/python-editor/issues/new?title=feedback",
+                          NULL, NULL, SW_SHOWNORMAL);
             return 0;
         } else if (id == ID_REFRESH) {
             if (InterlockedCompareExchange(&g_busy, 0, 0) == 0) {

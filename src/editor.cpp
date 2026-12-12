@@ -435,13 +435,42 @@ static std::string WideToUtf8(const std::wstring& w) {
     return s;
 }
 
+// 逐字符解码：管道里的数据是「边跑边来」的，随时可能停在半个汉字上。
+// 以前整段交给 MultiByteToWideChar，一旦有一个坏字节就返回 0 —— 整批输出全没了，
+// 界面上就是「循环打印却一个字都不出」；偶尔截在半个字上，就只剩一个乱码字。
+// 现在坏字节只替换成 U+FFFD，前后正常内容照样显示。
 static std::wstring BytesToWideUtf8(const char* p, int n) {
     if (n <= 0) return std::wstring();
-    int len = MultiByteToWideChar(CP_UTF8, 0, p, n, NULL, 0);
-    if (len <= 0) return std::wstring();
-    std::wstring w((size_t)len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, p, n, &w[0], len);
-    return w;
+    std::wstring out;
+    out.reserve((size_t)n);
+    int i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)p[i];
+        int need = 0;
+        if (c < 0x80)            need = 1;
+        else if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        else { out.push_back((wchar_t)0xFFFD); i++; continue; }
+        if (i + need > n) { out.push_back((wchar_t)0xFFFD); break; }
+        int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p + i, need, NULL, 0);
+        if (len <= 0) { out.push_back((wchar_t)0xFFFD); i++; continue; }
+        std::wstring t((size_t)len, L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p + i, need, &t[0], len);
+        out += t;
+        i += need;
+    }
+    return out;
+}
+
+// 批次被切开时，末尾那个还没写完的多字节字符先存这儿，等下一批拼上再解码
+static std::string g_outU8Tail;
+
+// 从 cut 往前退到 UTF-8 字符边界，别把一个汉字劈两半
+static size_t Utf8SafeCut(const std::string& s, size_t cut) {
+    if (cut >= s.size()) return s.size();
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) cut--;
+    return cut;
 }
 
 static std::wstring ACPToWide(const std::string& s, UINT cp) {
@@ -1001,12 +1030,19 @@ static void DrainOutput() {
     EnterCriticalSection(&g_outLock);
     batch.swap(g_outPending);
     LeaveCriticalSection(&g_outLock);
-    // 一次最多吃 32KB：脚本刷屏时整批吞下去会把消息循环占死，
+    // 上一批剩下的半个汉字先接回来
+    if (!g_outU8Tail.empty()) {
+        batch.insert(0, g_outU8Tail);
+        g_outU8Tail.clear();
+    }
+    // 一次最多吃 16KB：脚本刷屏时整批吞下去会把消息循环占死，
     // 点“停止”都点不动（界面直接冻住）。剩下的放回缓冲，自己再排一条消息继续吃，
-    // 中间留出空隙让鼠标、按钮消息能插进来。
+    // 中间留出空隙让鼠标、按钮消息能插进来。切点必须落在字符边界上。
     if (batch.size() > 16 * 1024) {
-        std::string rest = batch.substr(16 * 1024);
-        batch.resize(16 * 1024);
+        size_t cut = Utf8SafeCut(batch, 16 * 1024);
+        if (cut == 0) cut = batch.size();          // 整批是一个超长字符，别切
+        std::string rest = batch.substr(cut);
+        batch.resize(cut);
         EnterCriticalSection(&g_outLock);
         g_outPending.insert(0, rest);
         if (g_outPending.size() > kOutPendMax) {
@@ -1021,6 +1057,24 @@ static void DrainOutput() {
         // 吃干净了就把定时器停掉，别空转
         KillTimer(g_hMain, IDT_OUTFLUSH);
         InterlockedExchange(&g_outMsgQueued, 0);
+    }
+    // 末尾要是半个汉字（这次恰好停在中间），留到下一批拼接后再解码
+    if (batch.size() >= 2) {
+        size_t i = batch.size();
+        size_t back = 0;
+        while (i > 0 && back < 3 && ((unsigned char)batch[i - 1] & 0xC0) == 0x80) { i--; back++; }
+        if (i > 0) {
+            unsigned char lead = (unsigned char)batch[i - 1];
+            size_t need = 0;
+            if ((lead & 0xE0) == 0xC0) need = 2;
+            else if ((lead & 0xF0) == 0xE0) need = 3;
+            else if ((lead & 0xF8) == 0xF0) need = 4;
+            if (need != 0 && batch.size() - (i - 1) < need) {
+                g_outU8Tail.assign(batch, i - 1, std::string::npos);
+                batch.resize(i - 1);
+                if (g_outU8Tail.size() > 6) g_outU8Tail.clear();   // 防备脏数据卡住
+            }
+        }
     }
     if (!batch.empty()) TermWrite(BytesToWideUtf8(batch.data(), (int)batch.size()));
     // 刷得太快、界面积压不下时丢过内容，明说一句，别让用户以为程序少输出了
@@ -3089,8 +3143,11 @@ static DWORD WINAPI ReaderThread(LPVOID param) {
         if (!ok || got == 0) break;
         // 不再设输出上限：脚本刷多久就收多久，界面只保留最近的一段
         acc.append(buf, (size_t)got);
-        // 不再“一行一条消息”：最多 40ms 或 32KB 合并发一次，避免刷屏卡死界面
-        if (acc.size() >= 32u * 1024u || (GetTickCount() - lastPost) >= 40)
+        // 小批（≤4KB）立刻送走：脚本每隔一会儿 print 一个字时，
+        // 以前要攒够 40ms 才发，读线程一阻塞在 ReadFile 上就永远等不到那一拍，
+        // 界面上看着就是「循环打印没反应」。大批再按 40ms / 32KB 合并，避免刷屏卡死。
+        if (acc.size() <= 4096u || acc.size() >= 32u * 1024u ||
+            (GetTickCount() - lastPost) >= 40)
             flush();
         // 反压：界面来不及画的时候读慢一点，让管道积压、Python 自己卡在 write 上，
         // 跟真终端一模一样；否则读线程一路猛读，内存全堆在待显示缓冲里
@@ -3381,6 +3438,7 @@ static void RunScript() {
     // 每次运行前清空界面输出（日志文件继续追加）
     SetWindowTextW(g_hOut, L"");
     g_outAll.clear();
+    g_outU8Tail.clear();          // 上一轮残留的半个字符别带进这一轮
     g_lastRunHadError = false;
     g_outputLimitShown = false;
     bool caughtGui = false;

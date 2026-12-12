@@ -299,9 +299,18 @@ static void TextIn(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, U
 
 static void DrawUI(HWND h) {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(h, &ps);
+    HDC dc0 = BeginPaint(h, &ps);
     RECT rc;
     GetClientRect(h, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) { EndPaint(h, &ps); return; }
+
+    // 双缓冲：整张卡片先在内存里画完，最后一次贴到窗口上。
+    // 之前直接画在窗口 DC 上，局部重绘（比如按钮悬停）时圆角按钮外侧的四个角
+    // 不在脏区里，就留着上一次的像素 —— 看着就是「按钮缺几个角、发白、乱闪」。
+    HDC dc = CreateCompatibleDC(dc0);
+    HBITMAP bmp = CreateCompatibleBitmap(dc0, rc.right, rc.bottom);
+    HGDIOBJ obmp = SelectObject(dc, bmp);
+    Fill(dc, rc, C_BG);          // 先整块铺底，四个角绝不漏白
 
     // 整个窗口就是一张卡片：圆角背景 + 一道细边
     int rad = theme::LoadRound() ? S(14) : 0;
@@ -309,7 +318,7 @@ static void DrawUI(HWND h) {
     HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
     HGDIOBJ op = SelectObject(dc, pen);
     HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, 0, 0, rc.right - 1, rc.bottom - 1, rad, rad);
+    RoundRect(dc, 0, 0, rc.right, rc.bottom, rad, rad);
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(pen);
 
@@ -391,6 +400,10 @@ static void DrawUI(HWND h) {
     // 按钮
     auto drawBtn = [&](const RECT& r, const std::wstring& label, bool primary, bool hov) {
         int br = theme::LoadRound() ? S(8) : 0;
+        // 先把按钮连同外框一圈刷成卡片底色：圆角以外的四个角必须有底，
+        // 否则就是用户看到的「按钮有 3 个角是白的」
+        RECT bg = { r.left - 1, r.top - 1, r.right + 1, r.bottom + 1 };
+        Fill(dc, bg, C_BG);
         COLORREF fill = primary ? (hov ? C_ACCENT_HI : C_ACCENT) : (hov ? C_TRACK : C_BG);
         RoundFill(dc, r, br, fill);
         if (!primary) {
@@ -417,6 +430,10 @@ static void DrawUI(HWND h) {
     drawBtn(L.btnMain, mLabel, true, g_hover == 1);
     if (!sLabel.empty()) drawBtn(L.btnSub, sLabel, false, g_hover == 2);
 
+    BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, obmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
     EndPaint(h, &ps);
 }
 
@@ -424,7 +441,8 @@ static void DrawUI(HWND h) {
 static void SetState(int st) {
     g_state = st;
     CalcLayout(g_hw);
-    InvalidateRect(g_hw, NULL, TRUE);
+    // FALSE：不让系统擦背景再画，全靠双缓冲一次贴上去，不然换状态那一下会闪白
+    InvalidateRect(g_hw, NULL, FALSE);
 }
 
 static void StartCheck() {
@@ -492,15 +510,21 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
         g_wcur.assign(InstalledVer(SelfDir()).begin(), InstalledVer(SelfDir()).end());
         CalcLayout(h);
-        // 圆角窗口：四角交给系统裁掉，不然是一块方块
-        RECT rc;
-        GetClientRect(h, &rc);
-        HRGN rg = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, S(14), S(14));
-        SetWindowRgn(h, rg, TRUE);
-
+        // 圆角窗口交给 WM_SIZE 统一设，别在 WM_CREATE 里算：那时候客户区尺寸
+        // 有时还是 0，圆角区域算错就是一整块方块或者缺角
         theme::ApplyDarkTitle(h, !theme::EffectiveLight(theme::LoadMode()));
-        SetTimer(h, 1, 60, NULL);   // 不确定进度动画
+        SetTimer(h, 1, 120, NULL);   // 不确定进度动画（放慢一点，别一直闪）
         StartCheck();
+        return 0;
+    }
+
+    case WM_SIZE: {
+        int nw = (int)LOWORD(l), nh = (int)HIWORD(l);
+        if (nw > 0 && nh > 0) {
+            int rad = theme::LoadRound() ? S(14) : 0;
+            HRGN rg = CreateRoundRectRgn(0, 0, nw + 1, nh + 1, rad, rad);
+            if (rg) SetWindowRgn(h, rg, TRUE);
+        }
         return 0;
     }
 

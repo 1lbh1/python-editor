@@ -109,6 +109,32 @@ static std::wstring GetSelfPath() {
     return std::wstring(buf);
 }
 
+// 目标文件跟包里这份一模一样就别动它：不重写、不改时间戳。
+// 这样「这次只改了主程序」的时候，库管理 / 更新器 / 命令行 这些没动过的组件
+// 在资源管理器里还是原来的日期，用户一眼能看出来它们真没被碰过，
+// 也少了一堆覆盖写（覆盖时还要先杀进程、挪 .old，最容易出岔子）。
+static bool SameContent(const std::wstring& path, const void* data, DWORD sz) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(f, &li) || li.QuadPart != (LONGLONG)sz) { CloseHandle(f); return false; }
+    const BYTE* p = (const BYTE*)data;
+    std::vector<BYTE> buf(64 * 1024);
+    DWORD left = sz, pos = 0;
+    bool same = true;
+    while (left > 0 && same) {
+        DWORD want = left > (DWORD)buf.size() ? (DWORD)buf.size() : left;
+        DWORD rd = 0;
+        if (!ReadFile(f, buf.data(), want, &rd, NULL) || rd != want) { same = false; break; }
+        if (memcmp(buf.data(), p + pos, want) != 0) same = false;
+        pos += want;
+        left -= want;
+    }
+    CloseHandle(f);
+    return same;
+}
+
 static bool ExtractRes(HINSTANCE h, int id, const std::wstring& outPath) {
     HRSRC hr = FindResourceW(h, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(RT_RCDATA_ID));
     if (!hr) return false;
@@ -117,6 +143,9 @@ static bool ExtractRes(HINSTANCE h, int id, const std::wstring& outPath) {
     if (!hg) return false;
     void* data = LockResource(hg);
     if (!data || sz == 0) return false;
+
+    // 内容一致 → 已是最新，直接算成功，不产生任何写入
+    if (SameContent(outPath, data, sz)) return true;
 
     HANDLE f = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -625,11 +654,26 @@ static std::wstring FileVersionOf(const std::wstring& path) {
 
 // 装完对版本：把每个组件跟安装包版本比一遍，不对就杀掉进程重写，
 // 还是不对就记进 bad 让上层报错（以前这里静默失败，结果设置窗口还是老版）
+// 内嵌资源和盘上文件是不是同一份（逐字节比，不写盘）
+static bool ResEqualsFile(HINSTANCE h, int res, const std::wstring& path) {
+    HRSRC hr = FindResourceW(h, MAKEINTRESOURCEW(res), MAKEINTRESOURCEW(10));
+    if (!hr) return false;
+    DWORD sz = SizeofResource(h, hr);
+    HGLOBAL hg = LoadResource(h, hr);
+    void* data = hg ? LockResource(hg) : NULL;
+    if (!data || !sz) return false;
+    return SameContent(path, data, sz);
+}
+
+// 装完对一遍：只要盘上这份跟包里这份字节一致就算装好。
+// 以前比的是「版本号字符串完全相同」，于是每次发版，连一行代码都没动过的组件
+// （库管理、命令行、更新器）也会被强行杀进程 + 重写一遍 —— 版本号一升，
+// 所有组件的版本资源都跟着变，文件当然"不同"。现在改成比内容：
+// 没改动的组件保持原样，连修改时间都不变；真改过的才覆盖。
 static bool EnsureComponent(HINSTANCE h, int res, const std::wstring& path,
                             const wchar_t* name, std::wstring& bad) {
-    std::wstring want = PackVersionText();
     for (int attempt = 0; attempt < 3; attempt++) {
-        if (FileVersionOf(path) == want) return true;
+        if (ResEqualsFile(h, res, path)) return true;
         if (attempt == 0) {
             std::wstring cmd = std::wstring(L"taskkill /IM ") + name + L" /F";
             RunHidden(cmd.c_str(), 3000);
@@ -639,10 +683,9 @@ static bool EnsureComponent(HINSTANCE h, int res, const std::wstring& path,
         ExtractRes(h, res, path);
         Sleep(200);
     }
-    std::wstring got = FileVersionOf(path);
-    if (got == want) return true;
+    if (ResEqualsFile(h, res, path)) return true;
     if (!bad.empty()) bad += L"、";
-    bad += std::wstring(name) + L"（现为 " + (got.empty() ? std::wstring(L"读不到版本") : got) + L"）";
+    bad += std::wstring(name) + L"（内容对不上）";
     return false;
 }
 
@@ -650,14 +693,8 @@ static bool EnsureComponent(HINSTANCE h, int res, const std::wstring& path,
 // 以前完全不校验它：某个安装包忘了重编 dll，装完主程序一起来就“核心库版本对不上”，
 // 整个程序打不开，而且安装器还报“安装完成”。现在补上，装完就能当场发现。
 static bool EnsureCoreDll(HINSTANCE h, int res, const std::wstring& path, std::wstring& bad) {
-    HRSRC hr = FindResourceW(h, MAKEINTRESOURCEW(res), MAKEINTRESOURCEW(10));
-    DWORD want = hr ? SizeofResource(h, hr) : 0;
     for (int attempt = 0; attempt < 3; attempt++) {
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        ZeroMemory(&fa, sizeof(fa));
-        if (want > 0 && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) &&
-            fa.nFileSizeHigh == 0 && fa.nFileSizeLow == want)
-            return true;
+        if (ResEqualsFile(h, res, path)) return true;
         DeleteFileW(path.c_str());
         ExtractRes(h, res, path);
         Sleep(200);

@@ -67,7 +67,7 @@ public class MainActivity extends Activity {
     static final int L_TEXT = 0xFF23262E;
     static final int L_DIM = 0xFF6B7280;
 
-    static final String APP_VER = "1.0.0";
+    static final String APP_VER = "1.0.1";
     static final String FEEDBACK_URL = "https://github.com/1lbh1/python-editor/issues/new?title=feedback";
     // 手机版有自己的更新清单（带 versionCode、apk 直链、大小）
     static final String[] UPDATE_SRC = {

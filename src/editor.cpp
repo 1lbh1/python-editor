@@ -7752,6 +7752,14 @@ static int VerCmpNum(const std::string& a, const std::string& b) {
 // jsDelivr 三秒左右就能回，gh-proxy 备用，raw 只留给海外网络兜底。
 // 五份更新信息：update.json 明文，update2/update3 是「两段 base64、拼接顺序相反」的加密版，
 // 各自配 jsDelivr 与 gh-proxy 两个入口，任一份能解出来就够
+
+// CDN（jsDelivr / raw）会按完整 URL 缓存，purge 经常清不掉老对象，
+// 请求时带一个时间戳就能每次都落到新对象上，避免“更新过一次就再也查不到更新”。
+static std::wstring BustCache(const std::wstring& u) {
+    if (u.find(L"?") != std::wstring::npos) return u;
+    return u + L"?t=" + std::to_wstring((long long)time(NULL));
+}
+
 static const wchar_t* kUpdateJsonList[] = {
     L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update3.json",
@@ -7939,7 +7947,7 @@ static DWORD WINAPI UpdateCheckProc(LPVOID) {
     std::string best, bestVer;
     const std::string cur = NarrowAscii(APP_VERSION);
     for (int i = 0; i < 5; i++) {
-        std::wstring txt = HttpGetTextTo(kUpdateJsonList[i], L"pyedit_upd.json");
+        std::wstring txt = HttpGetTextTo(BustCache(kUpdateJsonList[i]), L"pyedit_upd.json");
         if (txt.empty()) continue;
         std::string plain = updjson::Normalize(NarrowAscii(txt));
         if (plain.empty()) continue;

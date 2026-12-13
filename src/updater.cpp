@@ -19,6 +19,16 @@
 #include "updjson.h"
 
 // 五份更新信息：明文 update.json + 两份「两段 base64、顺序相反」的加密版，各带两个入口
+
+// CDN（jsDelivr / raw）会按完整 URL 缓存，purge 经常清不掉老对象，
+// 请求时带一个时间戳就能每次都落到新对象上，避免“更新过一次就再也查不到更新”。
+// time() 需要 <ctime>；Windows 头文件不保证带进来
+#include <ctime>
+static std::wstring BustCache(const std::wstring& u) {
+    if (u.find(L"?") != std::wstring::npos) return u;
+    return u + L"?t=" + std::to_wstring((long long)time(NULL));
+}
+
 static const wchar_t* kJ[] = {
     L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update3.json",
@@ -217,7 +227,7 @@ static DWORD WINAPI CheckWork(LPVOID) {
     std::string cur = InstalledVer(SelfDir());
     for (int i = 0; i < 5; i++) {
         std::string js;
-        if (!GetText(kJ[i], js)) continue;
+        if (!GetText(BustCache(kJ[i]), js)) continue;
         js = updjson::Normalize(js);
         if (js.empty()) continue;
         std::string v = Field(js, "ver");
@@ -739,7 +749,7 @@ static int RunSilentCheck() {
     std::string skip = ReadIgnoreVer();
     for (int i = 0; i < 5; i++) {
         std::string js;
-        if (!GetText(kJ[i], js)) continue;
+        if (!GetText(BustCache(kJ[i]), js)) continue;
         js = updjson::Normalize(js);
         if (js.empty()) continue;
         std::string v = Field(js, "ver");

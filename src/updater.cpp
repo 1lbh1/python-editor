@@ -10,6 +10,7 @@
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <wininet.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -87,7 +88,7 @@ static int  g_state = ST_CHECK;
 static int  g_pct = 0, g_known = 0;
 static int  g_hover = 0;           // 1 主按钮 / 2 次按钮 / 3 关闭
 static volatile LONG g_cancel = 0;
-static std::string  g_url, g_newest;
+static std::string  g_url, g_newest, g_sha;   // g_sha: manifest 里的 sha256，空表示这版清单没带
 static std::wstring g_wnew, g_wcur, g_err;
 static HBRUSH g_brBg = NULL;
 
@@ -99,8 +100,43 @@ static std::wstring SelfDir() {
     return (k == std::wstring::npos) ? std::wstring(L".") : s.substr(0, k);
 }
 
+static std::string VerOfExe(const std::wstring& exe);
+
+static std::wstring RegInstallDir() {
+    HKEY k = NULL;
+    std::wstring out;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PyEditor",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t b[MAX_PATH * 2] = L"";
+        DWORD sz = sizeof(b), ty = 0;
+        if (RegQueryValueExW(k, L"InstallLocation", NULL, &ty, (LPBYTE)b, &sz) == ERROR_SUCCESS)
+            out = b;
+        RegCloseKey(k);
+    }
+    return out;
+}
+
+// 先找自己所在目录，再问注册表，最后猜默认安装位置。
+// Updater 被单独拷出来用的时候，前一条必然落空，不至于直接判「读不到版本」。
 static std::string InstalledVer(const std::wstring& dir) {
-    std::wstring exe = dir + L"\\PyEditor.exe";
+    std::string v = VerOfExe(dir + L"\\PyEditor.exe");
+    if (!v.empty()) return v;
+    std::wstring rd = RegInstallDir();
+    if (!rd.empty()) {
+        v = VerOfExe(rd + L"\\PyEditor.exe");
+        if (!v.empty()) return v;
+    }
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    if (lad[0]) {
+        v = VerOfExe(std::wstring(lad) + L"\\Programs\\PyEditor\\PyEditor.exe");
+        if (!v.empty()) return v;
+    }
+    return std::string();
+}
+
+static std::string VerOfExe(const std::wstring& exe) {
     DWORD dummy = 0, sz = GetFileVersionInfoSizeW(exe.c_str(), &dummy);
     if (!sz) return std::string();
     std::vector<BYTE> buf(sz);
@@ -145,40 +181,100 @@ static std::string Field(const std::string& js, const char* key) {
     skipWs(p);
     if (p >= js.size() || js[p] != '"') return std::string();
     p++;
-    size_t e = js.find('"', p);
-    return (e == std::string::npos) ? std::string() : js.substr(p, e - p);
+    std::string o;
+    while (p < js.size()) {
+        char c = js[p];
+        if (c == '"') break;
+        if (c == '\\' && p + 1 < js.size()) {
+            char n = js[p + 1];
+            switch (n) {
+                case 'n': o += '\n'; break;
+                case 'r': o += '\r'; break;
+                case 't': o += '\t'; break;
+                case 'b': o += '\b'; break;
+                case 'f': o += '\f'; break;
+                case 'u': {                       // \uXXXX：够用的最小实现
+                    if (p + 5 < js.size()) {
+                        unsigned cp = 0;
+                        for (int k = 2; k < 6; k++) {
+                            char h = js[p + k];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                        }
+                        if (cp < 0x80) o += (char)cp;
+                        else if (cp < 0x800) {
+                            o += (char)(0xC0 | (cp >> 6));
+                            o += (char)(0x80 | (cp & 0x3F));
+                        } else {
+                            o += (char)(0xE0 | (cp >> 12));
+                            o += (char)(0x80 | ((cp >> 6) & 0x3F));
+                            o += (char)(0x80 | (cp & 0x3F));
+                        }
+                        p += 6;
+                        continue;
+                    }
+                    break;
+                }
+                default: o += n; break;
+            }
+            p += 2;
+            continue;
+        }
+        o += c;
+        p++;
+    }
+    return o;
 }
 
 // ── HTTP（WinINet：带超时，也不会像 urlmon 那样把线程挂死）────────
-static HINTERNET OpenUrl(const std::wstring& url) {
-    HINTERNET ses = InternetOpenW(L"PyEditUpdater/1.0", INTERNET_OPEN_TYPE_PRECONFIG,
+// 会话和请求必须成对关闭，以前只留一个静态 lastSes，最后一次永远关不掉。
+// 这里两个句柄一起交出去，用完 CloseUrl 一次性收干净。
+struct UrlConn {
+    HINTERNET ses = NULL;
+    HINTERNET req = NULL;
+    bool ok() const { return req != NULL; }
+};
+
+static UrlConn OpenUrl(const std::wstring& url) {
+    UrlConn c;
+    HINTERNET ses = InternetOpenW(L"PyEditUpdater/1.1", INTERNET_OPEN_TYPE_PRECONFIG,
                                   NULL, NULL, 0);
-    if (!ses) return NULL;
+    if (!ses) return c;
     DWORD to = 15000;
     InternetSetOptionW(ses, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
     InternetSetOptionW(ses, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
     DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
                   INTERNET_FLAG_KEEP_CONNECTION;
     HINTERNET r = InternetOpenUrlW(ses, url.c_str(), NULL, 0, flags, 0);
-    if (!r) { InternetCloseHandle(ses); return NULL; }
-    // 句柄要能同时关掉会话，这里把 ses 存进上下文太绕，直接用一个静态配对表
-    static HINTERNET lastSes = NULL;
-    if (lastSes) InternetCloseHandle(lastSes);
-    lastSes = ses;
-    return r;
+    if (!r) { InternetCloseHandle(ses); return c; }
+    c.ses = ses;
+    c.req = r;
+    return c;
 }
 
-static bool GetText(const std::wstring& url, std::string& out) {
-    HINTERNET r = OpenUrl(url);
-    if (!r) return false;
+static void CloseUrl(UrlConn& c) {
+    if (c.req) { InternetCloseHandle(c.req); c.req = NULL; }
+    if (c.ses) { InternetCloseHandle(c.ses); c.ses = NULL; }
+}
+
+static bool GetText(const std::wstring& url, std::string& out, int* httpCode = NULL) {
+    UrlConn c = OpenUrl(url);
+    if (!c.ok()) return false;
+    if (httpCode) {
+        DWORD sc = 0, sl = sizeof(sc);
+        if (HttpQueryInfoW(c.req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &sc, &sl, NULL))
+            *httpCode = (int)sc;
+    }
     char buf[4096];
     DWORD rd = 0;
     out.clear();
-    while (InternetReadFile(r, buf, sizeof(buf), &rd) && rd > 0) {
+    while (InternetReadFile(c.req, buf, sizeof(buf), &rd) && rd > 0) {
         out.append(buf, rd);
         if (out.size() > 1u << 20) break;
     }
-    InternetCloseHandle(r);
+    CloseUrl(c);
     return !out.empty();
 }
 
@@ -190,23 +286,98 @@ static unsigned long long ContentLength(HINTERNET r) {
     return 0;
 }
 
-static bool DownloadFile(const std::wstring& url, const std::wstring& dst) {
-    HINTERNET r = OpenUrl(url);
-    if (!r) return false;
-    unsigned long long total = ContentLength(r);
+// ── SHA-256（走 CryptoAPI，不自己写轮函数）──────────────────────
+static std::string Sha256HexFile(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return std::string();
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH hash = 0;
+    std::string hex;
+    if (CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
+        if (CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) {
+            std::vector<BYTE> buf(64 * 1024);
+            DWORD rd = 0;
+            bool ok = true;
+            while (ReadFile(f, buf.data(), (DWORD)buf.size(), &rd, NULL) && rd > 0) {
+                if (!CryptHashData(hash, buf.data(), rd, 0)) { ok = false; break; }
+            }
+            if (ok) {
+                BYTE dig[32];
+                DWORD dl = sizeof(dig);
+                if (CryptGetHashParam(hash, HP_HASHVAL, dig, &dl, 0)) {
+                    static const char* hx = "0123456789abcdef";
+                    hex.resize(64);
+                    for (int i = 0; i < 32; i++) {
+                        hex[i * 2] = hx[dig[i] >> 4];
+                        hex[i * 2 + 1] = hx[dig[i] & 15];
+                    }
+                }
+            }
+            CryptDestroyHash(hash);
+        }
+        CryptReleaseContext(prov, 0);
+    }
+    CloseHandle(f);
+    return hex;
+}
+
+static std::string LowerAscii(std::string v) {
+    for (auto& c : v) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return v;
+}
+
+// 更新过程中的问题都往这个文件里落一行，排查时不用靠猜
+static void UpdLog(const std::string& line) {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    if (!lad[0]) return;
+    std::wstring dir = std::wstring(lad) + L"\\PyEditor\\logs";
+    CreateDirectoryW((std::wstring(lad) + L"\\PyEditor").c_str(), NULL);
+    CreateDirectoryW(dir.c_str(), NULL);
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t name[MAX_PATH] = L"";
+    swprintf_s(name, L"%s\\updater-%04d%02d%02d.log", dir.c_str(), st.wYear, st.wMonth, st.wDay);
+    HANDLE f = CreateFileW(name, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char head[32];
+    sprintf_s(head, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    DWORD wr = 0;
+    SetFilePointer(f, 0, NULL, FILE_END);
+    WriteFile(f, head, (DWORD)strlen(head), &wr, NULL);
+    WriteFile(f, line.data(), (DWORD)line.size(), &wr, NULL);
+    WriteFile(f, "\r\n", 2, &wr, NULL);
+    CloseHandle(f);
+}
+
+// 第二个参数返回失败原因，调用方据此区分「没网」和「包不对」
+static bool DownloadFile(const std::wstring& url, const std::wstring& dst, std::wstring* why) {
+    UrlConn c = OpenUrl(url);
+    if (!c.ok()) { if (why) *why = L"net"; return false; }
+    DWORD sc = 0, sl = sizeof(sc);
+    if (HttpQueryInfoW(c.req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &sc, &sl, NULL) && sc != 200) {
+        CloseUrl(c);
+        if (why) *why = L"http" + std::to_wstring(sc);
+        UpdLog("download http " + std::to_string(sc));
+        return false;
+    }
+    unsigned long long total = ContentLength(c.req);
     HANDLE f = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) { InternetCloseHandle(r); return false; }
+    if (f == INVALID_HANDLE_VALUE) { CloseUrl(c); if (why) *why = L"file"; return false; }
 
-    if (!PostMessageW(g_hw, WM_UPD_PCT, 0, (LPARAM)(total ? 1 : 0))) { /* 窗口没了就照下 */ }
+    PostMessageW(g_hw, WM_UPD_PCT, 0, (LPARAM)(total ? 1 : 0));
 
     std::vector<char> buf(64 * 1024);
     unsigned long long got = 0;
     bool ok = true;
     for (;;) {
-        if (InterlockedCompareExchange(&g_cancel, 0, 0) != 0) { ok = false; break; }
+        if (InterlockedCompareExchange(&g_cancel, 0, 0) != 0) { ok = false; if (why) *why = L"cancel"; break; }
         DWORD rd = 0;
-        if (!InternetReadFile(r, buf.data(), (DWORD)buf.size(), &rd)) { ok = false; break; }
+        if (!InternetReadFile(c.req, buf.data(), (DWORD)buf.size(), &rd)) {
+            ok = false; if (why) *why = L"net"; break;
+        }
         if (rd == 0) break;
         DWORD wr = 0;
         WriteFile(f, buf.data(), rd, &wr, NULL);
@@ -216,26 +387,74 @@ static bool DownloadFile(const std::wstring& url, const std::wstring& dst) {
         PostMessageW(g_hw, WM_UPD_PCT, (WPARAM)pct, (LPARAM)(total ? 1 : 0));
     }
     CloseHandle(f);
-    InternetCloseHandle(r);
-    if (!ok || got < 3ull * 1024 * 1024) { DeleteFileW(dst.c_str()); return false; }
+    CloseUrl(c);
+
+    if (!ok) { DeleteFileW(dst.c_str()); return false; }
+    if (got < 3ull * 1024 * 1024) {
+        UpdLog("download too small: " + std::to_string(got));
+        DeleteFileW(dst.c_str());
+        if (why) *why = L"size";
+        return false;
+    }
+    // 清单给了哈希就必须对得上；CDN 缓存错包、下到半截、被人换过包，都在这一步拦下
+    if (!g_sha.empty()) {
+        std::string h = Sha256HexFile(dst);
+        std::string want = LowerAscii(g_sha);
+        if (h != want) {
+            UpdLog("sha mismatch got=" + h + " want=" + want);
+            DeleteFileW(dst.c_str());
+            if (why) *why = L"sha";
+            return false;
+        }
+        UpdLog("sha ok " + h);
+    } else {
+        UpdLog("sha256 absent in manifest, skip verify (size=" + std::to_string(got) + ")");
+    }
     return true;
 }
 
 // ── 后台线程 ────────────────────────────────────────────────────
-static DWORD WINAPI CheckWork(LPVOID) {
-    std::string best, bestVer;
-    std::string cur = InstalledVer(SelfDir());
+// 统一的一轮「问所有源」，顺手记诊断，出错时能看清是哪个源、哪一步
+static std::string QuerySources(const std::string& cur, const std::string& skip,
+                                std::string& bestVer, bool& anyNet, bool& anyParse) {
+    std::string best;
+    anyNet = false;
+    anyParse = false;
     for (int i = 0; i < 5; i++) {
         std::string js;
-        if (!GetText(BustCache(kJ[i]), js)) continue;
-        js = updjson::Normalize(js);
-        if (js.empty()) continue;
-        std::string v = Field(js, "ver");
-        if (v.empty()) continue;
-        if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
-        // 已经比本机高了就不用再问后面的源（jsDelivr 缓存滞后时靠这个跳过）
-        if (!cur.empty() && CmpVer(v, cur) > 0) break;
+        int code = 0;
+        bool got = GetText(BustCache(kJ[i]), js, &code);
+        if (!got) {
+            anyNet = true;
+            UpdLog("src" + std::to_string(i) + " net fail http=" + std::to_string(code));
+            continue;
+        }
+        std::string norm = updjson::Normalize(js);
+        if (norm.empty()) {
+            anyParse = true;
+            UpdLog("src" + std::to_string(i) + " parse fail len=" + std::to_string(js.size()) +
+                   " http=" + std::to_string(code));
+            continue;
+        }
+        std::string v = Field(norm, "ver");
+        if (v.empty()) {
+            anyParse = true;
+            UpdLog("src" + std::to_string(i) + " no ver field");
+            continue;
+        }
+        UpdLog("src" + std::to_string(i) + " ok ver=" + v);
+        if (!skip.empty() && CmpVer(v, skip) == 0) continue;   // 回退掉的版本别再推
+        if (best.empty() || CmpVer(v, bestVer) > 0) { best = norm; bestVer = v; }
+        if (!cur.empty() && CmpVer(v, cur) > 0) break;   // 已经比本机高，后面不用问了
     }
+    return best;
+}
+
+static DWORD WINAPI CheckWork(LPVOID) {
+    std::string bestVer, cur = InstalledVer(SelfDir());
+    bool anyNet = false, anyParse = false;
+    std::string best = QuerySources(cur, std::string(), bestVer, anyNet, anyParse);
+    if (best.empty() && anyParse && !anyNet) best = "!PARSE";   // 让 UI 知道是格式坏了，不是没网
     std::string* p = new std::string(best);
     if (!PostMessageW(g_hw, WM_UPD_INFO, best.empty() ? 0 : 1, (LPARAM)p)) delete p;
     return 0;
@@ -247,8 +466,11 @@ static DWORD WINAPI DownloadWork(LPVOID) {
     std::wstring sf = std::wstring(tmp) + L"PyEditSetup_" + g_wnew + L".exe";
     DeleteFileW(sf.c_str());
     std::wstring wurl(g_url.begin(), g_url.end());
-    bool ok = DownloadFile(wurl, sf);
-    if (!ok) sf.clear();
+    std::wstring why;
+    bool ok = DownloadFile(wurl, sf, &why);
+    if (!ok) {
+        sf = why;          // 借用这个字段把失败原因带回 UI
+    }
     std::wstring* p = new std::wstring(sf);
     if (!PostMessageW(g_hw, WM_UPD_FILE, ok ? 1 : 0, (LPARAM)p)) delete p;
     return 0;
@@ -568,6 +790,11 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetState(ST_FAIL);
             return 0;
         }
+        if (js == "!PARSE") {
+            g_err = L"更新信息格式坏了：源能连上，但解析不出内容";
+            SetState(ST_FAIL);
+            return 0;
+        }
         std::string newest = Field(js, "ver");
         std::string cur = InstalledVer(SelfDir());
         if (newest.empty() || cur.empty()) {
@@ -587,6 +814,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetState(ST_FAIL);
             return 0;
         }
+        g_sha = Field(js, "sha256");     // 旧清单没这个字段就留空，下载时只做大小校验
         SetState(ST_NEW);
         return 0;
     }
@@ -602,9 +830,25 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         std::wstring* p = (std::wstring*)l;
         std::wstring sf = p ? *p : std::wstring();
         delete p;
-        if (w != 1 || sf.empty()) {
+        if (w != 1) {
             if (InterlockedCompareExchange(&g_cancel, 0, 0) != 0) { SetState(ST_NEW); return 0; }
-            g_err = L"安装包没下下来（网络断了或者文件不对）";
+            if (sf == L"sha") {
+                g_err = L"安装包校验没通过，已经删掉了，重试一次";
+                UpdLog("UI: sha fail");
+            } else if (sf == L"size") {
+                g_err = L"下到的安装包不完整，已经删掉了，重试一次";
+            } else if (sf.rfind(L"http", 0) == 0) {
+                g_err = L"下载失败（服务器返回 " + sf.substr(4) + L"），稍后再试";
+            } else if (sf == L"file") {
+                g_err = L"写不进临时目录，检查一下磁盘空间";
+            } else {
+                g_err = L"安装包没下下来（网络断了），稍后再试";
+            }
+            SetState(ST_FAIL);
+            return 0;
+        }
+        if (sf.empty()) {
+            g_err = L"安装包没下下来，稍后再试";
             SetState(ST_FAIL);
             return 0;
         }
@@ -744,20 +988,10 @@ static std::string ReadIgnoreVer() {
 }
 
 static int RunSilentCheck() {
-    std::string best, bestVer;
-    std::string cur = InstalledVer(SelfDir());
+    std::string bestVer, cur = InstalledVer(SelfDir());
     std::string skip = ReadIgnoreVer();
-    for (int i = 0; i < 5; i++) {
-        std::string js;
-        if (!GetText(BustCache(kJ[i]), js)) continue;
-        js = updjson::Normalize(js);
-        if (js.empty()) continue;
-        std::string v = Field(js, "ver");
-        if (v.empty()) continue;
-        if (!skip.empty() && CmpVer(v, skip) == 0) continue;   // 用户回退掉的那版，别再推
-        if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
-        if (!cur.empty() && CmpVer(v, cur) > 0) break;   // 已经比本机高了，不用再问后面的源
-    }
+    bool anyNet = false, anyParse = false;
+    std::string best = QuerySources(cur, skip, bestVer, anyNet, anyParse);
 
     wchar_t lad[MAX_PATH * 2] = L"";
     GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);

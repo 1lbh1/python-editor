@@ -984,7 +984,27 @@ static void BackupCurrentInstall(const std::wstring& dir) {
     PruneBackups(2);
 }
 
+// 更新器下载的安装包落在 %TEMP%\PyEditSetup_<版本>.exe，装完不删会一直堆着。
+// 这里顺手扫一遍，把自己以外的同款临时包清掉（自己正在跑，删不动）。
+static void PurgeTempSetups() {
+    wchar_t self[MAX_PATH * 2] = L"";
+    GetModuleFileNameW(NULL, self, MAX_PATH * 2);
+    wchar_t tmp[MAX_PATH] = L"";
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring pat = std::wstring(tmp) + L"PyEditSetup_*.exe";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring full = std::wstring(tmp) + fd.cFileName;
+        if (_wcsicmp(full.c_str(), self) == 0) continue;
+        DeleteFileW(full.c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 static bool DoInstall(const std::wstring& dir) {
+    PurgeTempSetups();
     // 递归创建目录，父目录不存在也能建
     SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
     if (!PathFileExistsW(dir.c_str())) return false;

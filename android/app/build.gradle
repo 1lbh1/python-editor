@@ -1,0 +1,53 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+
+android {
+    namespace 'com.pyedit.mobile'
+    compileSdk 33
+    buildToolsVersion '33.0.2'
+
+    defaultConfig {
+        applicationId 'com.pyedit.mobile'
+        minSdk 24
+        targetSdk 33
+        versionCode 1
+        versionName '1.0.0'
+        ndk {
+            // 现在手机基本全是 arm64，只打这一种，包能小一半
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        // 没有自己的证书，就用调试证书签：能正常装、能覆盖升级，只是商店传不上去
+        release {
+            storeFile file(System.getProperty("user.home") + "/.android/debug.keystore")
+            storePassword "android"
+            keyAlias "androiddebugkey"
+            keyPassword "android"
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version '3.11'
+        pip {
+            // 只带标准库，不装第三方包；要装就写在这里
+        }
+    }
+}

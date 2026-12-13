@@ -1,1 +1,1 @@
-{"ver":"1.6.1","setup":"https://aka.doubaocdn.com/s/xVMyb9FgIe","page":"https://github.com/1lbh1/python-editor","note":"1.6.1 库管理换新界面：卡片列表、搜索框、来源标签、反馈入口；更新信息改双份加密 JSON"}
+{"ver": "1.6.2", "setup": "https://aka.doubaocdn.com/s/E9KPpbUDka", "page": "https://github.com/1lbh1/python-editor", "note": "1.6.2 修启动被打不开：校验只认核心库，缺组件/版本号对不上不再拦启动；自动修复加了防循环（十分钟一次），不会再「启动→下安装包→又启动」转圈；自动检查改成拉起 Updater.exe /silent 写 update.state，界面加载完再读文件弹窗；检查/下载卡住 30 秒自动解开，修「更新一次后再也查不到更新」"}

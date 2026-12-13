@@ -993,6 +993,7 @@ static bool DoInstall(const std::wstring& dir) {
         if (!bad.empty()) g_verBad = bad;   // 只记录，不打断安装：装完再提示，别把用户卡在半路
     }
     SetProgress(g_hProg, 100);
+    if (g_hMain) UpdateWindow(g_hMain);   // 先把满格进度画出来，再弹完成提示
 
     // 安装完成标记：记下这一版装完了，下次启动能一眼看出是不是半截中断的安装
     {
@@ -1401,7 +1402,8 @@ static void FinishAndRun(const std::wstring& dir) {
         std::wstring m = L"这些组件没能更新到 " + PackVersionText() + L"：\n" + g_verBad +
                          L"\n\n程序已经装好了，但这几个还是旧版本。"
                          L"\n把它们全部关掉（或者重启一次电脑）再跑一遍安装包就能修好。";
-        MessageBoxW(g_hMain, m.c_str(), L"组件版本没对上", MB_ICONWARNING);
+        MessageBoxW(g_hMain, m.c_str(), L"组件版本没对上",
+                    MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
         g_verBad.clear();
     }
     if (g_editorWasRunning) {
@@ -1414,7 +1416,8 @@ static void FinishAndRun(const std::wstring& dir) {
     int r = MessageBoxW(g_hMain,
         L"安装完成。\n\n已经在桌面和开始菜单创建了快捷方式，\n"
         L"也可以在「设置 → 应用 → 已安装的应用」里卸载。\n\n要现在打开 Python 编辑器吗？",
-        L"安装完成", MB_YESNO | MB_ICONINFORMATION);
+        L"安装完成",
+        MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
     if (r == IDYES) {
         std::wstring exe = dir + L"\\PyEditor.exe";
         ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);

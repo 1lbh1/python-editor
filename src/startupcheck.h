@@ -64,35 +64,56 @@ static inline bool SameMajorMinor(const char* a, const char* b) {
     return ai[0] == bi[0] && ai[1] == bi[1];
 }
 
-// 通过返回空串；否则返回一句原因
-static inline std::wstring Why(const std::wstring& dir, const char* wantTag) {
+// 校验结果：fatal 才拦启动；warn 只是记一笔，不影响启动。
+// 老版本升上来经常是「组件版本对不上」这种情况，以前一律拦死，
+// 结果跨几个版本更新后程序直接打不开 —— 那属于自己把自己砖了。
+struct Result {
+    bool fatal = false;
+    std::wstring why;    // fatal 的原因，或者 warn 的描述
+};
+
+static inline Result Check(const std::wstring& dir, const char* wantTag) {
+    Result r;
+
+    // 组件缺失/截断只记警告：PySettings / PyLibMgr 缺了，主程序照样能写代码，
+    // 顶多点开「库管理」时报错，没必要连主界面都不给进。
     for (int i = 0; i < kNeedCount; i++) {
         std::wstring p = dir + L"\\" + kNeed[i].name;
-        if (!BigEnough(p, kNeed[i].minBytes))
-            return std::wstring(L"缺少文件：") + kNeed[i].name;
+        if (!BigEnough(p, kNeed[i].minBytes)) {
+            if (!r.why.empty()) r.why += L"、";
+            r.why += L"缺少 ";
+            r.why += kNeed[i].name;
+            r.why += L"（不影响启动）";
+        }
     }
 
-    // 核心 DLL：能加载、导出在、ABI 对得上、主次版本对得上。
-    // 加载成功后故意不 FreeLibrary —— 运行期就真靠着它。
-    //
-    // 这里以前是拿完整版本号死磕（1.4.9 的 exe 配 1.4.6 的 dll 就直接拒绝启动），
-    // 结果某个安装包忘了重编 dll，装完整个程序都打不开。改成：
-    //   · 真正的兼容性由 PyEditCoreAbi 负责（改接口才动它）
-    //   · 版本只比主次号（1.5.x 的 exe 配 1.5.y 的 dll 允许）
-    // 这样补丁版就算漏带 dll，也不会变砖。
+    // 核心 DLL 是唯一真致命项：主程序直接调它的导出，加载不了/ABI 不对就别挣扎了。
     std::wstring dll = dir + L"\\pyedit_core.dll";
     HMODULE h = LoadLibraryW(dll.c_str());
-    if (!h) return std::wstring(L"核心库加载不了：pyedit_core.dll");
+    if (!h) {
+        r.fatal = true;
+        r.why = L"核心库加载不了：pyedit_core.dll";
+        return r;
+    }
     typedef const char* (*TagFn)(void);
     typedef int (*AbiFn)(void);
     TagFn fn = (TagFn)GetProcAddress(h, "PyEditCoreTag");
     AbiFn abi = (AbiFn)GetProcAddress(h, "PyEditCoreAbi");
-    if (!fn || !abi) return std::wstring(L"核心库是坏的：pyedit_core.dll");
-    if (abi() != 4) return std::wstring(L"核心库版本对不上：pyedit_core.dll");
-    const char* tag = fn();
-    if (!tag || !SameMajorMinor(tag, wantTag))
-        return std::wstring(L"组件版本对不上：pyedit_core.dll");
-    return std::wstring();
+    if (!fn || !abi) {
+        r.fatal = true;
+        r.why = L"核心库是坏的：pyedit_core.dll";
+        return r;
+    }
+    if (abi() != 4) {
+        r.fatal = true;
+        r.why = L"核心库接口不兼容：pyedit_core.dll";
+        return r;
+    }
+    // 版本号只用于显示：跟主程序主次号不一致也放行。
+    // 导出和 ABI 都对得上，功能就是能用的，版本字符串不同不该把程序拦在门外。
+    (void)wantTag;
+    (void)fn;
+    return r;
 }
 
 // 6 秒没人点确定就自己关掉，不卡在那儿
@@ -108,7 +129,7 @@ static BOOL CALLBACK CloseOwnDialogProc(HWND h, LPARAM lp) {
 
 static DWORD WINAPI AutoCloseProc(LPVOID param) {
     (void)param;
-    Sleep(6000);
+    Sleep(12000);
     bool found = false;
     EnumWindows(CloseOwnDialogProc, (LPARAM)&found);
     return 0;
@@ -225,23 +246,54 @@ static inline bool AutoRepair(const std::wstring& dir) {
     return true;
 }
 
-// 主程序入口第一件事就调它
+// 主程序入口第一件事就调它。
+// 规矩（改过的）：只有核心库真的坏了才拦；而且自动修复最多十分钟一次，
+// 免得「校验失败 → 下安装包 → 装完再启动 → 又校验失败」自己转圈。
 static inline bool Verify(const char* wantTag) {
     std::wstring dir = ExeDir();
-    std::wstring why = Why(dir, wantTag);
-    if (why.empty()) return true;
+    Result r = Check(dir, wantTag);
+    if (!r.fatal) return true;
 
-    // 先试一把自动修复：能从 GitHub 拿到安装包直链，就自己下一个静默装回去。
-    // 装完安装程序会把主程序重新拉起来，这里直接安静退出，不给用户看报错。
-    if (AutoRepair(dir)) return false;
+    wchar_t lad[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    std::wstring flag = std::wstring(lad) + L"\\PyEditor\\repair.flag";
 
-    std::wstring msg = L"文件校验未通过，程序不会启动。\n\n";
-    msg += why;
-    msg += L"\n\n请重新安装「Python 编辑器」（覆盖安装就行，标签和设置不会丢）。";
+    // 十分钟内已经自动修过一次还没修好：别再下一遍安装包了，直接问人
+    bool recentRepair = false;
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        ZeroMemory(&fa, sizeof(fa));
+        if (GetFileAttributesExW(flag.c_str(), GetFileExInfoStandard, &fa)) {
+            FILETIME now;
+            GetSystemTimeAsFileTime(&now);
+            ULARGE_INTEGER a, b;
+            a.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+            a.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+            b.LowPart = now.dwLowDateTime;
+            b.HighPart = now.dwHighDateTime;
+            unsigned long long d = (b.QuadPart - a.QuadPart) / 10000000ull;
+            if (d < 600) recentRepair = true;
+        }
+    }
+
+    if (!recentRepair && AutoRepair(dir)) {
+        CreateDirectoryW((std::wstring(lad) + L"\\PyEditor").c_str(), NULL);
+        HANDLE f = CreateFileW(flag.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_HIDDEN, NULL);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        return false;
+    }
+
+    std::wstring msg = L"程序的核心文件有问题，正常启动可能会崩。\n\n";
+    msg += r.why;
+    msg += L"\n\n点「是」强行启动试试（能进就先去设置里检查更新，或重装一次安装包）；"
+           L"点「否」直接退出。";
     HANDLE t = CreateThread(NULL, 0, AutoCloseProc, NULL, 0, NULL);
     if (t) CloseHandle(t);
-    MessageBoxW(NULL, msg.c_str(), L"文件校验未通过", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
-    Sleep(700);
+    int id = MessageBoxW(NULL, msg.c_str(), L"核心文件有问题", MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND);
+    DeleteFileW(flag.c_str());
+    if (id == IDYES) return true;
+    Sleep(400);
     return false;
 }
 

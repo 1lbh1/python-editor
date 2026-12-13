@@ -268,6 +268,8 @@ static void ApplyThemeColors() {
 #define IDT_SESS       104   // 会话定时落盘
 #define IDT_SHOWFIX    105   // 启动后兜底把窗口从“意外最小化”里拉出来
 #define IDT_UPDATE     106   // 启动 4 秒后自动查一次更新（24 小时内只查一次）
+#define IDT_UPDSTATE   107   // 等 Updater.exe /silent 把结果写进 update.state
+#define IDT_UPDWATCH   108   // 看门狗：检查/下载卡住超过 30 秒就解开，别让「检查更新」永久失效
 
 // 自动更新：后台线程只做网络，界面相关的活全部 PostMessage 回主线程做
 #define WM_UPD_FOUND  (WM_APP + 73)   // lParam = new std::string(json 文本)
@@ -275,6 +277,9 @@ static void ApplyThemeColors() {
 #define WM_UPD_READY  (WM_APP + 75)   // wParam = 1 下载成功；lParam = new std::wstring(安装包路径)
 static bool  g_updInteractive = false;   // 这次是手动点的，还是启动后自动查的
 static bool  g_updBusy = false;          // 正在查 / 正在下，别重复起线程
+static bool  g_updDownloading = false;   // 已经进入下载阶段（这阶段不复位 busy）
+static DWORD g_updBusyTick = 0;          // busy 是什么时候置上的，看门狗用
+static DWORD g_updChildTick = 0;         // Updater.exe /silent 是什么时候拉起来的
 static std::string  g_updUrl;            // 待下载的安装包地址
 static std::string  g_updVer;            // 待安装的版本号
 static std::wstring g_updOldTitle;       // 下载期间被临时改掉的窗口标题
@@ -2385,6 +2390,9 @@ static void OpenSmart(const std::wstring& path);
 static std::wstring PrefsPath();
 static void StartUpdateCheck(bool interactive);
 static void AutoUpdateTick();
+static void PollUpdState();
+static std::wstring UpdStatePath();
+static std::wstring UpdStampPath();
 static std::wstring HttpGetTextTo(const std::wstring& url, const wchar_t* tmpName);
 static void EnsureVersionFile();
 static void SelfCheckInstall();
@@ -5805,6 +5813,21 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         } else if (wParam == IDT_UPDATE) {
             KillTimer(hWnd, IDT_UPDATE);
             AutoUpdateTick();
+        } else if (wParam == IDT_UPDSTATE) {
+            PollUpdState();
+        } else if (wParam == IDT_UPDWATCH) {
+            // 网络卡住（URLDownloadToFile 没有超时）时，线程永远不回来，
+            // g_updBusy 一直是 true，之后点「检查更新」全被挡掉 —— 这就是
+            // 「更新完再也不提示」的一个重要原因。这里兜底解开。
+            if (g_updBusy && !g_updDownloading && GetTickCount() - g_updBusyTick > 30000) {
+                g_updBusy = false;
+                DeleteFileW(UpdStampPath().c_str());   // 今天没查成，下次启动再试
+                if (g_updInteractive)
+                    MessageBoxW(hWnd, L"检查更新超时了（网络太慢或被挡住），过会儿再试一次。",
+                                L"检查更新", MB_ICONINFORMATION);
+                g_updInteractive = false;
+                KillTimer(hWnd, IDT_UPDWATCH);
+            }
         } else if (wParam == IDT_SHOWFIX) {
             // 兜底：有的启动方式（快捷方式、计划任务、ShellExecute/RunAs）会把窗口
             // 以“最小化”投出来，第一次 ShowWindow 还会被 STARTUPINFO 覆盖。这里再确认一遍。
@@ -5841,6 +5864,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         std::string* p = (std::string*)lParam;
         bool inter = g_updInteractive;
         g_updBusy = false;
+        KillTimer(hWnd, IDT_UPDWATCH);
         if (p) {
             std::string js = *p;
             delete p;
@@ -5851,6 +5875,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_UPD_FAIL:
         g_updBusy = false;
+        KillTimer(hWnd, IDT_UPDWATCH);
         if (g_updInteractive)
             MessageBoxW(hWnd, L"连不上更新服务器（可能没网或被墙），过会再试。",
                         L"检查更新", MB_ICONINFORMATION);
@@ -7881,6 +7906,8 @@ static void HandleUpdateJson(const std::string& plain, bool interactive) {
     g_updUrl = setupUrl;
     g_updVer = newest;
     g_updBusy = true;
+    g_updDownloading = true;      // 下载阶段不参与看门狗超时
+    g_updBusyTick = GetTickCount();
     {
         wchar_t t[MAX_PATH * 2] = L"";
         GetWindowTextW(g_hMain, t, MAX_PATH * 2);
@@ -7925,6 +7952,8 @@ static DWORD WINAPI UpdateCheckProc(LPVOID) {
 // 主线程：安装包已经躺在磁盘上了，存会话、交安装程序、退出
 static void ApplyDownloadedSetup(const std::wstring& file, bool ok) {
     g_updBusy = false;
+    g_updDownloading = false;
+    KillTimer(g_hMain, IDT_UPDWATCH);
     if (!g_updOldTitle.empty()) { SetWindowTextW(g_hMain, g_updOldTitle.c_str()); g_updOldTitle.clear(); }
 
     if (!ok || file.empty()) {
@@ -7964,13 +7993,26 @@ static void StartUpdateCheck(bool interactive) {
         return;
     }
     g_updBusy = true;
+    g_updDownloading = false;
+    g_updBusyTick = GetTickCount();
     g_updInteractive = interactive;
+    SetTimer(g_hMain, IDT_UPDWATCH, 2000, NULL);
     HANDLE th = CreateThread(NULL, 0, UpdateCheckProc, NULL, 0, NULL);
     if (th) CloseHandle(th);
-    else g_updBusy = false;
+    else { g_updBusy = false; KillTimer(g_hMain, IDT_UPDWATCH); }
 }
 
-// 启动后的自动检查：24 小时只查一次
+// Updater.exe /silent 把检查结果写在这里（格式：json 原文 + cur= + checked=1）
+static std::wstring UpdStatePath() {
+    wchar_t lad[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    return std::wstring(lad) + L"\\PyEditor\\update.state";
+}
+
+// 启动后的自动检查：24 小时只查一次。
+// 这里不再让主程序自己开线程去撞网络 —— 启动阶段任何阻塞都会显得像「卡死」。
+// 改成把 Updater.exe 带上 /silent 拉起来（隐藏窗口、不等它），它写 update.state，
+// 主线程过一会儿去读文件，界面上再弹「发现新版本」。
 static void AutoUpdateTick() {
     std::wstring stamp = UpdStampPath();
     __int64 last = 0;
@@ -7986,7 +8028,50 @@ static void AutoUpdateTick() {
         sprintf_s(buf, "%lld", (long long)now);
         WriteWholeFile(stamp, std::string(buf));
     }
-    StartUpdateCheck(false);
+
+    std::wstring upd = InstDirPath() + L"\\Updater.exe";
+    if (!PathFileExistsW(upd.c_str())) {          // 老安装里没这个组件：退回内置检查
+        StartUpdateCheck(false);
+        return;
+    }
+    DeleteFileW(UpdStatePath().c_str());          // 先清掉上次的结果，免得读到旧的
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring cmd = L"\"" + upd + L"\" /silent";
+    if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                       NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        g_updChildTick = GetTickCount();
+        SetTimer(g_hMain, IDT_UPDSTATE, 900, NULL);
+    } else {
+        StartUpdateCheck(false);                  // 拉不起来（被杀软拦了？）就自己查
+    }
+}
+
+// 主线程：轮询 Updater 写出来的结果文件
+static void PollUpdState() {
+    HWND hWnd = g_hMain;
+    std::string raw;
+    bool has = ReadWholeFile(UpdStatePath(), raw) && !raw.empty();
+    if (!has) {
+        if (GetTickCount() - g_updChildTick > 25000) KillTimer(hWnd, IDT_UPDSTATE);
+        return;
+    }
+    KillTimer(hWnd, IDT_UPDSTATE);
+    DeleteFileW(UpdStatePath().c_str());
+
+    std::string ver = JsonField(raw, "ver");
+    if (ver.empty()) return;                      // 已是最新 / 检查失败，安静收工
+
+    // 还是走原来的那套：解析、比版本、弹三选项框、用户同意后自己下载安装
+    HandleUpdateJson(raw, false);
 }
 
 // 单独一个临时文件名，免得跟“下载 Python”抢同一个中转文件

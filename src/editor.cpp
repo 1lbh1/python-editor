@@ -8061,7 +8061,12 @@ static void PollUpdState() {
     std::string raw;
     bool has = ReadWholeFile(UpdStatePath(), raw) && !raw.empty();
     if (!has) {
-        if (GetTickCount() - g_updChildTick > 25000) KillTimer(hWnd, IDT_UPDSTATE);
+        if (GetTickCount() - g_updChildTick > 40000) {
+            // 更新器没写出结果（网络慢/被杀软拦）：撤掉时间戳，下次启动重试，
+            // 别因为一次没查成就把今天锁过去。
+            KillTimer(hWnd, IDT_UPDSTATE);
+            DeleteFileW(UpdStampPath().c_str());
+        }
         return;
     }
     KillTimer(hWnd, IDT_UPDSTATE);

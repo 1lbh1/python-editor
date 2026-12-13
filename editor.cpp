@@ -8518,26 +8518,46 @@ static bool IntegrityGate() {
     bool hasRescue = PathFileExistsW(rescue.c_str());
 
     if (hasChk) {
-        int r = MessageBoxW(NULL, L"文件完整性检查程序还没跑完。\n\n现在重新做一次检查吗？",
+        // 先自己悄悄跑一次（十个文件算哈希，几十毫秒）：跑通了就当没事发生，
+        // 不弹窗、不打断。只有跑了还不通过、或者根本没跑起来，才轮到下面的提示。
+        HANDLE map = integrity::CreateBit();
+        STARTUPINFOW si;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&pi, sizeof(pi));
+        std::wstring cmd = L"\"" + chk + L"\"";
+        if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            bool ok = integrity::WaitBit(5000);
+            WaitForSingleObject(pi.hProcess, 1500);
+            CloseHandle(pi.hProcess);
+            if (map) CloseHandle(map);
+            if (ok) return true;
+        } else if (map) CloseHandle(map);
+
+        // 检查程序没跑起来（被杀软拦了？）：这一种才问要不要再试
+        int r = MessageBoxW(NULL, L"文件完整性检查程序没能启动。\n\n再试一次吗？",
                             L"文件完整性", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
         if (r == IDYES) {
-            HANDLE map = integrity::CreateBit();
-            STARTUPINFOW si;
-            ZeroMemory(&si, sizeof(si));
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi;
-            ZeroMemory(&pi, sizeof(pi));
-            std::wstring cmd = L"\"" + chk + L"\"";
-            if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-                CloseHandle(pi.hThread);
-                bool ok = integrity::WaitBit(9000);
-                WaitForSingleObject(pi.hProcess, 2000);
-                CloseHandle(pi.hProcess);
-                if (map) CloseHandle(map);
-                if (ok) return true;
-            } else if (map) CloseHandle(map);
+            HANDLE m2 = integrity::CreateBit();
+            STARTUPINFOW si2;
+            ZeroMemory(&si2, sizeof(si2));
+            si2.cb = sizeof(si2);
+            si2.dwFlags = STARTF_USESHOWWINDOW;
+            si2.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi2;
+            ZeroMemory(&pi2, sizeof(pi2));
+            if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si2, &pi2)) {
+                CloseHandle(pi2.hThread);
+                bool ok2 = integrity::WaitBit(9000);
+                WaitForSingleObject(pi2.hProcess, 1500);
+                CloseHandle(pi2.hProcess);
+                if (m2) CloseHandle(m2);
+                if (ok2) return true;
+            } else if (m2) CloseHandle(m2);
         }
     }
 

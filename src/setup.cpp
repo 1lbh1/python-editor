@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <wchar.h>
 #include "miniz.h"
 
@@ -63,6 +64,7 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 #define RES_UNINST  108
 #define RES_UPD     110   // 独立更新检测程序 Updater.exe（没有版本号，更新时不动它）
 #define RES_SHELL   111   // 命令行入口 PyEditShell.exe，双击直接进 Python
+#define RES_RESCUE  112   // 应急修复程序 PyEditRescue.exe：装完打不开时双击它，自动重装或回退
 #define RES_CORE    109   // 自带核心动态库 pyedit_core.dll   // 独立卸载程序（垃圾桶图标，装的时候释放成 Uninstall.exe）
 #define RES_PYRT    200   // 内置 Python 运行时（runtime.zip，11 MB）
 #define RT_RCDATA_ID 10
@@ -891,6 +893,97 @@ static void MarkAnnouncePending() {
     }
 }
 
+// ---------------- 覆盖前备份上一版（给应急修复程序回退用） ----------------
+// 只留最近两份，多了占地方；备份的是组件本体，个人文件（项目、会话、prefs）不在里面。
+static std::wstring BackupRootDir() {
+    wchar_t lad[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    std::wstring d = std::wstring(lad) + L"\\PyEditor";
+    return d + L"\\backup";
+}
+
+static std::string ReadExeVersionText(const std::wstring& exe) {
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(exe.c_str(), &dummy);
+    if (!sz) return std::string();
+    std::vector<char> buf(sz);
+    if (!GetFileVersionInfoW(exe.c_str(), 0, sz, buf.data())) return std::string();
+    VS_FIXEDFILEINFO* fi = NULL;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", (void**)&fi, &len) || !fi) return std::string();
+    char out[64];
+    sprintf_s(out, "%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
+              HIWORD(fi->dwFileVersionLS));
+    return std::string(out);
+}
+
+// 只保留最新 maxKeep 份备份
+static void PruneBackups(int maxKeep) {
+    std::wstring root = BackupRootDir();
+    struct Item { std::wstring path; FILETIME t; };
+    std::vector<Item> v;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        v.push_back({ root + L"\\" + fd.cFileName, fd.ftLastWriteTime });
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if ((int)v.size() <= maxKeep) return;
+    std::sort(v.begin(), v.end(), [](const Item& a, const Item& b) {
+        return CompareFileTime(&a.t, &b.t) > 0;     // 新的在前
+    });
+    for (size_t i = maxKeep; i < v.size(); i++) {
+        WIN32_FIND_DATAW f2;
+        HANDLE h2 = FindFirstFileW((v[i].path + L"\\*").c_str(), &f2);
+        if (h2 != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(f2.cFileName, L".") == 0 || wcscmp(f2.cFileName, L"..") == 0) continue;
+                DeleteFileW((v[i].path + L"\\" + f2.cFileName).c_str());
+            } while (FindNextFileW(h2, &f2));
+            FindClose(h2);
+        }
+        RemoveDirectoryW(v[i].path.c_str());
+    }
+}
+
+static void BackupCurrentInstall(const std::wstring& dir) {
+    std::wstring exe = dir + L"\\PyEditor.exe";
+    if (!PathFileExistsW(exe.c_str())) return;                  // 全新安装，没有可备份的
+    std::string ver = ReadExeVersionText(exe);
+    if (ver.empty()) return;
+
+    std::wstring root = BackupRootDir();
+    {
+        wchar_t lad[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+        CreateDirectoryW((std::wstring(lad) + L"\\PyEditor").c_str(), NULL);
+    }
+    CreateDirectoryW(root.c_str(), NULL);
+    std::wstring dst = root + L"\\" + std::wstring(ver.begin(), ver.end());
+    CreateDirectoryW(dst.c_str(), NULL);
+
+    static const wchar_t* kFiles[] = {
+        L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe", L"Updater.exe",
+        L"PyEditLaunch.exe", L"PyEditShell.exe", L"pyedit_core.dll", L"Uninstall.exe"
+    };
+    for (int i = 0; i < 8; i++) {
+        std::wstring src = dir + L"\\" + kFiles[i];
+        if (!PathFileExistsW(src.c_str())) continue;
+        CopyFileW(src.c_str(), (dst + L"\\" + kFiles[i]).c_str(), FALSE);
+    }
+    HANDLE f = CreateFileW((dst + L"\\ver.txt").c_str(), GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(f, ver.data(), (DWORD)ver.size(), &w, NULL);
+        CloseHandle(f);
+    }
+    PruneBackups(2);
+}
+
 static bool DoInstall(const std::wstring& dir) {
     // 递归创建目录，父目录不存在也能建
     SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
@@ -935,6 +1028,8 @@ static bool DoInstall(const std::wstring& dir) {
     if (!ExtractResRetry(g_hInst, RES_LAUNCH, dir + L"\\PyEditLaunch.exe")) return false;
     // 命令行入口：双击就是一个干净的 Python shell，不加载编辑器界面
     if (!ExtractResRetry(g_hInst, RES_SHELL, dir + L"\\PyEditShell.exe")) return false;
+    // 应急修复程序：装完打不开的时候，双击它就能自动重装 / 回退
+    ExtractResRetry(g_hInst, RES_RESCUE, dir + L"\\PyEditRescue.exe");
     // 内置 Python 运行时（首次安装解压一份，更新时已存在就跳过）
     if (!ExtractPythonRuntime(dir)) g_pyBad = true;   // 解不出来要告诉用户，别装完才发现“运行”用不了
     SetProgress(g_hProg, 84);
@@ -1154,9 +1249,10 @@ static void PartialRemoveFiles(const std::wstring& dir, const std::wstring& keep
     const wchar_t* names[] = {
         L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe", L"PyEditLaunch.exe",
         L"PyEditShell.exe", L"pyfile.ico", L"Uninstall.exe", L"pyedit_core.dll",
+        L"PyEditRescue.exe",
         L"libstdc++-6.dll", L"libgcc_s_seh-1.dll", L"libwinpthread-1.dll"
     };
-    for (int i = 0; i < 11; i++) {
+    for (int i = 0; i < 12; i++) {
         std::wstring name = names[i];
         if (KeepListHas(keepLower, name)) continue;
         std::wstring p = dir + L"\\" + name;
@@ -1274,6 +1370,37 @@ static void DoRemove(const std::wstring& dir) {
         Sleep(200);
     }
     PurgeLeftovers(dir);   // 剩下的零碎收尾：能删的现在删，删不掉排重启后
+
+    // 备份目录和应急状态文件是程序自己造的，卸载时一起清掉；
+    // %LOCALAPPDATA%\PyEditor 下的 prefs / 会话 / 项目属于用户，保留不动。
+    {
+        wchar_t lad[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+        std::wstring base = std::wstring(lad) + L"\\PyEditor";
+        std::wstring bak = base + L"\\backup";
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((bak + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                std::wstring sub = bak + L"\\" + fd.cFileName;
+                WIN32_FIND_DATAW f2;
+                HANDLE h2 = FindFirstFileW((sub + L"\\*").c_str(), &f2);
+                if (h2 != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (wcscmp(f2.cFileName, L".") == 0 || wcscmp(f2.cFileName, L"..") == 0) continue;
+                        DeleteFileW((sub + L"\\" + f2.cFileName).c_str());
+                    } while (FindNextFileW(h2, &f2));
+                    FindClose(h2);
+                }
+                RemoveDirectoryW(sub.c_str());
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        RemoveDirectoryW(bak.c_str());
+        DeleteFileW((base + L"\\rescue.state").c_str());
+    }
 
     // 删掉临时目录里的自己（正在运行的 exe 删不掉，重启后删除兜底）
     {
@@ -2008,8 +2135,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
             if (HasOldInstall(dir)) ok = RemoveOldInstall(dir, NULL, false);
             if (ok) ok = DoInstall(dir);
             if (ok) {
+                // /nolaunch：应急修复程序要自己验一遍启动，别在这儿抢着拉起来
+                bool noLaunch = cl.find(L"/nolaunch") != std::wstring::npos;
                 std::wstring exe = dir + L"\\PyEditor.exe";
-                if (PathFileExistsW(exe.c_str()))
+                if (!noLaunch && PathFileExistsW(exe.c_str()))
                     ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
                 return 0;
             }

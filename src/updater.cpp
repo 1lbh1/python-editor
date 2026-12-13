@@ -700,9 +700,43 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 // /silent：只检查，不建窗口。结果写到 %LOCALAPPDATA%\PyEditor\update.state，
 // 主程序读这个文件就知道有没有新版。
 // 退出码：0 = 有新版，1 = 已是最新，2 = 检查失败（没网/三个源都挂了）。
+// 读 prefs 里的 ignorever：应急修复程序回退后会把坏版本写进去，
+// 自动检查必须尊重它，否则第二天又被拉回去
+static std::string ReadIgnoreVer() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring p = std::wstring(lad) + L"\\PyEditor\\prefs.ini";
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return std::string();
+    DWORD sz = GetFileSize(f, NULL);
+    std::string body;
+    if (sz != INVALID_FILE_SIZE && sz > 0 && sz < 65536) {
+        body.resize(sz);
+        DWORD got = 0;
+        ReadFile(f, &body[0], sz, &got, NULL);
+        body.resize(got);
+    }
+    CloseHandle(f);
+    std::string k = "ignorever=";
+    size_t q = 0;
+    while ((q = body.find(k, q)) != std::string::npos) {
+        if (q == 0 || body[q - 1] == '\n' || body[q - 1] == '\r') {
+            size_t e = body.find_first_of("\r\n", q);
+            std::string v = body.substr(q + k.size(),
+                                        e == std::string::npos ? std::string::npos : e - q - k.size());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+            return v;
+        }
+        q += k.size();
+    }
+    return std::string();
+}
+
 static int RunSilentCheck() {
     std::string best, bestVer;
     std::string cur = InstalledVer(SelfDir());
+    std::string skip = ReadIgnoreVer();
     for (int i = 0; i < 5; i++) {
         std::string js;
         if (!GetText(kJ[i], js)) continue;
@@ -710,6 +744,7 @@ static int RunSilentCheck() {
         if (js.empty()) continue;
         std::string v = Field(js, "ver");
         if (v.empty()) continue;
+        if (!skip.empty() && CmpVer(v, skip) == 0) continue;   // 用户回退掉的那版，别再推
         if (best.empty() || CmpVer(v, bestVer) > 0) { best = js; bestVer = v; }
         if (!cur.empty() && CmpVer(v, cur) > 0) break;   // 已经比本机高了，不用再问后面的源
     }

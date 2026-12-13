@@ -269,7 +269,8 @@ static void ApplyThemeColors() {
 #define IDT_SHOWFIX    105   // 启动后兜底把窗口从“意外最小化”里拉出来
 #define IDT_UPDATE     106   // 启动 4 秒后自动查一次更新（24 小时内只查一次）
 #define IDT_UPDSTATE   107   // 等 Updater.exe /silent 把结果写进 update.state
-#define IDT_UPDWATCH   108   // 看门狗：检查/下载卡住超过 30 秒就解开，别让「检查更新」永久失效
+#define IDT_UPDWATCH   108
+#define IDT_SELFTEST   109   // /selftest：应急修复程序拉起来自检，几秒后自己退出   // 看门狗：检查/下载卡住超过 30 秒就解开，别让「检查更新」永久失效
 
 // 自动更新：后台线程只做网络，界面相关的活全部 PostMessage 回主线程做
 #define WM_UPD_FOUND  (WM_APP + 73)   // lParam = new std::string(json 文本)
@@ -280,6 +281,7 @@ static bool  g_updBusy = false;          // 正在查 / 正在下，别重复起
 static bool  g_updDownloading = false;   // 已经进入下载阶段（这阶段不复位 busy）
 static DWORD g_updBusyTick = 0;          // busy 是什么时候置上的，看门狗用
 static DWORD g_updChildTick = 0;         // Updater.exe /silent 是什么时候拉起来的
+static bool  g_selftest = false;         // 命令行带 /selftest：正常初始化，然后静默退出
 static std::string  g_updUrl;            // 待下载的安装包地址
 static std::string  g_updVer;            // 待安装的版本号
 static std::wstring g_updOldTitle;       // 下载期间被临时改掉的窗口标题
@@ -5815,6 +5817,10 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             AutoUpdateTick();
         } else if (wParam == IDT_UPDSTATE) {
             PollUpdState();
+        } else if (wParam == IDT_SELFTEST) {
+            KillTimer(hWnd, IDT_SELFTEST);
+            DestroyWindow(hWnd);      // 走到这里说明界面完整建起来了，退出码 0
+            return 0;
         } else if (wParam == IDT_UPDWATCH) {
             // 网络卡住（URLDownloadToFile 没有超时）时，线程永远不回来，
             // g_updBusy 一直是 true，之后点「检查更新」全被挡掉 —— 这就是
@@ -6010,6 +6016,10 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         // 顺序很关键：先存现场，再停脚本。
         // 以前是先 StopRun（要 taskkill 整棵进程树，慢的时候好几秒），
         // 安装器等不及强杀，正好把没保存的内容和会话一起带走。
+        if (g_selftest) {     // 自检实例：不落盘、不碰会话，免得污染用户现场
+            DestroyWindow(hWnd);
+            return 0;
+        }
         SavePrefs();          // 退出前把当前字号/补全开关落盘，别只留在内存里
         if (g_hEdit) SyncCurrentTab();
         SaveSession(true);    // 存进本实例的槽位，下次打开同一个槽还能接上
@@ -8370,6 +8380,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     (void)hPrev;
     (void)cmdLine;
     g_hInst = hInstance;
+    {
+        std::wstring cl = GetCommandLineW();
+        if (cl.find(L"/selftest") != std::wstring::npos) g_selftest = true;
+    }
 
     // 第一件事：文件校验。组件缺了 / DLL 少一个 / 版本对不上 → 弹窗退出，
     // 这时候还没初始化日志，所以残掉的副本连日志都不会留。
@@ -8690,14 +8704,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         SetTimer(g_hMain, IDT_PREFS, 1200, NULL);
     }
     SetTimer(g_hMain, IDT_SESS, 20000, NULL);   // 会话自动落盘
-    SetTimer(g_hMain, IDT_UPDATE, 4000, NULL);   // 主程序正常起来了才去查更新
+    if (!g_selftest) SetTimer(g_hMain, IDT_UPDATE, 4000, NULL);   // 主程序正常起来了才去查更新
 
     // 缺组件自检放到窗口出来之后：真缺东西时弹提醒，也不耽误先把界面给用户
     SelfCheckInstall();
     PumpUI();
 
     SetFocus(g_hEdit);
-    if (g_shotPath.empty()) ShowUpdateAnnouncement();
+    if (g_selftest) {
+        SetTimer(g_hMain, IDT_SELFTEST, 2500, NULL);
+    } else if (g_shotPath.empty()) {
+        ShowUpdateAnnouncement();
+    }
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

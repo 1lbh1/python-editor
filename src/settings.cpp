@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <wininet.h>
 #include <string>
 #include <vector>
 
@@ -725,9 +726,247 @@ static void ReloadThemeIfChanged() {
 }
 
 // ---------------- 反馈窗 ----------------
-// 写内容 → 本地留一份 %LOCALAPPDATA%\PyEditor\feedback.txt → 打开 GitHub 提交页
-// （客户端不内置任何写权限 token，编译进 exe 等于公开，所以走 issue 页 + 仓库侧汇总）
+// 内容加密后直接写进仓库 feedback 分支的 反馈.txt。
+// 写权限和密钥通过编译宏注入（仓库源码里是空串），没注入的构建自动退回「打开 GitHub 提交页」。
+#ifndef PYEDIT_FB_TOKEN_A
+#define PYEDIT_FB_TOKEN_A ""
+#endif
+#ifndef PYEDIT_FB_TOKEN_B
+#define PYEDIT_FB_TOKEN_B ""
+#endif
+#ifndef PYEDIT_FB_KEY_A
+#define PYEDIT_FB_KEY_A ""
+#endif
+#ifndef PYEDIT_FB_KEY_B
+#define PYEDIT_FB_KEY_B ""
+#endif
+
 static HWND g_hFb = NULL, g_hFbEdit = NULL, g_hFbSend = NULL, g_hFbCancel = NULL;
+
+static const char* kFbTokA = PYEDIT_FB_TOKEN_A;
+static const char* kFbTokB = PYEDIT_FB_TOKEN_B;
+static const char* kFbKeyA = PYEDIT_FB_KEY_A;
+static const char* kFbKeyB = PYEDIT_FB_KEY_B;
+
+#define WM_FB_DONE (WM_APP + 90)   // wParam: 1 成功 / 0 失败；lParam = new std::wstring(提示)
+
+static std::string B64Enc(const std::string& in) {
+    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    o.reserve((in.size() + 2) / 3 * 4);
+    size_t i = 0;
+    while (i + 3 <= in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8) | (unsigned char)in[i + 2];
+        o += t[(v >> 18) & 63]; o += t[(v >> 12) & 63]; o += t[(v >> 6) & 63]; o += t[v & 63];
+        i += 3;
+    }
+    if (i + 1 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16);
+        o += t[(v >> 18) & 63]; o += t[(v >> 12) & 63]; o += "==";
+    } else if (i + 2 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8);
+        o += t[(v >> 18) & 63]; o += t[(v >> 12) & 63]; o += t[(v >> 6) & 63]; o += '=';
+    }
+    return o;
+}
+
+static std::string B64Dec(const std::string& in) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string o;
+    int buf = 0, bits = 0;
+    for (char c : in) {
+        if (c == '=' || c == '\r' || c == '\n' || c == ' ') continue;
+        int v = val(c);
+        if (v < 0) continue;
+        buf = (buf << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; o += (char)((buf >> bits) & 0xFF); }
+    }
+    return o;
+}
+
+static std::string MaskBytes(const std::string& in, const std::string& key) {
+    if (key.empty()) return in;
+    std::string o(in.size(), 0);
+    for (size_t i = 0; i < in.size(); i++)
+        o[i] = (char)(in[i] ^ key[i % key.size()] ^ (char)((0x5B + i * 31) & 0xFF));
+    return o;
+}
+
+static bool SplitUrl(const std::wstring& url, std::wstring& host, std::wstring& path) {
+    const std::wstring pre = L"https://";
+    if (url.compare(0, pre.size(), pre) != 0) return false;
+    std::wstring rest = url.substr(pre.size());
+    size_t sl = rest.find(L'/');
+    if (sl == std::wstring::npos) { host = rest; path = L"/"; return true; }
+    host = rest.substr(0, sl);
+    path = rest.substr(sl);
+    return true;
+}
+
+// 返回 HTTP 状态码；网络层失败返回 0
+static int HttpReq(const wchar_t* method, const std::wstring& url, const std::string& body,
+                   const std::string& token, std::string& out) {
+    out.clear();
+    std::wstring host, path;
+    if (!SplitUrl(url, host, path)) return 0;
+    HINTERNET inet = InternetOpenW(L"PyEdit/1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!inet) return 0;
+    int code = 0;
+    HINTERNET conn = InternetConnectW(inet, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT,
+                                      NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (conn) {
+        HINTERNET req = HttpOpenRequestW(conn, method, path.c_str(), NULL, NULL, NULL,
+                                         INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD |
+                                         INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0);
+        if (req) {
+            std::string hdr = "Accept: application/vnd.github+json\r\nContent-Type: application/json\r\n";
+            if (!token.empty()) hdr += "Authorization: token " + token + "\r\n";
+            std::wstring wh(hdr.begin(), hdr.end());
+            BOOL ok = HttpSendRequestW(req, wh.c_str(), (DWORD)wh.size(),
+                                       body.empty() ? NULL : (LPVOID)body.data(), (DWORD)body.size());
+            if (ok) {
+                DWORD sc = 0, sl2 = sizeof(sc);
+                HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &sc, &sl2, NULL);
+                code = (int)sc;
+                char buf[4096];
+                DWORD rd = 0;
+                while (InternetReadFile(req, buf, sizeof(buf), &rd) && rd > 0)
+                    out.append(buf, rd);
+            }
+            InternetCloseHandle(req);
+        }
+        InternetCloseHandle(conn);
+    }
+    InternetCloseHandle(inet);
+    return code;
+}
+
+static std::string JsonStrField(const std::string& js, const char* key) {
+    std::string k = std::string("\"") + key + "\"";
+    size_t p = js.find(k);
+    if (p == std::string::npos) return "";
+    p = js.find(':', p + k.size());
+    if (p == std::string::npos) return "";
+    p++;
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+    if (p >= js.size() || js[p] != '"') return "";
+    p++;
+    std::string o;
+    while (p < js.size() && js[p] != '"') {
+        if (js[p] == '\\' && p + 1 < js.size()) { o += js[p + 1]; p += 2; }
+        else o += js[p++];
+    }
+    return o;
+}
+
+static std::wstring JsonEscW(const std::string& s) {
+    std::wstring o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o += L'\\'; o += (wchar_t)c; }
+        else if (c == '\n') o += L"\\n";
+        else if (c == '\r') continue;
+        else o += (wchar_t)(unsigned char)c;
+    }
+    return o;
+}
+
+struct FbJob { std::string text; std::string ver; std::string os; };
+
+static DWORD WINAPI FbThread(LPVOID p) {
+    FbJob* job = (FbJob*)p;
+    std::string* res = new std::string();
+    int okFlag = 0;
+
+    std::string token = std::string(kFbTokA) + kFbTokB;
+    std::string key = std::string(kFbKeyA) + kFbKeyB;
+    if (token.empty() || key.empty()) { *res = "NOBUILD"; delete job; PostMessageW(g_hFb, WM_FB_DONE, 0, (LPARAM)res); return 0; }
+
+    // 一条反馈 = 一行 base64(加密(JSON))
+    std::string plain = "{\"ver\":\"" + job->ver + "\",\"os\":\"" + job->os + "\",\"text\":\"" + job->text + "\"}";
+    std::string line = B64Enc(MaskBytes(plain, key));
+
+    const std::wstring api = L"https://api.github.com/repos/1lbh1/python-editor/contents/%E5%8F%8D%E9%A6%88.txt";
+    std::string bodyOut;
+    int code = 0;
+    std::string sha;
+    std::string cur;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        std::wstring getUrl = api + L"?ref=feedback";
+        code = HttpReq(L"GET", getUrl, "", token, bodyOut);
+        if (code == 200) {
+            sha = JsonStrField(bodyOut, "sha");
+            std::string c64 = JsonStrField(bodyOut, "content");
+            cur = B64Dec(c64);
+        } else if (code == 404) {
+            sha.clear(); cur.clear();
+        } else {
+            break;
+        }
+        if (!cur.empty() && cur.back() != '\n') cur += "\r\n";
+        std::string next = cur + line + "\r\n";
+        std::string payload = "{\"message\":\"feedback\",\"content\":\"" + B64Enc(next) +
+                              "\",\"branch\":\"feedback\"";
+        if (!sha.empty()) payload += ",\"sha\":\"" + sha + "\"";
+        payload += "}";
+        bodyOut.clear();
+        code = HttpReq(L"PUT", api, payload, token, bodyOut);
+        if (code == 200 || code == 201) { okFlag = 1; break; }
+        // 409/422 = 别人刚好也提交了，重新取一次 sha 再试
+        if (code != 409 && code != 422) break;
+    }
+
+    if (okFlag) *res = "OK";
+    else if (code == 0) *res = "NET";
+    else *res = "HTTP" + std::to_string(code);
+    delete job;
+    PostMessageW(g_hFb, WM_FB_DONE, (WPARAM)okFlag, (LPARAM)res);
+    return 0;
+}
+
+static void DoSend(HWND h, const std::string& u8) {
+    FbJob* job = new FbJob();
+    job->text = u8;
+    SYSTEMTIME st; GetLocalTime(&st);
+    char ver[32];
+    sprintf_s(ver, "%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH);
+    job->ver = ver;
+    char osv[128] = "";
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t b[128] = L"";
+        DWORD sz = sizeof(b), ty = 0;
+        if (RegQueryValueExW(k, L"ProductName", NULL, &ty, (LPBYTE)b, &sz) == ERROR_SUCCESS) {
+            std::string t = WideToUtf8(b);
+            strncpy_s(osv, t.c_str(), sizeof(osv) - 1);
+        }
+        RegCloseKey(k);
+    }
+    job->os = osv;
+    // 内容里的引号/换行要先转义成 JSON 合法形式
+    std::string esc;
+    for (char c : u8) {
+        if (c == '"') esc += "\\\"";
+        else if (c == '\\') esc += "\\\\";
+        else if (c == '\n') esc += "\\n";
+        else if (c == '\r') continue;
+        else esc += c;
+    }
+    job->text = esc;
+    if (g_hFbSend) EnableWindow(g_hFbSend, FALSE);
+    SetWindowTextW(g_hFbSend, L"发送中…");
+    HANDLE th = CreateThread(NULL, 0, FbThread, job, 0, NULL);
+    if (th) CloseHandle(th);
+    else { delete job; if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); } }
+}
+
 static bool g_fbClassDone = false;
 
 static std::wstring FeedbackPath() {
@@ -773,7 +1012,15 @@ static void SubmitFeedback(HWND h) {
         CloseHandle(f);
     }
 
-    // GitHub 提交页：正文太长就截断，URL 有长度上限
+    // 内置了写权限就直接发，没内置（开源构建）退回打开提交页
+    std::string tok = std::string(kFbTokA) + kFbTokB;
+    std::string key = std::string(kFbKeyA) + kFbKeyB;
+    if (!tok.empty() && !key.empty()) {
+        DoSend(h, u8);
+        return;
+    }
+
+    // 兜底：GitHub 提交页，正文太长就截断（URL 有长度上限）
     std::string body = u8.size() > 1200 ? u8.substr(0, 1200) + "\n(后面太长，已截断，完整内容见本机 feedback.txt)" : u8;
     std::wstring url = L"https://github.com/1lbh1/python-editor/issues/new?title=feedback&body=" + UrlEnc(body);
     ShellExecuteW(h, L"open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
@@ -818,6 +1065,26 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         static HBRUSH b = NULL;
         if (!b) b = CreateSolidBrush(C_PANEL);
         return (LRESULT)b;
+    }
+    case WM_FB_DONE: {
+        std::string* r = (std::string*)lp;
+        std::string v = r ? *r : "";
+        delete r;
+        if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); }
+        if (wp) {
+            MessageBoxW(h, L"反馈已发送，谢了。", L"反馈", MB_ICONINFORMATION);
+            DestroyWindow(h);
+        } else if (v == "NET") {
+            MessageBoxW(h, L"连不上 GitHub，内容已经存在本机 feedback.txt 里了。\n\n过会儿再点一次发送就行。",
+                        L"反馈", MB_ICONWARNING);
+        } else if (v == "NOBUILD") {
+            MessageBoxW(h, L"这个构建没带上传凭据，内容存在本机 feedback.txt 里了。", L"反馈", MB_ICONINFORMATION);
+        } else {
+            std::wstring msg = L"发送失败（" + std::wstring(v.begin(), v.end()) +
+                               L"）。内容已经存在本机 feedback.txt 里了。";
+            MessageBoxW(h, msg.c_str(), L"反馈", MB_ICONWARNING);
+        }
+        return 0;
     }
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY: g_hFb = NULL; g_hFbEdit = NULL; return 0;

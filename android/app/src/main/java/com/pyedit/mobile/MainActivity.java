@@ -69,10 +69,12 @@ public class MainActivity extends Activity {
 
     static final String APP_VER = "1.0.0";
     static final String FEEDBACK_URL = "https://github.com/1lbh1/python-editor/issues/new?title=feedback";
+    // 手机版有自己的更新清单（带 versionCode、apk 直链、大小）
     static final String[] UPDATE_SRC = {
-            "https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
-            "https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update-android.json",
+            "https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update-android.json",
     };
+    static final long CHECK_GAP = 24L * 3600 * 1000;   // 启动自动查，24 小时最多一次
 
     SharedPreferences prefs;
     boolean dark = true;
@@ -105,6 +107,7 @@ public class MainActivity extends Activity {
         projectDir = new File(getFilesDir(), "projects");
         if (!projectDir.exists()) projectDir.mkdirs();
         setContentView(buildRoot());
+        autoCheckUpdate();
     }
 
     // ---------------- 颜色 / 尺寸小工具 ----------------
@@ -772,44 +775,215 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------------- 自动更新 ----------------
+    int myCode() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            return 1;
+        }
+    }
+
+    String myVer() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return APP_VER;
+        }
+    }
+
+    void autoCheckUpdate() {
+        long last = prefs.getLong("lastcheck", 0);
+        if (System.currentTimeMillis() - last < CHECK_GAP) return;
+        prefs.edit().putLong("lastcheck", System.currentTimeMillis()).apply();
+        checkUpdate(true);
+    }
+
     void checkUpdate() {
-        Toast.makeText(this, "正在检查…", Toast.LENGTH_SHORT).show();
+        checkUpdate(false);
+    }
+
+    // silent=true：启动时偷偷查，没更新就一点动静都不要
+    void checkUpdate(boolean silent) {
+        if (!silent) Toast.makeText(this, "正在检查…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
-            String ver = null;
+            String body = null;
             for (String src : UPDATE_SRC) {
                 try {
-                    HttpURLConnection c = (HttpURLConnection) new URL(src).openConnection();
-                    c.setConnectTimeout(8000);
-                    c.setReadTimeout(8000);
-                    c.setRequestProperty("User-Agent", "PyEditorMobile");
-                    if (c.getResponseCode() != 200) continue;
-                    InputStream in = c.getInputStream();
-                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                    byte[] buf = new byte[4096];
-                    int r;
-                    while ((r = in.read(buf)) > 0) bo.write(buf, 0, r);
-                    in.close();
-                    String js = new String(bo.toByteArray(), StandardCharsets.UTF_8);
-                    int i = js.indexOf("\"ver\"");
-                    if (i < 0) continue;
-                    int a = js.indexOf('"', js.indexOf(':', i) + 1);
-                    int b = js.indexOf('"', a + 1);
-                    if (a >= 0 && b > a) { ver = js.substring(a + 1, b); break; }
+                    String t = httpGet(src);
+                    if (t != null && t.contains("\"code\"")) { body = t; break; }
                 } catch (Exception ignore) {
                 }
             }
-            final String v = ver;
+            final String js = body;
             runOnUiThread(() -> {
-                if (v == null) {
-                    Toast.makeText(this, "没查到更新信息（网络不通？）", Toast.LENGTH_LONG).show();
-                } else if (cmpVer(v, APP_VER) > 0) {
-                    Toast.makeText(this, "有新版本 " + v + "，去 GitHub 下载", Toast.LENGTH_LONG).show();
-                    openUrl("https://github.com/1lbh1/python-editor");
-                } else {
-                    Toast.makeText(this, "已是最新（" + APP_VER + "）", Toast.LENGTH_SHORT).show();
+                if (js == null) {
+                    if (!silent) Toast.makeText(this, "没查到更新信息（网络不通？）", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                int code = parseIntSafe(jsonStr(js, "code"));
+                String ver = jsonStr(js, "ver");
+                String apk = jsonStr(js, "apk");
+                String note = jsonStr(js, "note");
+                int mine = myCode();
+                if (code > mine && apk != null && apk.startsWith("http")) {
+                    promptUpdate(ver, note, apk);
+                } else if (!silent) {
+                    Toast.makeText(this, "已是最新（" + myVer() + "）", Toast.LENGTH_SHORT).show();
                 }
             });
         }).start();
+    }
+
+    void promptUpdate(String ver, String note, String apk) {
+        String msg = (note == null || note.isEmpty() ? "有新版本可以更新。" : note)
+                + "\n\n当前 " + myVer() + " → 新版本 " + ver + "\n装之前会先下载安装包，装好后项目文件都还在。";
+        new AlertDialog.Builder(this)
+                .setTitle("发现新版本 " + ver)
+                .setMessage(msg)
+                .setPositiveButton("立即更新", (d, w) -> startUpdate(apk))
+                .setNegativeButton("稍后", null)
+                .show();
+    }
+
+    void startUpdate(String apkUrl) {
+        // Android 8 起装应用要单独授权「安装未知应用」，没给就先带去设置页
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("需要允许安装")
+                    .setMessage("系统要你先允许「Python 编辑器」安装应用，之后点更新就能直接装。")
+                    .setPositiveButton("去设置", (d, w) -> {
+                        try {
+                            startActivity(new Intent(
+                                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName())));
+                        } catch (Exception e) {
+                            Toast.makeText(this, "打不开设置：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .setNegativeButton("算了", null)
+                    .show();
+            return;
+        }
+
+        // 进度对话框：下载百分比直接刷在一条进度条上
+        final android.widget.ProgressBar pb = new android.widget.ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(100);
+        final TextView tv = tv("0%", 13, dim(), false);
+        tv.setPadding(dp(20), dp(10), dp(20), 0);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(pb, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(6)));
+        box.addView(tv);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(22), dp(14), dp(22), dp(6));
+        wrap.addView(box);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("正在下载更新")
+                .setView(wrap)
+                .setNegativeButton("取消", (d, w) -> downloading = false)
+                .setCancelable(false)
+                .create();
+        dlg.show();
+
+        downloading = true;
+        new Thread(() -> {
+            File out = new File(getExternalFilesDir(null), "update.apk");
+            String err = null;
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(apkUrl).openConnection();
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("User-Agent", "PyEditorMobile");
+                c.connect();
+                int total = c.getContentLength();
+                InputStream in = c.getInputStream();
+                FileOutputStream fo = new FileOutputStream(out);
+                byte[] buf = new byte[16384];
+                long got = 0;
+                int r;
+                int lastPct = -1;
+                while ((r = in.read(buf)) > 0) {
+                    if (!downloading) break;
+                    fo.write(buf, 0, r);
+                    got += r;
+                    if (total > 0) {
+                        final int pct = (int) (got * 100 / total);
+                        if (pct != lastPct) {
+                            lastPct = pct;
+                            final int fpct = pct;
+                            final long fgot = got;
+                            final int ftotal = total;
+                            runOnUiThread(() -> {
+                                pb.setProgress(fpct);
+                                tv.setText(fpct + "%  ·  " + (fgot / 1048576) + " / "
+                                        + (ftotal / 1048576) + " MB");
+                            });
+                        }
+                    }
+                }
+                fo.close();
+                in.close();
+                if (!downloading) err = "已取消";
+            } catch (Exception e) {
+                err = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            final String e2 = err;
+            runOnUiThread(() -> {
+                if (dlg.isShowing()) dlg.dismiss();
+                if (e2 != null) {
+                    Toast.makeText(this, "下载失败：" + e2, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                installApk(out);
+            });
+        }).start();
+    }
+
+    volatile boolean downloading = false;
+
+    void installApk(File apk) {
+        try {
+            Uri uri = Uri.parse("content://" + ApkProvider.AUTHORITY + "/" + apk.getName());
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "打开安装器失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static String httpGet(String u) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new URL(u).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(8000);
+        c.setRequestProperty("User-Agent", "PyEditorMobile");
+        if (c.getResponseCode() != 200) return null;
+        InputStream in = c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int r;
+        while ((r = in.read(buf)) > 0) bo.write(buf, 0, r);
+        in.close();
+        return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    // 极简 JSON 取字段：清单就几个键，专门引一个解析库不值当
+    static String jsonStr(String js, String key) {
+        int i = js.indexOf("\"" + key + "\"");
+        if (i < 0) return null;
+        int colon = js.indexOf(':', i);
+        if (colon < 0) return null;
+        int q1 = js.indexOf('"', colon + 1);
+        if (q1 < 0) return null;
+        int q2 = js.indexOf('"', q1 + 1);
+        if (q2 < 0) return null;
+        return js.substring(q1 + 1, q2);
     }
 
     static int cmpVer(String a, String b) {

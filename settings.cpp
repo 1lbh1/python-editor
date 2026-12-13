@@ -1,0 +1,1670 @@
+// PySettings.exe —— 设置（独立组件，动态链接 libstdc++/libgcc）
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <shlwapi.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include <wininet.h>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+#include "version.h"
+#define V_S(x) #x
+#define V_W(x) L"" V_S(x)
+#define APP_VER  V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#if VER_MAJOR == 0
+#define APP_VER_TEXT APP_VER L"" " 测试版"
+#else
+#define APP_VER_TEXT APP_VER
+#endif
+
+// 主程序/安装程序拉起来时会带 /ver 1.2.0：用它核对“我是不是那一版”
+static std::wstring g_verArg;
+
+#include "theme.h"
+static COLORREF C_BG        = RGB(30, 32, 38);
+static COLORREF C_PANEL     = RGB(44, 47, 56);
+static COLORREF C_PANEL_HI  = RGB(56, 60, 71);
+static COLORREF C_BORDER    = RGB(64, 68, 80);
+static COLORREF C_TEXT      = RGB(220, 222, 228);
+static COLORREF C_DIM       = RGB(140, 144, 155);
+static COLORREF C_ACCENT    = RGB(74, 144, 226);
+static COLORREF C_ACCENT_HI = RGB(96, 164, 240);
+
+static void ApplyThemeColors() {
+    C_ACCENT    = theme::LoadAccent();
+    C_ACCENT_HI = theme::Shade(C_ACCENT, 22);
+    int mode = theme::LoadMode();
+    bool light = theme::EffectiveLight(mode);
+    if (mode == THEME_CUSTOM) {
+        COLORREF c = theme::LoadCustomColor();
+        C_BG      = c;
+        C_PANEL   = theme::Shade(c, light ? -10 : 14);
+        C_PANEL_HI= theme::Shade(c, light ? -20 : 26);
+        C_BORDER  = theme::Shade(c, light ? -34 : 40);
+        C_TEXT    = light ? RGB(28, 32, 40) : RGB(230, 232, 238);
+        C_DIM     = light ? RGB(110, 118, 130) : RGB(150, 156, 168);
+    } else if (light) {
+        C_BG      = RGB(246, 247, 249);
+        C_PANEL   = RGB(255, 255, 255);
+        C_PANEL_HI= RGB(236, 239, 244);
+        C_BORDER  = RGB(214, 219, 227);
+        C_TEXT    = RGB(28, 32, 40);
+        C_DIM     = RGB(116, 124, 138);
+    } else {
+        C_BG      = RGB(30, 32, 38);
+        C_PANEL   = RGB(44, 47, 56);
+        C_PANEL_HI= RGB(56, 60, 71);
+        C_BORDER  = RGB(64, 68, 80);
+        C_TEXT    = RGB(220, 222, 228);
+        C_DIM     = RGB(140, 144, 155);
+    }
+}
+
+#define ID_INFO      1001
+#define ID_TITLE     1002
+#define ID_BTN_DET   1101
+#define ID_BTN_PY    1102
+#define ID_BTN_APP   1103
+#define ID_BTN_LOG   1104
+#define ID_BTN_BIG   1105
+#define ID_BTN_SMALL 1106
+#define ID_BTN_MODE  1107
+#define ID_BTN_T_SYS    1111
+#define ID_BTN_T_LIGHT  1112
+#define ID_BTN_T_DARK   1113
+#define ID_BTN_T_CUST   1114
+#define ID_BTN_ACCENT   1115
+#define ID_BTN_CORNER   1116
+#define ID_BTN_CMPTGL   1117   // 代码补全 开/关
+#define ID_BTN_AUTORUN  1118   // 开机自启（托盘小启动器）
+#define ID_BTN_UPDATE   1119   // 检查更新：拉起 Updater.exe，由它判断有没有新版
+#define ID_BTN_FEEDBACK 1120   // 反馈：写内容 → 打开 GitHub 反馈页（内容同时存进仓库 反馈.txt）
+#define ID_BTN_AUTOUPD  1121   // 自动检查更新：启动后 24 小时查一次，可以关
+#define ID_BTN_TIMEDUPD 1122   // 定时检查：交给 Windows 任务计划按点拉起 Updater.exe
+#define ID_BTN_GHOST    1199   // 隐藏按钮：2×2 像素，和背景同色，几乎点不到
+#define ID_FB_SEND      1201   // 反馈窗口：发送
+#define ID_FB_CANCEL    1202   // 反馈窗口：取消
+
+#define BTN_FIRST 1101
+#define BTN_LAST  1107
+
+#define WM_APP_PYDONE (WM_APP + 1)
+
+static HINSTANCE g_inst = NULL;
+static HWND g_main = NULL, g_info = NULL, g_title = NULL;
+static HWND g_btnGhost = NULL;
+static HWND g_btns[19] = {0};
+static HWND g_sec[4] = {0};        // 分组小标题：Python / 外观 / 行为 / 更新
+static HWND g_hovBtn = NULL;       // 鼠标现在停在哪颗按钮上（自己画悬停色）
+
+// 按钮原来只有“按下”比“没按”亮一点，鼠标划过毫无反应，看着像死的。
+// 这里补上悬停高亮，鼠标一走就还原。
+static LRESULT CALLBACK BtnHoverProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_PTR idSub) {
+    (void)idSub;
+    switch (m) {
+    case WM_MOUSEMOVE: {
+        // 鼠标快速从 A 划到 B 时，原来只重绘 B，A 的悬停色会一直挂着，
+        // 看起来像“同时选中了两个”。切走时必须把上一颗也刷回去。
+        if (g_hovBtn != h) {
+            HWND old = g_hovBtn;
+            g_hovBtn = h;
+            if (old && IsWindow(old)) InvalidateRect(old, NULL, TRUE);
+            InvalidateRect(h, NULL, TRUE);
+        }
+        TRACKMOUSEEVENT t;
+        ZeroMemory(&t, sizeof(t));
+        t.cbSize = sizeof(t);
+        t.dwFlags = TME_LEAVE;
+        t.hwndTrack = h;
+        t.dwFlags |= TME_QUERY;
+        TrackMouseEvent(&t);           // 先查有没有在跟踪
+        if (!(t.dwFlags & TME_LEAVE)) { // 没有就登记，避免每个 mousemove 都重设
+            t.dwFlags = TME_LEAVE;
+            t.hwndTrack = h;
+            TrackMouseEvent(&t);
+        }
+        break;
+    }
+    case WM_MOUSELEAVE:
+        if (g_hovBtn == h) { g_hovBtn = NULL; InvalidateRect(h, NULL, TRUE); }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(h, NULL, TRUE);   // 焦点框要跟着焦点走
+        break;
+    case WM_NCDESTROY:
+        if (g_hovBtn == h) g_hovBtn = NULL;
+        break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+static BOOL CALLBACK InvalChildProc(HWND h, LPARAM) {
+    InvalidateRect(h, NULL, TRUE);
+    return TRUE;
+}
+// 换主题/换强调色之后必须整页刷一次：只刷背景和部分控件会留下“底部还是一条黑”这种半截状态
+static void RepaintAll() {
+    if (!g_main) return;
+    // 连子窗口一起擦：换主题时只擦父窗口，分组标题和底部空白会留着上一套配色，
+    // 看着就是“切白了但底下还有一条黑”
+    RedrawWindow(g_main, NULL, NULL,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    EnumChildWindows(g_main, InvalChildProc, 0);
+    UpdateWindow(g_main);
+}
+
+static HBRUSH g_brBg = NULL;
+static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
+static std::wstring g_python;
+static std::wstring g_pyVer;
+static int g_fontPt = 11;      // 编辑器字号（只显示，不在这里改）
+static int g_uiPt = 10;        // 设置界面自己的字号，上限放到 72，只管这个窗口
+static bool g_modeRun = false;
+static volatile LONG g_busy = 0;
+static std::wstring g_cwd;
+
+// ---------------- 工具 ----------------
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    std::string s;
+    s.resize(need);
+    if (need) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], need, NULL, NULL);
+    return s;
+}
+
+static std::wstring BytesToWideUtf8(const char* p, int n) {
+    if (n <= 0) return std::wstring();
+    int need = MultiByteToWideChar(CP_UTF8, 0, p, n, NULL, 0);
+    std::wstring w;
+    w.resize(need);
+    if (need) MultiByteToWideChar(CP_UTF8, 0, p, n, &w[0], need);
+    return w;
+}
+
+static std::wstring TrimW(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\r' || s[a] == L'\n' || s[a] == L'\t')) a++;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\r' || s[b - 1] == L'\n' || s[b - 1] == L'\t')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool ReadWholeFile(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD size = GetFileSize(h, NULL);
+    out.clear();
+    if (size > 0 && size < 8u * 1024 * 1024) {
+        out.resize(size);
+        DWORD got = 0;
+        if (!ReadFile(h, &out[0], size, &got, NULL)) out.clear();
+        else out.resize(got);
+    }
+    CloseHandle(h);
+    return true;
+}
+
+static bool WriteWholeFile(const std::wstring& path, const std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    bool ok = data.empty() || WriteFile(h, data.data(), (DWORD)data.size(), &wrote, NULL);
+    CloseHandle(h);
+    return ok;
+}
+
+static std::wstring AppDirPath() {
+    wchar_t exe[MAX_PATH * 2] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH * 2);
+    std::wstring p = exe;
+    size_t pos = p.find_last_of(L'\\');
+    if (pos != std::wstring::npos) p = p.substr(0, pos);
+    return p;
+}
+
+static std::wstring PrefsPath() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring dir = std::wstring(lad) + L"\\PyEditor";
+    SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+    return dir + L"\\prefs.ini";
+}
+
+static std::wstring LogDirPath() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    return std::wstring(lad) + L"\\PyEditor\\logs";
+}
+
+static bool CompleteEnabled();
+
+// 设置界面字号：prefs 里的 uifont 键，缺省 10，允许 6~72
+static int LoadUiPt() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return 10;
+    size_t p = raw.find("uifont=");
+    if (p == std::string::npos) return 10;
+    int v = atoi(raw.c_str() + p + 7);
+    if (v < 6) v = 6;
+    if (v > 72) v = 72;
+    return v;
+}
+
+static void LoadPrefs() {
+    g_modeRun = false;
+    g_fontPt = 11;
+    std::string raw;
+    if (ReadWholeFile(PrefsPath(), raw) && !raw.empty()) {
+        std::wstring w = BytesToWideUtf8(raw.data(), (int)raw.size());
+        size_t pos = 0;
+        while (pos < w.size()) {
+            size_t e = w.find(L'\n', pos);
+            std::wstring line = (e == std::wstring::npos) ? w.substr(pos) : w.substr(pos, e - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            size_t b = line.find_first_not_of(L" \t");
+            if (b != std::wstring::npos && b > 0) line = line.substr(b);
+            if (line.rfind(L"openmode=", 0) == 0) g_modeRun = (line.substr(9) == L"run");
+            if (e == std::wstring::npos) break;
+            pos = e + 1;
+        }
+        size_t fp = w.find(L"fontsize=");
+        if (fp != std::wstring::npos) {
+            int v = _wtoi(w.c_str() + fp + 9);
+            if (v >= 6 && v <= 32) g_fontPt = v;
+        }
+    }
+}
+
+static void SavePrefs() {
+    std::wstring s = std::wstring(L"openmode=") + (g_modeRun ? L"run" : L"edit") + L"\r\n";
+    s += L"fontsize=" + std::to_wstring(g_fontPt) + L"\r\n";
+    s += std::wstring(L"complete=") + (CompleteEnabled() ? L"on" : L"off") + L"\r\n";
+    // 保留主题设置，别被覆盖掉
+    int m = theme::LoadMode();
+    switch (m) {
+    case THEME_LIGHT: s += L"theme=light\r\n"; break;
+    case THEME_DARK:  s += L"theme=dark\r\n"; break;
+    case THEME_CUSTOM: s += L"theme=custom\r\n"; break;
+    default: s += L"theme=system\r\n"; break;
+    }
+    if (m == THEME_CUSTOM) {
+        COLORREF c = theme::LoadCustomColor();
+        wchar_t buf[32];
+        swprintf_s(buf, L"themecolor=%02X%02X%02X\r\n", GetRValue(c), GetGValue(c), GetBValue(c));
+        s += buf;
+    }
+    theme::AppendExtraKeys(s);
+    {
+        std::string raw;
+        ReadWholeFile(PrefsPath(), raw);
+        std::wstring all = raw.empty() ? std::wstring()
+                                       : BytesToWideUtf8(raw.data(), (int)raw.size());
+        std::wstring merged;
+        size_t pos = 0;
+        while (pos <= all.size() && pos != std::wstring::npos) {
+            size_t e = all.find(L'\n', pos);
+            std::wstring line = (e == std::wstring::npos) ? all.substr(pos) : all.substr(pos, e - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            bool ours = false;
+            const wchar_t* keys[] = { L"openmode=", L"fontsize=", L"complete=", L"theme=", L"themecolor=", L"accent=", L"corner=" };
+            for (int k = 0; k < 7; k++) {
+                if (line.rfind(keys[k], 0) == 0) { ours = true; break; }
+            }
+            if (!ours && !line.empty()) merged += line + L"\r\n";
+            if (e == std::wstring::npos) break;
+            pos = e + 1;
+        }
+        merged += s;
+        WriteWholeFile(PrefsPath(), WideToUtf8(merged));
+    }
+}
+
+static void RefreshInfo();
+
+// 代码补全开关存在 prefs.ini 的 complete 键里（缺省=开）
+static bool CompleteEnabled() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return true;
+    return raw.find("complete=off") == std::string::npos;
+}
+// ---------------- 定时检查：用系统任务计划按点拉起 Updater.exe ----------------
+// 不常驻进程、不加开机项，任务计划到点自己唤醒更新器；用户删了任务这里也能看出来
+static const wchar_t* kTimerTask = L"PyEditorAutoCheck";
+
+static int RunHiddenWait(const std::wstring& cmdline) {
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring c = cmdline;
+    if (!CreateProcessW(NULL, &c[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return -1;
+    WaitForSingleObject(pi.hProcess, 8000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+static bool TimedUpdEnabled() {
+    std::wstring q = L"schtasks /query /tn " + std::wstring(kTimerTask);
+    return RunHiddenWait(q) == 0;
+}
+
+static bool TimedUpdSet(bool on) {
+    std::wstring cmd;
+    if (on) {
+        std::wstring tr = L"\"" + AppDirPath() + L"\\Updater.exe\" /silent";
+        cmd = L"schtasks /create /f /tn " + std::wstring(kTimerTask) + L" /tr " + tr +
+              L" /sc hourly /mo 6 /rl limited";
+    } else {
+        cmd = L"schtasks /delete /f /tn " + std::wstring(kTimerTask);
+    }
+    return RunHiddenWait(cmd) == 0;
+}
+
+// 自动检查更新（缺省=开，写了 autoupd=off 才是关）
+static bool AutoUpdEnabled() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return true;
+    return raw.find("autoupd=off") == std::string::npos;
+}
+
+static bool WritePrefBool(const char* key, bool on) {
+    return theme::SetPrefKey(key, on ? "on" : "off");
+}
+
+// 切换主题：写 prefs → 重算颜色 → 重建背景刷 → 重绘
+static void SaveTheme(const wchar_t* mode, COLORREF custColor) {
+    std::wstring s = std::wstring(L"openmode=") + (g_modeRun ? L"run" : L"edit") + L"\r\n";
+    s += L"fontsize=" + std::to_wstring(g_fontPt) + L"\r\n";
+    s += std::wstring(L"complete=") + (CompleteEnabled() ? L"on" : L"off") + L"\r\n";
+    s += L"theme=" + std::wstring(mode) + L"\r\n";
+    if (_wcsicmp(mode, L"custom") == 0) {
+        wchar_t buf[32];
+        swprintf_s(buf, L"themecolor=%02X%02X%02X\r\n", GetRValue(custColor), GetGValue(custColor), GetBValue(custColor));
+        s += buf;
+    }
+    theme::AppendExtraKeys(s);
+    WriteWholeFile(PrefsPath(), WideToUtf8(s));
+
+    ApplyThemeColors();
+    if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+    g_brBg = CreateSolidBrush(C_BG);
+    RefreshInfo();
+    // 背景变了，但按钮是自绘的、静态文本也不会自己重绘 —— 必须逐个 invalidate，
+    // 否则只有背景换色、控件还挂着旧配色（看起来像“点了没反应”）
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    RepaintAll();
+}
+
+
+// ---------------- 开机自启（只挂托盘，不偷偷跑主程序） ----------------
+static bool AutoRunEnabled() {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return false;
+    wchar_t buf[MAX_PATH * 4] = L"";
+    DWORD sz = sizeof(buf), type = 0;
+    LONG r = RegQueryValueExW(k, L"PyEditTray", NULL, &type, (LPBYTE)buf, &sz);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+
+static bool SetAutoRun(bool on) {
+    HKEY k = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS)
+        return false;
+    bool ok = true;
+    if (on) {
+        std::wstring v = L"\"" + AppDirPath() + L"\\PyEditLaunch.exe\" --tray";
+        ok = RegSetValueExW(k, L"PyEditTray", 0, REG_SZ, (const BYTE*)v.c_str(),
+                            (DWORD)((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        if (ok) {
+            std::wstring cmd = L"\"" + AppDirPath() + L"\\PyEditLaunch.exe\" --tray";
+            STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+            PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+            std::vector<wchar_t> b(cmd.begin(), cmd.end()); b.push_back(L'\0');
+            if (CreateProcessW(NULL, b.data(), NULL, NULL, FALSE, 0, NULL,
+                               AppDirPath().c_str(), &si, &pi)) {
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            }
+        }
+    } else {
+        RegDeleteValueW(k, L"PyEditTray");
+    }
+    RegCloseKey(k);
+    return ok;
+}
+
+static void RefreshAfterPrefChange() {
+    ApplyThemeColors();
+    if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+    g_brBg = CreateSolidBrush(C_BG);
+    // 窗口类背景刷也跟着换：否则拉伸/重绘那一瞬间会闪一下上一套底色
+    if (g_main) SetClassLongPtrW(g_main, GCLP_HBRBACKGROUND, (LONG_PTR)g_brBg);
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    RefreshInfo();
+    RepaintAll();
+}
+
+static bool CaptureCmd(const std::wstring& cmd, std::wstring& out) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE hR = NULL, hW = NULL;
+    if (!CreatePipe(&hR, &hW, &sa, 0)) return false;
+    SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hW;
+    si.hStdError = hW;
+    si.hStdInput = NULL;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring mutableCmd = cmd;
+    BOOL ok = CreateProcessW(NULL, &mutableCmd[0], NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                             NULL, g_cwd.empty() ? NULL : g_cwd.c_str(), &si, &pi);
+    CloseHandle(hW);
+    if (!ok) {
+        CloseHandle(hR);
+        return false;
+    }
+    std::string acc;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(hR, buf, sizeof(buf), &got, NULL) && got > 0) acc.append(buf, got);
+    CloseHandle(hR);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    out = BytesToWideUtf8(acc.data(), (int)acc.size());
+    return true;
+}
+
+static bool FileExistsW(const std::wstring& p) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    return GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d) &&
+           !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static std::wstring PythonFromRegistry() {
+    for (int hive = 0; hive < 2; hive++) {
+        HKEY root = (hive == 0) ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+        HKEY hk = NULL;
+        if (RegOpenKeyExW(root, L"Software\\Python\\PythonCore", 0, KEY_READ, &hk) != ERROR_SUCCESS) continue;
+        wchar_t ver[64];
+        DWORD vi = 0, vsz = sizeof(ver), idx = 0;
+        while (RegEnumKeyExW(hk, idx++, ver, &vsz, NULL, NULL, NULL, NULL) == ERROR_SUCCESS) {
+            std::wstring sub = L"Software\\Python\\PythonCore\\" + std::wstring(ver) + L"\\InstallPath";
+            HKEY hk2 = NULL;
+            if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ, &hk2) == ERROR_SUCCESS) {
+                wchar_t val[MAX_PATH * 2];
+                DWORD sz = sizeof(val), type = 0;
+                if (RegQueryValueExW(hk2, L"ExecutablePath", NULL, &type, (LPBYTE)val, &sz) == ERROR_SUCCESS &&
+                    type == REG_SZ && val[0] && FileExistsW(val)) {
+                    RegCloseKey(hk2);
+                    RegCloseKey(hk);
+                    return val;
+                }
+                sz = sizeof(val);
+                if (RegQueryValueExW(hk2, NULL, NULL, &type, (LPBYTE)val, &sz) == ERROR_SUCCESS && type == REG_SZ) {
+                    std::wstring d = val;
+                    if (!d.empty() && d.back() != L'\\') d += L"\\";
+                    std::wstring exe = d + L"python.exe";
+                    if (FileExistsW(exe)) {
+                        RegCloseKey(hk2);
+                        RegCloseKey(hk);
+                        return exe;
+                    }
+                }
+                RegCloseKey(hk2);
+            }
+            vsz = sizeof(ver);
+        }
+        RegCloseKey(hk);
+    }
+    return std::wstring();
+}
+
+static std::wstring BundledPythonPath() {
+    return AppDirPath() + L"\\python\\python.exe";
+}
+static bool BundledPythonEnabled() {
+    std::wstring f = AppDirPath() + L"\\builtin_python.txt";
+    if (!FileExistsW(f)) return true;    // 默认就用内置 Python（没文件也算开）
+    std::string raw;
+    if (!ReadWholeFile(f, raw)) return true;
+    std::string s;
+    for (size_t i = 0; i < raw.size(); i++) {
+        char c = raw[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        s.push_back(c);
+    }
+    if (s.empty()) return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no" || s == "close" || s == "disable") return false;
+    return true;
+}
+
+// 只找系统 Python，不碰内置的（没装系统 Python 就返回空）
+static std::wstring FindSystemPython() {
+    std::wstring p = PythonFromRegistry();
+    if (!p.empty()) return p;
+
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = SearchPathW(NULL, L"python.exe", NULL, MAX_PATH * 2, buf, NULL);
+    if (n > 0) return buf;
+
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    for (int v = 313; v >= 37; v--) {
+        std::wstring exe = std::wstring(lad) + L"\\Programs\\Python\\Python" + std::to_wstring(v) + L"\\python.exe";
+        if (FileExistsW(exe)) return exe;
+    }
+    std::wstring out;
+    if (CaptureCmd(L"py -3 -c \"import sys;print(sys.executable)\"", out)) {
+        std::wstring t = TrimW(out);
+        size_t nl = t.find(L'\n');
+        if (nl != std::wstring::npos) t = TrimW(t.substr(0, nl));
+        if (FileExistsW(t)) return t;
+    }
+    return std::wstring();
+}
+
+static std::wstring FindPython() {
+    std::wstring bundled = BundledPythonPath();
+    bool hasBundled = FileExistsW(bundled);
+    if (hasBundled && BundledPythonEnabled()) return bundled;
+    std::wstring sys = FindSystemPython();
+    if (!sys.empty()) return sys;
+    if (hasBundled) return bundled;
+    return std::wstring();
+}
+
+static std::wstring PythonVersion(const std::wstring& py) {
+    if (py.empty()) return std::wstring();
+    std::wstring out;
+    if (!CaptureCmd(L"\"" + py + L"\" -c \"import sys;print('%d.%d.%d' % sys.version_info[:3])\"", out))
+        return std::wstring();
+    std::wstring t = TrimW(out);
+    size_t nl = t.find(L'\n');
+    if (nl != std::wstring::npos) t = TrimW(t.substr(0, nl));
+    return t;
+}
+
+// ---------------- 界面 ----------------
+static HFONT MakeFont(int pt, int weight, const wchar_t* face) {
+    HDC dc = GetDC(NULL);
+    int h = -MulDiv(pt, GetDeviceCaps(dc, LOGPIXELSY), 72);
+    ReleaseDC(NULL, dc);
+    return CreateFontW(h, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+// 按钮右上角的小图标：线条画，不占资源、跟随主题色
+// kind 0=更新(回转箭头) 1=反馈(对话气泡) 2=自动(时钟)
+static void DrawCornerIcon(HDC dc, const RECT& rc, int kind, COLORREF col) {
+    int sz = 13;
+    int x1 = rc.right - 11, x0 = x1 - sz;
+    int y0 = rc.top + 9, y1 = y0 + sz;
+    if (x0 < rc.left + 4) return;
+    HPEN pen = CreatePen(PS_SOLID, 2, col);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    switch (kind) {
+    case 0: {   // 圆环 + 箭头
+        Arc(dc, x0, y0, x1, y1, x1 - 1, (y0 + y1) / 2, (x0 + x1) / 2, y0);
+        POINT a[3] = { { x0 + 1, y0 + 1 }, { x0 + 6, y0 + 1 }, { x0 + 2, y0 + 6 } };
+        HBRUSH bb = CreateSolidBrush(col);
+        HGDIOBJ obb = SelectObject(dc, bb);
+        Polygon(dc, a, 3);
+        SelectObject(dc, obb);
+        DeleteObject(bb);
+        break;
+    }
+    case 1: {   // 对话气泡
+        RoundRect(dc, x0, y0, x1, y1 - 4, 4, 4);
+        MoveToEx(dc, x0 + 3, y1 - 4, NULL);
+        LineTo(dc, x0 + 3, y1);
+        LineTo(dc, x0 + 8, y1 - 4);
+        break;
+    }
+    default: {  // 时钟
+        Ellipse(dc, x0, y0, x1, y1);
+        int cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+        MoveToEx(dc, cx, cy, NULL);
+        LineTo(dc, cx, cy - 4);
+        MoveToEx(dc, cx, cy, NULL);
+        LineTo(dc, cx + 3, cy + 2);
+        break;
+    }
+    }
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+static void DrawButton(DRAWITEMSTRUCT* dis) {
+    // 隐藏按钮：跟窗口底色一模一样，什么也不画，肉眼完全看不见
+    if (dis->CtlID == 1199) {
+        HBRUSH gb = CreateSolidBrush(C_BG);
+        FillRect(dis->hDC, &dis->rcItem, gb);
+        DeleteObject(gb);
+        return;
+    }
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hover = (g_hovBtn == dis->hwndItem) && !pressed;
+    COLORREF fill = pressed ? C_PANEL_HI : (hover ? C_PANEL_HI : C_PANEL);
+    if (pressed) fill = C_BORDER;                 // 按下去压暗一格，手感更实
+    COLORREF border = (hover || pressed) ? C_ACCENT : C_BORDER;
+    COLORREF text = C_TEXT;
+
+    int rad = theme::LoadRound() ? 8 : 0;
+    // 圆角裁掉的四角先擦成窗口底色。这里现建现用，不依赖缓存的背景刷：
+    // 切主题后如果刷子还没重建，旧刷子会把四角涂成上一套配色（看着就是四个白角）
+    {
+        HBRUSH wb = CreateSolidBrush(C_BG);
+        FillRect(dis->hDC, &dis->rcItem, wb);
+        DeleteObject(wb);
+    }
+    HBRUSH b = CreateSolidBrush(fill);
+    HRGN rgn = CreateRoundRectRgn(0, 0, dis->rcItem.right + 1, dis->rcItem.bottom + 1, rad, rad);
+    SelectClipRgn(dis->hDC, rgn);
+    FillRect(dis->hDC, &dis->rcItem, b);
+    DeleteObject(b);
+    SelectClipRgn(dis->hDC, NULL);
+    DeleteObject(rgn);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ op = SelectObject(dis->hDC, pen);
+    HGDIOBJ ob = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+    RoundRect(dis->hDC, 0, 0, dis->rcItem.right, dis->rcItem.bottom, rad, rad);
+    SelectObject(dis->hDC, ob);
+    SelectObject(dis->hDC, op);
+    DeleteObject(pen);
+
+    const bool focused = (GetFocus() == dis->hwndItem);
+    const bool isAccent = ((UINT)dis->CtlID == (UINT)ID_BTN_ACCENT);
+
+    wchar_t label[64];
+    GetWindowTextW(dis->hwndItem, label, 64);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, text);
+    SelectObject(dis->hDC, g_fontUI);
+    RECT rc = dis->rcItem;
+
+    if (isAccent) {
+        // 强调色按钮左边放一个实心色点：光看文字「强调色：蓝」看不出到底是多蓝
+        int cy = (rc.top + rc.bottom) / 2, cx = rc.left + 16;
+        HBRUSH ab = CreateSolidBrush(C_ACCENT);
+        HGDIOBJ ob2 = SelectObject(dis->hDC, ab);
+        HGDIOBJ op2 = SelectObject(dis->hDC, GetStockObject(NULL_PEN));
+        Ellipse(dis->hDC, cx - 5, cy - 5, cx + 5, cy + 5);
+        SelectObject(dis->hDC, op2);
+        SelectObject(dis->hDC, ob2);
+        DeleteObject(ab);
+        rc.left += 22;
+    }
+
+    DrawTextW(dis->hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // 「检查更新 / 反馈 / 自动检查更新」右上角补个小图标：光一排文字太空
+    {
+        UINT cid = (UINT)dis->CtlID;
+        int kind = -1;
+        if (cid == (UINT)ID_BTN_UPDATE || cid == (UINT)ID_BTN_FEEDBACK ||
+            cid == (UINT)ID_BTN_AUTOUPD || cid == (UINT)ID_BTN_TIMEDUPD) {
+            kind = (cid == (UINT)ID_BTN_UPDATE) ? 0 : (cid == (UINT)ID_BTN_FEEDBACK ? 1 : 2);
+        }
+        if (kind >= 0) {
+            bool on = (cid == (UINT)ID_BTN_AUTOUPD) ? AutoUpdEnabled() : true;
+            COLORREF ic = pressed ? C_ACCENT : (on ? C_DIM : C_BORDER);
+            if (hover) ic = C_ACCENT;
+            DrawCornerIcon(dis->hDC, dis->rcItem, kind, ic);
+        }
+    }
+
+    if (focused) {
+        // Tab 走到哪颗按钮要看得见，不然键盘操作等于盲走
+        RECT fr = dis->rcItem;
+        InflateRect(&fr, -3, -3);
+        HPEN fp = CreatePen(PS_SOLID, 1, C_ACCENT);
+        HGDIOBJ ofp = SelectObject(dis->hDC, fp);
+        HGDIOBJ ofb = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+        RoundRect(dis->hDC, fr.left, fr.top, fr.right, fr.bottom, rad, rad);
+        SelectObject(dis->hDC, ofb);
+        SelectObject(dis->hDC, ofp);
+        DeleteObject(fp);
+    }
+}
+
+static void RefreshInfo() {
+    if (!g_info) return;
+    std::wstring s;
+    s += L"版本 " + std::wstring(APP_VER_TEXT);
+    s += L"    界面字号 " + std::to_wstring(g_uiPt) + L"pt";
+    s += L"\r\n";
+    if (g_python.empty()) {
+        s += L"Python 未检测到 —— 点「安装 / 重装 Python」装一个";
+    } else {
+        bool isBundled = (g_python.find(AppDirPath() + L"\\python\\") == 0);
+        s += L"Python " + g_pyVer + (isBundled ? L"（内置）" : L"（系统）");
+        s += BundledPythonEnabled() ? L" · 内置开关 开" : L" · 内置开关 关";
+    }
+    // 只有真出问题才多写一行，正常时底部保持干净
+    if (!g_verArg.empty() && g_verArg != std::wstring(APP_VER))
+        s += L"\r\n⚠ 组件版本不一致（调用方 " + g_verArg + L"），重装一次安装包";
+    else if (!PathFileExistsW((AppDirPath() + L"\\Updater.exe").c_str()))
+        s += L"\r\n⚠ 安装目录缺 Updater.exe，自动更新不可用";
+    SetWindowTextW(g_info, s.c_str());
+    if (g_btns[6]) SetWindowTextW(g_btns[6], g_modeRun ? L"默认打开方式：运行" : L"默认打开方式：编辑");
+    if (g_btns[7]) {
+        int m = theme::LoadMode();
+        // 当前生效的那一项前面打勾，点没点上能一眼看出来
+        SetWindowTextW(g_btns[7],  m == THEME_SYSTEM ? L"✓ 跟随系统" : L"跟随系统");
+        SetWindowTextW(g_btns[8],  m == THEME_LIGHT  ? L"✓ 白色"      : L"白色");
+        SetWindowTextW(g_btns[9],  m == THEME_DARK   ? L"✓ 黑色"      : L"黑色");
+        COLORREF cc = theme::LoadCustomColor();
+        wchar_t buf[64];
+        if (m == THEME_CUSTOM)
+            swprintf_s(buf, L"✓ 自定义  #%02X%02X%02X", GetRValue(cc), GetGValue(cc), GetBValue(cc));
+        else
+            swprintf_s(buf, L"自定义  #%02X%02X%02X", GetRValue(cc), GetGValue(cc), GetBValue(cc));
+        SetWindowTextW(g_btns[10], buf);
+    }
+    if (g_btns[11]) {
+        std::wstring t = std::wstring(L"高亮色：") + theme::AccentLabel();
+        SetWindowTextW(g_btns[11], t.c_str());
+    }
+    if (g_btns[12])
+        SetWindowTextW(g_btns[12], theme::LoadRound() ? L"界面：圆角" : L"界面：直角");
+    if (g_btns[13])
+        SetWindowTextW(g_btns[13], CompleteEnabled() ? L"代码补全：开" : L"代码补全：关");
+    if (g_btns[14])
+        SetWindowTextW(g_btns[14], AutoRunEnabled() ? L"开机自启：开" : L"开机自启：关");
+    if (g_btns[17])
+        SetWindowTextW(g_btns[17], AutoUpdEnabled() ? L"自动检查更新：开" : L"自动检查更新：关");
+    if (g_btns[18])
+        SetWindowTextW(g_btns[18], TimedUpdEnabled() ? L"定时检查：开" : L"定时检查：关");
+}
+
+static DWORD WINAPI DetectProc(LPVOID) {
+    std::wstring py = FindPython();
+    std::wstring ver = PythonVersion(py);
+    static std::wstring s_py, s_ver;
+    s_py = py;
+    s_ver = ver;
+    PostMessageW(g_main, WM_APP_PYDONE, 0, 0);
+    return 0;
+}
+
+static void DoDetect() {
+    if (InterlockedExchange(&g_busy, 1) != 0) return;
+    SetWindowTextW(g_info, L"正在检测 Python…");
+    CreateThread(NULL, 0, DetectProc, NULL, 0, NULL);
+}
+
+static void OpenPath(const std::wstring& p) {
+    if (!p.empty()) ShellExecuteW(NULL, L"open", p.c_str(), NULL, NULL, SW_SHOWNORMAL);
+}
+
+static std::wstring g_themeSig;
+// 主题可能被别的进程改掉（主程序里切、库管理里切），这里轮询一次就同步
+static void ReloadThemeIfChanged() {
+    if (!g_main) return;
+    wchar_t sig[96];
+    swprintf_s(sig, L"%d|%d|%d|%d", theme::LoadMode(), theme::EffectiveLight(theme::LoadMode()) ? 1 : 0,
+               (int)theme::LoadAccent(), theme::LoadRound() ? 1 : 0);
+    if (g_themeSig == sig) return;
+    g_themeSig = sig;
+    ApplyThemeColors();
+    if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+    g_brBg = CreateSolidBrush(C_BG);
+    RefreshInfo();
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    RepaintAll();
+}
+
+// ---------------- 反馈窗 ----------------
+// 内容加密后直接写进仓库 feedback 分支的 反馈.txt。
+// 写权限和密钥通过编译宏注入（仓库源码里是空串），没注入的构建自动退回「打开 GitHub 提交页」。
+#ifndef PYEDIT_FB_TOKEN_A
+#define PYEDIT_FB_TOKEN_A ""
+#endif
+#ifndef PYEDIT_FB_TOKEN_B
+#define PYEDIT_FB_TOKEN_B ""
+#endif
+#ifndef PYEDIT_FB_KEY_A
+#define PYEDIT_FB_KEY_A ""
+#endif
+#ifndef PYEDIT_FB_KEY_B
+#define PYEDIT_FB_KEY_B ""
+#endif
+
+static HWND g_hFb = NULL, g_hFbEdit = NULL, g_hFbSend = NULL, g_hFbCancel = NULL;
+
+static const char* kFbTokA = PYEDIT_FB_TOKEN_A;
+static const char* kFbTokB = PYEDIT_FB_TOKEN_B;
+static const char* kFbKeyA = PYEDIT_FB_KEY_A;
+static const char* kFbKeyB = PYEDIT_FB_KEY_B;
+
+#define WM_FB_DONE (WM_APP + 90)   // wParam: 1 成功 / 0 失败；lParam = new std::wstring(提示)
+
+static std::string B64Enc(const std::string& in) {
+    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    o.reserve((in.size() + 2) / 3 * 4);
+    size_t i = 0;
+    while (i + 3 <= in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8) | (unsigned char)in[i + 2];
+        o += t[(v >> 18) & 63]; o += t[(v >> 12) & 63]; o += t[(v >> 6) & 63]; o += t[v & 63];
+        i += 3;
+    }
+    if (i + 1 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16);
+        o += t[(v >> 18) & 63]; o += t[(v >> 12) & 63]; o += "==";
+    } else if (i + 2 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8);
+        o += t[(v >> 18) & 63]; o += t[(v >> 12) & 63]; o += t[(v >> 6) & 63]; o += '=';
+    }
+    return o;
+}
+
+static std::string B64Dec(const std::string& in) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string o;
+    int buf = 0, bits = 0;
+    for (char c : in) {
+        if (c == '=' || c == '\r' || c == '\n' || c == ' ') continue;
+        int v = val(c);
+        if (v < 0) continue;
+        buf = (buf << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; o += (char)((buf >> bits) & 0xFF); }
+    }
+    return o;
+}
+
+static std::string MaskBytes(const std::string& in, const std::string& key) {
+    if (key.empty()) return in;
+    std::string o(in.size(), 0);
+    for (size_t i = 0; i < in.size(); i++)
+        o[i] = (char)(in[i] ^ key[i % key.size()] ^ (char)((0x5B + i * 31) & 0xFF));
+    return o;
+}
+
+static bool SplitUrl(const std::wstring& url, std::wstring& host, std::wstring& path) {
+    const std::wstring pre = L"https://";
+    if (url.compare(0, pre.size(), pre) != 0) return false;
+    std::wstring rest = url.substr(pre.size());
+    size_t sl = rest.find(L'/');
+    if (sl == std::wstring::npos) { host = rest; path = L"/"; return true; }
+    host = rest.substr(0, sl);
+    path = rest.substr(sl);
+    return true;
+}
+
+// 返回 HTTP 状态码；网络层失败返回 0
+static int HttpReq(const wchar_t* method, const std::wstring& url, const std::string& body,
+                   const std::string& token, std::string& out) {
+    out.clear();
+    std::wstring host, path;
+    if (!SplitUrl(url, host, path)) return 0;
+    HINTERNET inet = InternetOpenW(L"PyEdit/1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!inet) return 0;
+    int code = 0;
+    HINTERNET conn = InternetConnectW(inet, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT,
+                                      NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (conn) {
+        HINTERNET req = HttpOpenRequestW(conn, method, path.c_str(), NULL, NULL, NULL,
+                                         INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD |
+                                         INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0);
+        if (req) {
+            std::string hdr = "Accept: application/vnd.github+json\r\nContent-Type: application/json\r\n";
+            if (!token.empty()) hdr += "Authorization: token " + token + "\r\n";
+            std::wstring wh(hdr.begin(), hdr.end());
+            BOOL ok = HttpSendRequestW(req, wh.c_str(), (DWORD)wh.size(),
+                                       body.empty() ? NULL : (LPVOID)body.data(), (DWORD)body.size());
+            if (ok) {
+                DWORD sc = 0, sl2 = sizeof(sc);
+                HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &sc, &sl2, NULL);
+                code = (int)sc;
+                char buf[4096];
+                DWORD rd = 0;
+                while (InternetReadFile(req, buf, sizeof(buf), &rd) && rd > 0)
+                    out.append(buf, rd);
+            }
+            InternetCloseHandle(req);
+        }
+        InternetCloseHandle(conn);
+    }
+    InternetCloseHandle(inet);
+    return code;
+}
+
+static std::string JsonStrField(const std::string& js, const char* key) {
+    std::string k = std::string("\"") + key + "\"";
+    size_t p = js.find(k);
+    if (p == std::string::npos) return "";
+    p = js.find(':', p + k.size());
+    if (p == std::string::npos) return "";
+    p++;
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+    if (p >= js.size() || js[p] != '"') return "";
+    p++;
+    std::string o;
+    while (p < js.size() && js[p] != '"') {
+        if (js[p] == '\\' && p + 1 < js.size()) { o += js[p + 1]; p += 2; }
+        else o += js[p++];
+    }
+    return o;
+}
+
+static std::wstring JsonEscW(const std::string& s) {
+    std::wstring o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o += L'\\'; o += (wchar_t)c; }
+        else if (c == '\n') o += L"\\n";
+        else if (c == '\r') continue;
+        else o += (wchar_t)(unsigned char)c;
+    }
+    return o;
+}
+
+struct FbJob { std::string text; std::string ver; std::string os; };
+
+static DWORD WINAPI FbThread(LPVOID p) {
+    FbJob* job = (FbJob*)p;
+    std::string* res = new std::string();
+    int okFlag = 0;
+
+    std::string token = std::string(kFbTokA) + kFbTokB;
+    std::string key = std::string(kFbKeyA) + kFbKeyB;
+    if (token.empty() || key.empty()) { *res = "NOBUILD"; delete job; PostMessageW(g_hFb, WM_FB_DONE, 0, (LPARAM)res); return 0; }
+
+    // 一条反馈 = 一行 base64(加密(JSON))
+    std::string plain = "{\"ver\":\"" + job->ver + "\",\"os\":\"" + job->os + "\",\"text\":\"" + job->text + "\"}";
+    std::string line = B64Enc(MaskBytes(plain, key));
+
+    const std::wstring api = L"https://api.github.com/repos/1lbh1/python-editor/contents/%E5%8F%8D%E9%A6%88.txt";
+    std::string bodyOut;
+    int code = 0;
+    std::string sha;
+    std::string cur;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        std::wstring getUrl = api + L"?ref=feedback";
+        code = HttpReq(L"GET", getUrl, "", token, bodyOut);
+        if (code == 200) {
+            sha = JsonStrField(bodyOut, "sha");
+            std::string c64 = JsonStrField(bodyOut, "content");
+            cur = B64Dec(c64);
+        } else if (code == 404) {
+            sha.clear(); cur.clear();
+        } else {
+            break;
+        }
+        if (!cur.empty() && cur.back() != '\n') cur += "\r\n";
+        std::string next = cur + line + "\r\n";
+        std::string payload = "{\"message\":\"feedback\",\"content\":\"" + B64Enc(next) +
+                              "\",\"branch\":\"feedback\"";
+        if (!sha.empty()) payload += ",\"sha\":\"" + sha + "\"";
+        payload += "}";
+        bodyOut.clear();
+        code = HttpReq(L"PUT", api, payload, token, bodyOut);
+        if (code == 200 || code == 201) { okFlag = 1; break; }
+        // 409/422 = 别人刚好也提交了，重新取一次 sha 再试
+        if (code != 409 && code != 422) break;
+    }
+
+    if (okFlag) *res = "OK";
+    else if (code == 0) *res = "NET";
+    else *res = "HTTP" + std::to_string(code);
+    delete job;
+    PostMessageW(g_hFb, WM_FB_DONE, (WPARAM)okFlag, (LPARAM)res);
+    return 0;
+}
+
+static void DoSend(HWND h, const std::string& u8) {
+    FbJob* job = new FbJob();
+    job->text = u8;
+    SYSTEMTIME st; GetLocalTime(&st);
+    char ver[32];
+    sprintf_s(ver, "%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH);
+    job->ver = ver;
+    char osv[128] = "";
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t b[128] = L"";
+        DWORD sz = sizeof(b), ty = 0;
+        if (RegQueryValueExW(k, L"ProductName", NULL, &ty, (LPBYTE)b, &sz) == ERROR_SUCCESS) {
+            std::string t = WideToUtf8(b);
+            strncpy_s(osv, t.c_str(), sizeof(osv) - 1);
+        }
+        RegCloseKey(k);
+    }
+    job->os = osv;
+    // 内容里的引号/换行要先转义成 JSON 合法形式
+    std::string esc;
+    for (char c : u8) {
+        if (c == '"') esc += "\\\"";
+        else if (c == '\\') esc += "\\\\";
+        else if (c == '\n') esc += "\\n";
+        else if (c == '\r') continue;
+        else esc += c;
+    }
+    job->text = esc;
+    if (g_hFbSend) EnableWindow(g_hFbSend, FALSE);
+    SetWindowTextW(g_hFbSend, L"发送中…");
+    HANDLE th = CreateThread(NULL, 0, FbThread, job, 0, NULL);
+    if (th) CloseHandle(th);
+    else { delete job; if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); } }
+}
+
+static bool g_fbClassDone = false;
+
+static std::wstring FeedbackPath() {
+    wchar_t p[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", p, MAX_PATH * 2);
+    return std::wstring(p) + L"\\PyEditor\\feedback.txt";
+}
+
+static std::wstring UrlEnc(const std::string& s) {
+    static const char* hx = "0123456789ABCDEF";
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') o += (wchar_t)c;
+        else { o += L'%'; o += (wchar_t)hx[c >> 4]; o += (wchar_t)hx[c & 15]; }
+    }
+    return o;
+}
+
+static void SubmitFeedback(HWND h) {
+    int n = GetWindowTextLengthW(g_hFbEdit);
+    if (n <= 0) { MessageBoxW(h, L"先写点内容再发。", L"反馈", MB_ICONINFORMATION); return; }
+    std::wstring w((size_t)n + 1, L'\0');
+    GetWindowTextW(g_hFbEdit, &w[0], n + 1);
+    w.resize((size_t)n);
+    std::string u8 = WideToUtf8(w);
+
+    // 本地留底：网络挂了内容也不至于白写
+    std::wstring path = FeedbackPath();
+    std::wstring dir = path.substr(0, path.rfind(L'\\'));
+    CreateDirectoryW(dir.c_str(), NULL);
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        char head[96];
+        sprintf_s(head, "[%04d-%02d-%02d %02d:%02d] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+        DWORD wr = 0;
+        WriteFile(f, head, (DWORD)strlen(head), &wr, NULL);
+        WriteFile(f, u8.data(), (DWORD)u8.size(), &wr, NULL);
+        WriteFile(f, "\r\n", 2, &wr, NULL);
+        CloseHandle(f);
+    }
+
+    // 内置了写权限就直接发，没内置（开源构建）退回打开提交页
+    std::string tok = std::string(kFbTokA) + kFbTokB;
+    std::string key = std::string(kFbKeyA) + kFbKeyB;
+    if (!tok.empty() && !key.empty()) {
+        DoSend(h, u8);
+        return;
+    }
+
+    // 兜底：GitHub 提交页，正文太长就截断（URL 有长度上限）
+    std::string body = u8.size() > 1200 ? u8.substr(0, 1200) + "\n(后面太长，已截断，完整内容见本机 feedback.txt)" : u8;
+    std::wstring url = L"https://github.com/1lbh1/python-editor/issues/new?title=feedback&body=" + UrlEnc(body);
+    ShellExecuteW(h, L"open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    MessageBoxW(h, L"内容已存到本机 feedback.txt。\n\n浏览器里会打开提交页，点「Submit new issue」就发出去了。",
+                L"反馈", MB_ICONINFORMATION);
+    DestroyWindow(h);
+}
+
+static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_CREATE: {
+        g_hFbEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            0, 0, 10, 10, h, (HMENU)1301, NULL, NULL);
+        g_hFbSend = CreateWindowW(L"BUTTON", L"发送", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                  0, 0, 10, 10, h, (HMENU)ID_FB_SEND, NULL, NULL);
+        g_hFbCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                    0, 0, 10, 10, h, (HMENU)ID_FB_CANCEL, NULL, NULL);
+        if (g_fontUI) {
+            SendMessageW(g_hFbEdit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFbSend, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFbCancel, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        }
+        SetFocus(g_hFbEdit);
+        return 0;
+    }
+    case WM_SIZE: {
+        int W = LOWORD(lp), H = HIWORD(lp), pad = 14, bh = 34, bw = 96;
+        if (g_hFbEdit) MoveWindow(g_hFbEdit, pad, pad, W - pad * 2, H - pad * 2 - bh - 12, TRUE);
+        if (g_hFbSend) MoveWindow(g_hFbSend, W - pad - bw, H - pad - bh, bw, bh, TRUE);
+        if (g_hFbCancel) MoveWindow(g_hFbCancel, W - pad - bw * 2 - 10, H - pad - bh, bw, bh, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_FB_SEND) { SubmitFeedback(h); return 0; }
+        if (LOWORD(wp) == ID_FB_CANCEL || LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
+        break;
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_PANEL);
+        static HBRUSH b = NULL;
+        if (!b) b = CreateSolidBrush(C_PANEL);
+        return (LRESULT)b;
+    }
+    case WM_FB_DONE: {
+        std::string* r = (std::string*)lp;
+        std::string v = r ? *r : "";
+        delete r;
+        if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); }
+        if (wp) {
+            MessageBoxW(h, L"反馈已发送，谢了。", L"反馈", MB_ICONINFORMATION);
+            DestroyWindow(h);
+        } else if (v == "NET") {
+            MessageBoxW(h, L"连不上 GitHub，内容已经存在本机 feedback.txt 里了。\n\n过会儿再点一次发送就行。",
+                        L"反馈", MB_ICONWARNING);
+        } else if (v == "NOBUILD") {
+            MessageBoxW(h, L"这个构建没带上传凭据，内容存在本机 feedback.txt 里了。", L"反馈", MB_ICONINFORMATION);
+        } else {
+            std::wstring msg = L"发送失败（" + std::wstring(v.begin(), v.end()) +
+                               L"）。内容已经存在本机 feedback.txt 里了。";
+            MessageBoxW(h, msg.c_str(), L"反馈", MB_ICONWARNING);
+        }
+        return 0;
+    }
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: g_hFb = NULL; g_hFbEdit = NULL; return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void OpenFeedback(HWND owner) {
+    if (g_hFb && IsWindow(g_hFb)) { SetForegroundWindow(g_hFb); return; }
+    if (!g_fbClassDone) {
+        WNDCLASSW c; ZeroMemory(&c, sizeof(c));
+        c.lpfnWndProc = FbProc;
+        c.hInstance = GetModuleHandleW(NULL);
+        c.hCursor = LoadCursor(NULL, IDC_ARROW);
+        c.hbrBackground = g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1);
+        c.lpszClassName = L"PyFbWnd";
+        RegisterClassW(&c);
+        g_fbClassDone = true;
+    }
+    g_hFb = CreateWindowExW(0, L"PyFbWnd", L"反馈",
+                            WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
+                            560, 460, owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_hFb) return;
+    theme::ApplyDarkTitle(g_hFb, !theme::EffectiveLight(theme::LoadMode()));
+    ShowWindow(g_hFb, SW_SHOW);
+    UpdateWindow(g_hFb);
+}
+
+// ---------------- 窗口过程 ----------------
+static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_brBg = CreateSolidBrush(C_BG);
+        g_uiPt = LoadUiPt();
+        g_fontUI = MakeFont(g_uiPt, FW_NORMAL, L"Microsoft YaHei UI");
+        g_fontTitle = MakeFont(g_uiPt + 5, FW_SEMIBOLD, L"Microsoft YaHei UI");
+        g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
+
+        g_title = CreateWindowExW(0, L"STATIC", L"设置", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                  0, 0, 10, 10, hWnd, (HMENU)ID_TITLE, g_inst, NULL);
+        SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
+
+        g_info = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                 0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
+        SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+
+        struct { const wchar_t* text; int id; } defs[19] = {
+            { L"重新检测 Python", ID_BTN_DET },
+            { L"安装 / 重装 Python", ID_BTN_PY },
+            { L"打开程序目录", ID_BTN_APP },
+            { L"打开日志目录", ID_BTN_LOG },
+            { L"界面字号 +", ID_BTN_BIG },
+            { L"界面字号 -", ID_BTN_SMALL },
+            { L"默认打开方式：编辑", ID_BTN_MODE },
+            { L"主题：跟随系统", ID_BTN_T_SYS },
+            { L"主题：白色", ID_BTN_T_LIGHT },
+            { L"主题：黑色", ID_BTN_T_DARK },
+            { L"主题：自定义色", ID_BTN_T_CUST },
+            { L"强调色：蓝", ID_BTN_ACCENT },
+            { L"界面：圆角", ID_BTN_CORNER },
+            { L"代码补全：开", ID_BTN_CMPTGL },
+            { L"开机自启：关", ID_BTN_AUTORUN },
+            { L"检查更新", ID_BTN_UPDATE },
+            { L"反馈", ID_BTN_FEEDBACK },
+            { L"自动检查更新：开", ID_BTN_AUTOUPD },
+            { L"定时检查：关", ID_BTN_TIMEDUPD },
+        };
+        for (int i = 0; i < 19; i++) {
+            g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                        0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
+            SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        }
+
+        // 分组小标题：16 颗按钮平铺在一起本来像一堵墙，加上标题才知道哪几颗是一类
+        {
+            const wchar_t* secText[4] = { L"Python 环境", L"外观", L"行为", L"更新" };
+            for (int i = 0; i < 4; i++) {
+                g_sec[i] = CreateWindowExW(0, L"STATIC", secText[i], WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                           0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)(1200 + i), g_inst, NULL);
+                SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            }
+        }
+        for (int i = 0; i < 19; i++)
+            SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
+        // 分组标题是普通 STATIC，主题换了不会自己变；也挂同一个子类拿焦点/悬停刷新
+        for (int i = 0; i < 4; i++)
+            SetWindowSubclass(g_sec[i], (SUBCLASSPROC)BtnHoverProc, 200 + i, 0);
+
+        // 隐藏按钮：2×2，无文字，和背景同色，命中率几乎为 0
+        g_btnGhost = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                     0, 0, 2, 2, hWnd, (HMENU)(INT_PTR)ID_BTN_GHOST, g_inst, NULL);
+
+        LoadPrefs();
+        g_python = FindPython();
+        g_pyVer = PythonVersion(g_python);
+        RefreshInfo();
+        // 首帧先强制重画一遍，避免刚打开时只看到灰块、要激活窗口后才出字
+        InvalidateRect(hWnd, NULL, TRUE);
+        UpdateWindow(hWnd);
+        {
+            wchar_t sig[96];
+            swprintf_s(sig, L"%d|%d|%d|%d", theme::LoadMode(), theme::EffectiveLight(theme::LoadMode()) ? 1 : 0,
+                       (int)theme::LoadAccent(), theme::LoadRound() ? 1 : 0);
+            g_themeSig = sig;
+        }
+        SetTimer(hWnd, 7, 1200, NULL);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_SHOWWINDOW:
+        if (wParam) {
+            InvalidateRect(hWnd, NULL, TRUE);
+            UpdateWindow(hWnd);
+        }
+        return 0;
+    case WM_SIZE: {
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        int W = rc.right, H = rc.bottom;
+        int pad = 18;
+        // 行高跟界面字号走：字号拉到 72 的时候按钮也得跟着长，不然字全被裁掉
+        int rowH = 34, gap = 10;
+        if (g_uiPt > 11) rowH = g_uiPt * 2 + 14;
+        int infoH = 64;
+        if (g_uiPt > 11) infoH = (int)(g_uiPt * 1.7) * 3 + 8;
+        int fullW = W - pad * 2;
+        int halfW = (fullW - gap) / 2;
+        int quarterW = (fullW - gap * 3) / 4;
+        // 窗口拉高时把整块内容往下带一点，别让按钮全挤在顶上半边
+        int off = (H - 700) / 2;
+        if (off < 0) off = 0;
+        if (off > 60) off = 60;
+        MoveWindow(g_title, pad, 12 + off, fullW, 28, TRUE);
+        MoveWindow(g_info, pad, 42 + off, fullW, infoH, TRUE);
+
+        int y = 42 + off + infoH + 8;
+        // —— Python 环境
+        MoveWindow(g_sec[0], pad, y, fullW, 16, TRUE); y += 16;
+        MoveWindow(g_btns[0], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[1], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[2], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[3], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap + 10;
+
+        // —— 外观
+        MoveWindow(g_sec[1], pad, y, fullW, 16, TRUE); y += 16;
+        MoveWindow(g_btns[4], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[5], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        for (int i = 0; i < 4; i++)
+            MoveWindow(g_btns[7 + i], pad + i * (quarterW + gap), y, quarterW, rowH, TRUE);
+        y += rowH + gap;
+        MoveWindow(g_btns[11], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[12], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap + 10;
+
+        // —— 行为（默认打开方式属于行为，不再跟外观挤在一起）
+        MoveWindow(g_sec[2], pad, y, fullW, 16, TRUE); y += 16;
+        MoveWindow(g_btns[13], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[14], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[6], pad, y, fullW, rowH, TRUE); y += rowH + gap + 10;
+
+        // —— 更新
+        MoveWindow(g_sec[3], pad, y, fullW, 16, TRUE); y += 16;
+        MoveWindow(g_btns[15], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[16], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[17], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[18], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+
+        if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
+        // 内容比客户区高（多半是界面字号调大了）：把窗口自己撑高，别让按钮掉出去
+        {
+            int need = y + pad + 8;
+            if (need > H + 2) {
+                RECT wr;
+                GetWindowRect(hWnd, &wr);
+                int ww = wr.right - wr.left;
+                int hh = (wr.bottom - wr.top) - H + need;
+                int maxH = GetSystemMetrics(SM_CYSCREEN) * 85 / 100;
+                if (hh > maxH) hh = maxH;
+                if (hh > (wr.bottom - wr.top))
+                    SetWindowPos(hWnd, NULL, 0, 0, ww, hh, SWP_NOMOVE | SWP_NOZORDER);
+            }
+        }
+        (void)H;
+        return 0;
+    }
+    case WM_TIMER:
+        if (wParam == 7) { ReloadThemeIfChanged(); return 0; }
+        break;
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetBkMode(dc, TRANSPARENT);
+        SetBkColor(dc, C_BG);
+        // 标题用正文色，说明文字用次要色：原来两个分支都写 C_TEXT，正文和标题一样亮，
+        // 整页糊成一片，看不出主次
+        SetTextColor(dc, ((HWND)lParam == g_title) ? C_TEXT : C_DIM);
+        if (IsWindow((HWND)lParam)) {
+            for (int i = 0; i < 4; i++)
+                if ((HWND)lParam == g_sec[i]) SetTextColor(dc, C_DIM);
+        }
+        return (LRESULT)g_brBg;
+    }
+    case WM_DRAWITEM:
+        DrawButton((DRAWITEMSTRUCT*)lParam);
+        return TRUE;
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        switch (id) {
+        case ID_BTN_DET: DoDetect(); break;
+        case ID_BTN_PY:
+            if (MessageBoxW(hWnd, L"将打开 Python 官方下载页面，装 Python 3 后再回来点「重新检测 Python」。\n\n要现在打开吗？",
+                            L"安装 Python", MB_YESNO | MB_ICONQUESTION) == IDYES)
+                OpenPath(L"https://www.python.org/downloads/");
+            break;
+        case ID_BTN_UPDATE: {
+            // 只负责把 Updater.exe 拉起来；检测、下载、安装全在它那边
+            std::wstring upd = AppDirPath() + L"\\Updater.exe";
+            if (PathFileExistsW(upd.c_str())) {
+                ShellExecuteW(hWnd, L"open", upd.c_str(), NULL, AppDirPath().c_str(), SW_SHOWNORMAL);
+            } else {
+                MessageBoxW(hWnd, L"安装目录里没有 Updater.exe，没法自动检查更新。\n\n重装一次安装包就能补上（个人文件不会丢）。",
+                            L"检查更新", MB_OK | MB_ICONWARNING);
+            }
+            break;
+        }
+        case ID_BTN_FEEDBACK: OpenFeedback(hWnd); break;
+        case ID_BTN_TIMEDUPD: {
+            bool on = TimedUpdEnabled();
+            if (!TimedUpdSet(!on)) {
+                MessageBoxW(hWnd, L"系统任务计划没改成功（可能被组策略或杀软拦了）。\n\n"
+                                  L"可以手动在「任务计划程序」里看一眼，任务名 PyEditorAutoCheck。",
+                            L"定时检查", MB_OK | MB_ICONWARNING);
+            }
+            RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_AUTOUPD: {
+            // 主程序启动时会读这个键：off 就不拉 Updater.exe 的 /silent
+            bool on = AutoUpdEnabled();
+            if (WritePrefBool("autoupd", !on)) {
+                if (on) { std::wstring st = PrefsPath(); DeleteFileW((st.substr(0, st.rfind(L'\\')) + L"\\update.state").c_str()); }
+                RefreshAfterPrefChange();
+            }
+            break;
+        }
+        case ID_BTN_APP: OpenPath(AppDirPath()); break;
+        case ID_BTN_LOG: {
+            SHCreateDirectoryExW(NULL, LogDirPath().c_str(), NULL);
+            OpenPath(LogDirPath());
+            break;
+        }
+        case ID_BTN_BIG:
+        case ID_BTN_SMALL: {
+            // 只动设置窗口的字号：编辑器和下面的日志区一律不变，免得一键放太大把编辑区撑爆
+            int d = (id == ID_BTN_BIG) ? 1 : -1;
+            int nv = g_uiPt + d;
+            if (nv < 6) nv = 6;
+            if (nv > 72) nv = 72;
+            if (nv == g_uiPt) break;
+            g_uiPt = nv;
+            char buf[16];
+            sprintf_s(buf, "%d", g_uiPt);
+            theme::SetPrefKey("uifont", buf);
+            // 重建字体并挂回去
+            if (g_fontUI) DeleteObject(g_fontUI);
+            if (g_fontTitle) DeleteObject(g_fontTitle);
+            if (g_fontMono) DeleteObject(g_fontMono);
+            g_fontUI = MakeFont(g_uiPt, FW_NORMAL, L"Microsoft YaHei UI");
+            g_fontTitle = MakeFont(g_uiPt + 5, FW_SEMIBOLD, L"Microsoft YaHei UI");
+            g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
+            SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
+            SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+            for (int i = 0; i < 19; i++)
+                if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            for (int i = 0; i < 4; i++)
+                if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            RefreshInfo();
+            RepaintAll();
+            break;
+        }
+        case ID_BTN_MODE:
+            g_modeRun = !g_modeRun;
+            SavePrefs();
+            RefreshInfo();
+            break;
+        case ID_BTN_ACCENT: {
+            std::string cur = theme::AccentName();
+            const char* order[6] = { "blue", "teal", "green", "amber", "violet", "rose" };
+            int k = 0;
+            for (int i = 0; i < 6; i++) if (cur == order[i]) k = i;
+            theme::SetPrefKey("accent", order[(k + 1) % 6]);
+            RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_CMPTGL: {
+            // 写进 prefs.ini 的 complete 键，编辑器那边热重载会跟着变
+            bool on = CompleteEnabled();
+            if (WritePrefBool("complete", !on)) RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_AUTORUN: {
+            bool want = !AutoRunEnabled();
+            if (want) {
+                MessageBoxW(hWnd,
+                            L"会在开机时挂一个托盘小图标（PyEditLaunch.exe --tray），"
+                            L"占一两 MB，双击才打开编辑器。\n\n"
+                            L"关掉这个开关，托盘图标会自己退出。",
+                            L"开机自启", MB_OK | MB_ICONINFORMATION);
+            }
+            if (SetAutoRun(want)) RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_CORNER: {
+            theme::SetPrefKey("corner", theme::LoadRound() ? "flat" : "round");
+            RefreshAfterPrefChange();
+            break;
+        }
+        case ID_BTN_GHOST: {
+            // 这是那个几乎点不到的暗门：切换「内置 Python / 系统 Python」
+            // 没装系统 Python 时按钮不起作用：既不切换，也不弹任何东西
+            if (!FileExistsW(BundledPythonPath())) break;
+            if (FindSystemPython().empty()) break;
+            std::wstring f = AppDirPath() + L"\\builtin_python.txt";
+            bool on = BundledPythonEnabled();
+            WriteWholeFile(f, on ? "0" : "1");
+            g_python = FindPython();
+            g_pyVer = PythonVersion(g_python);
+            RefreshInfo();
+            break;
+        }
+        case ID_BTN_T_SYS:   SaveTheme(L"system", 0); break;
+        case ID_BTN_T_LIGHT: SaveTheme(L"light", 0); break;
+        case ID_BTN_T_DARK:  SaveTheme(L"dark", 0); break;
+        case ID_BTN_T_CUST: {
+            COLORREF cur = theme::LoadCustomColor();
+            COLORREF rgb[16];
+            ZeroMemory(rgb, sizeof(rgb));
+            rgb[0] = cur;
+            CHOOSECOLORW cc;
+            ZeroMemory(&cc, sizeof(cc));
+            cc.lStructSize = sizeof(cc);
+            cc.hwndOwner = hWnd;
+            cc.rgbResult = cur;
+            cc.lpCustColors = rgb;
+            cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+            if (ChooseColorW(&cc)) SaveTheme(L"custom", cc.rgbResult);
+            break;
+        }
+        }
+        return 0;
+    }
+    case WM_APP_PYDONE: {
+        InterlockedExchange(&g_busy, 0);
+        g_python = FindPython();
+        g_pyVer = PythonVersion(g_python);
+        RefreshInfo();
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        // 允许拉伸，但别小到把按钮文字挤断
+        MINMAXINFO* m = (MINMAXINFO*)lParam;
+        m->ptMinTrackSize.x = 560;
+        m->ptMinTrackSize.y = 730;
+        return 0;
+    }
+    case WM_DESTROY:
+        KillTimer(hWnd, 7);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void ParseVerArg(LPWSTR cmdLine) {
+    if (!cmdLine) return;
+    std::wstring cl = cmdLine;
+    size_t pos = cl.find(L"/ver");
+    if (pos == std::wstring::npos) pos = cl.find(L"/VER");
+    if (pos == std::wstring::npos) return;
+    pos += 4;
+    while (pos < cl.size() && (cl[pos] == L' ' || cl[pos] == L'\t')) pos++;
+    size_t end = pos;
+    while (end < cl.size() && cl[end] != L' ' && cl[end] != L'\t' && cl[end] != L'"') end++;
+    if (end > pos) g_verArg = cl.substr(pos, end - pos);
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
+    (void)hPrev;
+    ParseVerArg(cmdLine);
+    // 设置只允许有一个：已经在开着就直接把那个提到前面，别再起一个
+    {
+        HWND exist = FindWindowW(L"PySettingsWnd", NULL);
+        if (exist) {
+            if (IsIconic(exist)) ShowWindow(exist, SW_RESTORE);
+            SetForegroundWindow(exist);
+            return 0;
+        }
+    }
+    g_inst = hInstance;
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    g_cwd = AppDirPath();
+    ApplyThemeColors();
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hIcon = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+    wc.hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0);
+    wc.hbrBackground = g_brBg ? g_brBg : (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"PySettingsWnd";
+    RegisterClassExW(&wc);
+
+    g_main = CreateWindowExW(0, L"PySettingsWnd", (L"设置 — Python 编辑器 " + std::wstring(APP_VER_TEXT)).c_str(),
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+                             CW_USEDEFAULT, CW_USEDEFAULT,
+                             660, 720, NULL, NULL, hInstance, NULL);
+    if (!g_main) return 0;
+    // CW_USEDEFAULT 会让部分系统忽略给定尺寸，装完再明确摆一次位置和大小
+    {
+        SetWindowPos(g_main, NULL, 0, 0, 660, 720, SWP_NOMOVE | SWP_NOZORDER);
+        RECT wr;
+        GetWindowRect(g_main, &wr);
+        int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        SetWindowPos(g_main, NULL, (sw - ww) / 2, (sh - wh) / 2 - 20, ww, wh, SWP_NOZORDER);
+    }
+    theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    ShowWindow(g_main, SW_SHOWNORMAL);   // 不让调用方用最大化把设置摊满屏
+    UpdateWindow(g_main);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        // 按钮全是自绘的，Tab 不会自己动；交给 IsDialogMessage 在 WS_TABSTOP 控件间转移焦点
+        if (g_main && IsWindow(g_main) && IsDialogMessageW(g_main, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}

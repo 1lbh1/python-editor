@@ -897,6 +897,8 @@ static void RebuildUiFonts(HWND hWnd) {
         if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
     for (int i = 0; i < 4; i++)
         if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    for (int i = 0; i < 2; i++)
+        if (g_sldEdit[i]) SendMessageW(g_sldEdit[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
     if (of) DeleteObject(of);
     if (ot) DeleteObject(ot);
     if (om) DeleteObject(om);
@@ -1759,18 +1761,20 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_btns[22], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
 
         if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
-        // 内容比客户区高（多半是界面字号调大了）：把窗口自己撑高，别让按钮掉出去
+        // 字号调大就把窗口撑高；调回去也要能缩回来，否则窗口会一直卡在最大那个高度
         {
             int need = y + pad + 8;
-            if (need > H + 2) {
-                RECT wr;
-                GetWindowRect(hWnd, &wr);
-                int ww = wr.right - wr.left;
-                int hh = (wr.bottom - wr.top) - H + need;
-                int maxH = GetSystemMetrics(SM_CYSCREEN) * 85 / 100;
-                if (hh > maxH) hh = maxH;
-                if (hh > (wr.bottom - wr.top))
-                    SetWindowPos(hWnd, NULL, 0, 0, ww, hh, SWP_NOMOVE | SWP_NOZORDER);
+            RECT wr;
+            GetWindowRect(hWnd, &wr);
+            int ww = wr.right - wr.left;
+            int maxH = GetSystemMetrics(SM_CYSCREEN) * 85 / 100;
+            int want = (need > 700) ? need : 700;
+            if (want > maxH) want = maxH;
+            int curH = (wr.bottom - wr.top) - H;   // 非客户区高度
+            int target = want + curH;
+            if (target != (wr.bottom - wr.top)) {
+                if (need > H + 2 || (need + 24 < H && (wr.bottom - wr.top) > 700 + curH))
+                    SetWindowPos(hWnd, NULL, 0, 0, ww, target, SWP_NOMOVE | SWP_NOZORDER);
             }
         }
         (void)H;
@@ -1835,6 +1839,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
     }
+    case WM_CAPTURECHANGED:
+        if (g_sldDrag >= 0) {
+            int which = g_sldDrag;
+            g_sldDrag = -1;
+            SliderCommit(which);
+        }
+        return 0;
     case WM_LBUTTONUP:
         if (g_sldDrag >= 0) {
             int which = g_sldDrag;
@@ -1888,6 +1899,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 OpenPath(L"https://www.python.org/downloads/");
             break;
         case ID_BTN_UPDATE: {
+            // 离线模式开着的时候联网检查是没意义的，先说清楚
+            if (OfflineMode()) {
+                MessageBoxW(hWnd, L"现在是离线模式，不会联网检查更新。\n\n"
+                                  L"要检查的话，先把下面「离线模式」关掉。",
+                            L"检查更新", MB_OK | MB_ICONINFORMATION);
+                break;
+            }
             // 只负责把 Updater.exe 拉起来；检测、下载、安装全在它那边
             std::wstring upd = AppDirPath() + L"\\Updater.exe";
             if (PathFileExistsW(upd.c_str())) {

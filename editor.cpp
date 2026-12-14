@@ -8306,6 +8306,7 @@ static void AnnCloseRect(RECT& r, int W) {
 }
 
 static void CloseAnnouncement() {
+    g_annHotClose = false;
     if (g_hMain) KillTimer(g_hMain, 4);
     if (g_hAnnounce) {
         DestroyWindow(g_hAnnounce);

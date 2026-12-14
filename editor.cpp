@@ -4839,6 +4839,7 @@ static void LoadAnnounceText();
 static void PaintAnnouncement(HDC dc, const RECT& rc, int W);
 static void CloseAnnouncement();
 static void AnnCloseRect(RECT& r, int W);
+static bool g_annHotClose = false;   // 鼠标压在 ✕ 上就变红，移开恢复
 
 static bool SaveWindowBmp(HWND hwnd, const std::wstring& path) {
     RECT rc;
@@ -7789,6 +7790,13 @@ static const wchar_t* kUpdateJsonList[] = {
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
 };
+// 版本小文件：一行版本号（或 off = 暂时不发版）。检查更新先问它，
+// 版本没变就不用去拉三份清单，点下去几乎立刻有结果。
+static const wchar_t* kLatestList[] = {
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/latest.txt",
+    L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/latest.txt",
+    L"https://raw.githubusercontent.com/1lbh1/python-editor/main/latest.txt",
+};
 static const wchar_t* kUpdatePage = L"https://github.com/1lbh1/python-editor";
 
 static std::wstring InstDirPath() {
@@ -8011,6 +8019,33 @@ static DWORD WINAPI UpdateCheckProc(LPVOID) {
     // 只信第一个源的话会“怎么点都说不更新”。只要某个源比本机新，就不再往下问。
     std::string best, bestVer;
     const std::string cur = NarrowAscii(APP_VERSION);
+
+    // 第一步：只取一行版本号的小文件。跟本机一样（或写着 off）就直接收工，
+    // 三份清单一个都不用拉——这就是"检查更新变快"的地方。
+    {
+        std::string quick;
+        for (int i = 0; i < 3; i++) {
+            std::wstring txt = HttpGetTextTo(BustCache(kLatestList[i]), L"pyedit_latest.txt");
+            if (txt.empty()) continue;
+            std::string q = NarrowAscii(txt);
+            while (!q.empty() && (q.back() == '\r' || q.back() == '\n' || q.back() == ' ')) q.pop_back();
+            size_t b = q.find_first_not_of(" \t\r\n");
+            if (b == std::string::npos) continue;
+            q = q.substr(b);
+            if (q.size() > 16) q = q.substr(0, 16);
+            quick = q;
+            break;
+        }
+        if (!quick.empty()) {
+            std::string fake = "{\"ver\":\"" + quick + "\"}";
+            if (quick == "off" || VerCmpNum(quick, cur) <= 0) {
+                std::string* q = new std::string(fake);
+                if (!PostMessageW(g_hMain, WM_UPD_FOUND, 0, (LPARAM)q)) delete q;
+                return 0;
+            }
+        }
+    }
+
     for (int i = 0; i < 5; i++) {
         std::wstring txt = HttpGetTextTo(BustCache(kUpdateJsonList[i]), L"pyedit_upd.json");
         if (txt.empty()) continue;
@@ -8032,6 +8067,19 @@ static DWORD WINAPI UpdateCheckProc(LPVOID) {
     return 0;
 }
 
+// 离线模式：prefs 里有 offline=on 就完全不联网查更新
+static bool OfflineModeOn() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return false;
+    return raw.find("offline=on") != std::string::npos;
+}
+// 更新后保持当前状态（缺省开）
+static bool KeepStateOn() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return true;
+    return raw.find("keepstate=off") == std::string::npos;
+}
+
 // 主线程：安装包已经躺在磁盘上了，存会话、交安装程序、退出
 static void ApplyDownloadedSetup(const std::wstring& file, bool ok) {
     g_updBusy = false;
@@ -8047,7 +8095,8 @@ static void ApplyDownloadedSetup(const std::wstring& file, bool ok) {
         return;
     }
 
-    SaveSession(true);
+    // 「更新后保持状态」开着才存会话；关掉就是装完干净的空白窗口
+    if (KeepStateOn()) SaveSession(true);
     std::wstring params = L"/silent-install \"" + InstDirPath() + L"\"";
     SHELLEXECUTEINFOW sei;
     ZeroMemory(&sei, sizeof(sei));
@@ -8071,6 +8120,13 @@ static void ApplyDownloadedSetup(const std::wstring& file, bool ok) {
 }
 
 static void StartUpdateCheck(bool interactive) {
+    if (OfflineModeOn()) {
+        if (interactive)
+            MessageBoxW(g_hMain, L"现在是离线模式，不会联网检查更新。\n\n要更新的话，"
+                                 L"到设置里把「离线模式」关掉再来一次。",
+                        L"检查更新", MB_ICONINFORMATION);
+        return;
+    }
     if (g_updBusy) {
         if (interactive)
             MessageBoxW(g_hMain, L"正在检查或下载，稍等一下。", L"检查更新", MB_ICONINFORMATION);
@@ -8324,7 +8380,17 @@ static void PaintAnnouncement(HDC dc, const RECT& rc, int W) {
         -1, &note, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     RECT xr; AnnCloseRect(xr, W);
-    HPEN xp = CreatePen(PS_SOLID, S(2), C_DIM);
+    if (g_annHotClose) {
+        // 悬停：底色变红，✕ 变纯白，跟关闭按钮该有的样子对上
+        HBRUSH hb = CreateSolidBrush(RGB(232, 64, 64));
+        HGDIOBJ ob2 = SelectObject(dc, hb);
+        HGDIOBJ op2 = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, xr.left + S(2), xr.top + S(2), xr.right - S(2), xr.bottom - S(2));
+        SelectObject(dc, op2);
+        SelectObject(dc, ob2);
+        DeleteObject(hb);
+    }
+    HPEN xp = CreatePen(PS_SOLID, S(2), g_annHotClose ? RGB(255, 255, 255) : C_DIM);
     HGDIOBJ ox = SelectObject(dc, xp);
     MoveToEx(dc, xr.left + S(8), xr.top + S(8), NULL);
     LineTo(dc, xr.right - S(8), xr.bottom - S(8));
@@ -8391,10 +8457,32 @@ static LRESULT CALLBACK AnnounceWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         EndPaint(hWnd, &ps);
         return 0;
     }
-    case WM_LBUTTONUP: {
+    case WM_MOUSEACTIVATE:
+        return MA_ACTIVATE;      // 第一次点就激活，不要让第一下被吞掉
+    case WM_MOUSEMOVE: {
+        POINT pt = {(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
+        RECT cr; GetClientRect(hWnd, &cr); RECT xr; AnnCloseRect(xr, cr.right);
+        bool hot = (PtInRect(&xr, pt) != FALSE);
+        if (hot != g_annHotClose) {
+            g_annHotClose = hot;
+            InvalidateRect(hWnd, &xr, FALSE);
+        }
+        TRACKMOUSEEVENT tme;
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hWnd;
+        TrackMouseEvent(&tme);
+        // 悬停时给个小手，让人知道这能点
+        SetCursor(LoadCursorW(NULL, hot ? IDC_HAND : IDC_ARROW));
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_annHotClose) { g_annHotClose = false; InvalidateRect(hWnd, NULL, FALSE); }
+        return 0;
+    case WM_LBUTTONDOWN: {
         RECT cr; GetClientRect(hWnd, &cr); RECT xr; AnnCloseRect(xr, cr.right);
         POINT pt = {(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
-        if (PtInRect(&xr, pt)) CloseAnnouncement();
+        if (PtInRect(&xr, pt)) { CloseAnnouncement(); return 0; }
         return 0;
     }
     case WM_MOUSEWHEEL: {

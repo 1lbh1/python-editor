@@ -100,6 +100,9 @@ static void AppendLog(const std::wstring& line) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
     std::wstring dir = ExeDir();
+    // 修复程序只记存在性：它不在不影响启动，只是出事了没得修
+    bool hasRescue = (GetFileAttributesW((dir + L"\\PyEditRescue.exe").c_str()) != INVALID_FILE_ATTRIBUTES);
+    integrity::WriteRescueBit(hasRescue);
     std::wstring manifest = DataDir() + L"\\files.sha256";
 
     // 清单不存在（老版本装上来、或者刚被清过）：不拦人，记一笔就放行
@@ -155,5 +158,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     }
 
     integrity::WriteBit(bad == 0 ? 1 : 0, checked, checked);
+    integrity::WriteRescueBit(hasRescue);
     return bad == 0 ? 0 : 1;
 }

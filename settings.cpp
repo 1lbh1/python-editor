@@ -93,6 +93,8 @@ static void ApplyThemeColors() {
 #define ID_BTN_FEEDBACK 1120   // 反馈：写内容 → 打开 GitHub 反馈页（内容同时存进仓库 反馈.txt）
 #define ID_BTN_AUTOUPD  1121   // 自动检查更新：启动后 24 小时查一次，可以关
 #define ID_BTN_TIMEDUPD 1122   // 定时检查：交给 Windows 任务计划按点拉起 Updater.exe
+#define ID_BTN_OFFLINE  1125   // 离线模式：开了就完全不联网查更新
+#define ID_BTN_KEEPSTATE 1126  // 更新完保持当前状态（标签、会话原样恢复）
 #define ID_BTN_FUP      1123   // 程序（编辑器）字号 +
 #define ID_BTN_FDN      1124   // 程序（编辑器）字号 -
 #define ID_BTN_GHOST    1199   // 隐藏按钮：2×2 像素，和背景同色，几乎点不到
@@ -107,7 +109,7 @@ static void ApplyThemeColors() {
 static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_info = NULL, g_title = NULL;
 static HWND g_btnGhost = NULL;
-static HWND g_btns[21] = {0};
+static HWND g_btns[23] = {0};
 static HWND g_sec[4] = {0};        // 分组小标题：Python / 外观 / 行为 / 更新
 static HWND g_hovBtn = NULL;       // 鼠标现在停在哪颗按钮上（自己画悬停色）
 
@@ -397,6 +399,20 @@ static bool AutoUpdEnabled() {
     std::string raw;
     if (!ReadWholeFile(PrefsPath(), raw)) return true;
     return raw.find("autoupd=off") == std::string::npos;
+}
+
+// 离线模式（缺省=关）：开了之后主程序、更新器都不再联网查版本
+static bool OfflineMode() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return false;
+    return raw.find("offline=on") != std::string::npos;
+}
+
+// 更新后保持当前状态（缺省=开）：装完自动把会话/标签恢复回来
+static bool KeepStateEnabled() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return true;
+    return raw.find("keepstate=off") == std::string::npos;
 }
 
 static bool WritePrefBool(const char* key, bool on) {
@@ -751,11 +767,14 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
         UINT cid = (UINT)dis->CtlID;
         int kind = -1;
         if (cid == (UINT)ID_BTN_UPDATE || cid == (UINT)ID_BTN_FEEDBACK ||
-            cid == (UINT)ID_BTN_AUTOUPD || cid == (UINT)ID_BTN_TIMEDUPD) {
+            cid == (UINT)ID_BTN_AUTOUPD || cid == (UINT)ID_BTN_TIMEDUPD ||
+            cid == (UINT)ID_BTN_OFFLINE || cid == (UINT)ID_BTN_KEEPSTATE) {
             kind = (cid == (UINT)ID_BTN_UPDATE) ? 0 : (cid == (UINT)ID_BTN_FEEDBACK ? 1 : 2);
         }
         if (kind >= 0) {
-            bool on = (cid == (UINT)ID_BTN_AUTOUPD) ? AutoUpdEnabled() : true;
+            bool on = (cid == (UINT)ID_BTN_AUTOUPD) ? AutoUpdEnabled()
+                    : (cid == (UINT)ID_BTN_OFFLINE) ? OfflineMode()
+                    : (cid == (UINT)ID_BTN_KEEPSTATE) ? KeepStateEnabled() : true;
             COLORREF ic = pressed ? C_ACCENT : (on ? C_DIM : C_BORDER);
             if (hover) ic = C_ACCENT;
             DrawCornerIcon(dis->hDC, dis->rcItem, kind, ic);
@@ -863,6 +882,9 @@ static void DrawSecInfoDot(HDC dc, HWND sec, COLORREF col) {
 //   上面一条管主程序（编辑器），下面一条只管这个设置窗口。
 static RECT g_sldRc[2] = { {0,0,0,0}, {0,0,0,0} };
 static int  g_sldDrag = -1;
+static HWND g_sldEdit[2] = { NULL, NULL };   // 滑块右边的数字框，打字比拖准
+static bool g_sldSync = false;               // 程序改数字时别回头当成用户输入
+static RECT g_secRc[4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };  // 分组标题自绘用
 
 static void RebuildUiFonts(HWND hWnd) {
     HFONT of = g_fontUI, ot = g_fontTitle, om = g_fontMono;
@@ -871,7 +893,7 @@ static void RebuildUiFonts(HWND hWnd) {
     g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
     if (g_title) SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
     if (g_info) SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
-    for (int i = 0; i < 21; i++)
+    for (int i = 0; i < 23; i++)
         if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
     for (int i = 0; i < 4; i++)
         if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -888,15 +910,10 @@ static void DrawSlider(HDC dc, const RECT& r, const wchar_t* label, int v, int l
     RECT rt = r;
     DrawTextW(dc, label, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    wchar_t num[16];
-    swprintf_s(num, L"%d", v);
-    SetTextColor(dc, C_TEXT);
-    RECT rn = r;
-    DrawTextW(dc, num, -1, &rn, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
+    // 数字交给右边的输入框，这里只画轨道
     // 轨道
-    int lx = r.left + 96, rx = r.right - 34;
-    if (rx - lx < 40) { lx = r.left + 60; rx = r.right - 28; }
+    int lx = r.left + 96, rx = r.right - 58;
+    if (rx - lx < 40) { lx = r.left + 60; rx = r.right - 52; }
     if (rx <= lx) return;
     int cy = (r.top + r.bottom) / 2;
     int th = 4;
@@ -936,14 +953,53 @@ static void DrawSlider(HDC dc, const RECT& r, const wchar_t* label, int v, int l
     DeleteObject(kb);
 }
 
-static void SliderSetValue(int which, int v) {
+// commit=false：拖动过程中只改数值、局部重画，不重建字体也不重排窗口。
+// 以前拖一下就走整套重排，字号一大整窗跟着重画，看着就是「闪 + 背景突然变白」。
+static void SliderSetValue(int which, int v, bool commit = true);
+// 数字框：回车/失焦就把值落下去（这时候才重建字体、重排一次）
+static LRESULT CALLBACK SldEditProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR)
+{
+    int which = (int)(id - 300);
+    if (m == WM_KEYDOWN && wp == VK_RETURN) {
+        wchar_t b[8] = L"";
+        GetWindowTextW(h, b, 8);
+        int v = _wtoi(b);
+        if (v > 0) SliderSetValue(which, v, true);
+        SetFocus(g_main);
+        return 0;
+    }
+    if (m == WM_KEYDOWN && wp == VK_ESCAPE) {
+        wchar_t b[8]; swprintf_s(b, L"%d", which == 0 ? g_fontPt : g_uiPt);
+        g_sldSync = true; SetWindowTextW(h, b); g_sldSync = false;
+        SetFocus(g_main);
+        return 0;
+    }
+    if (m == WM_KILLFOCUS) {
+        wchar_t b[8] = L"";
+        GetWindowTextW(h, b, 8);
+        int v = _wtoi(b);
+        if (v > 0) SliderSetValue(which, v, true);
+        else { wchar_t t[8]; swprintf_s(t, L"%d", which == 0 ? g_fontPt : g_uiPt);
+               g_sldSync = true; SetWindowTextW(h, t); g_sldSync = false; }
+        return 0;
+    }
+    return DefSubclassProc(h, m, wp, lp);
+}
+
+static void SliderSetValue(int which, int v, bool commit) {
     if (which == 0) {
         if (v < 6) v = 6;
         if (v > 72) v = 72;
         if (v == g_fontPt) return;
         g_fontPt = v;
         SavePrefs();
+        if (!commit) {
+            InvalidateRect(g_main, &g_sldRc[0], FALSE);
+            if (g_sldEdit[0]) { g_sldSync = true; wchar_t b[8]; swprintf_s(b, L"%d", g_fontPt); SetWindowTextW(g_sldEdit[0], b); g_sldSync = false; }
+            return;
+        }
         RefreshInfo();
+        if (g_sldEdit[0]) { g_sldSync = true; wchar_t b[8]; swprintf_s(b, L"%d", g_fontPt); SetWindowTextW(g_sldEdit[0], b); g_sldSync = false; }
     } else {
         if (v < 8) v = 8;
         if (v > 40) v = 40;
@@ -952,6 +1008,11 @@ static void SliderSetValue(int which, int v) {
         char buf[16];
         sprintf_s(buf, "%d", g_uiPt);
         theme::SetPrefKey("uifont", buf);
+        if (g_sldEdit[1]) { g_sldSync = true; wchar_t b[8]; swprintf_s(b, L"%d", g_uiPt); SetWindowTextW(g_sldEdit[1], b); g_sldSync = false; }
+        if (!commit) {
+            InvalidateRect(g_main, &g_sldRc[1], FALSE);
+            return;
+        }
         RebuildUiFonts(g_main);
         RefreshInfo();
         // 行高跟字号走，得重新排一遍位置
@@ -965,11 +1026,26 @@ static void SliderSetValue(int which, int v) {
     InvalidateRect(g_main, NULL, FALSE);
 }
 
+// 拖完了才应用：重建字体 + 重排一次，拖动过程中一次都不碰
+static void SliderCommit(int which) {
+    if (which == 0) {
+        RefreshInfo();
+        InvalidateRect(g_main, &g_sldRc[0], FALSE);
+        return;
+    }
+    RebuildUiFonts(g_main);
+    RefreshInfo();
+    RECT rc;
+    GetClientRect(g_main, &rc);
+    SendMessageW(g_main, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right, rc.bottom));
+    RepaintAll();
+}
+
 static bool SliderHit(int which, POINT pt, int* outVal) {
     RECT r = g_sldRc[which];
     if (!PtInRect(&r, pt)) return false;
-    int lx = r.left + 96, rx = r.right - 34;
-    if (rx - lx < 40) { lx = r.left + 60; rx = r.right - 28; }
+    int lx = r.left + 96, rx = r.right - 58;
+    if (rx - lx < 40) { lx = r.left + 60; rx = r.right - 52; }
     int v = 0;
     if (rx > lx) {
         int kn = (pt.x - lx) * 100 / (rx - lx);
@@ -1001,6 +1077,8 @@ static void RefreshInfo() {
         s += L"\r\n⚠ 安装目录缺 Updater.exe，自动更新不可用";
     SetWindowTextW(g_info, s.c_str());
     if (g_btns[6]) SetWindowTextW(g_btns[6], g_modeRun ? L"默认打开方式：运行" : L"默认打开方式：编辑");
+    if (g_btns[21]) SetWindowTextW(g_btns[21], OfflineMode() ? L"离线模式：开" : L"离线模式：关");
+    if (g_btns[22]) SetWindowTextW(g_btns[22], KeepStateEnabled() ? L"更新后保持状态：开" : L"更新后保持状态：关");
     if (g_btns[7]) {
         int m = theme::LoadMode();
         // 当前生效的那一项前面打勾，点没点上能一眼看出来
@@ -1482,7 +1560,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                  0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
         SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
-        struct { const wchar_t* text; int id; } defs[21] = {
+        struct { const wchar_t* text; int id; } defs[23] = {
             { L"重新检测 Python", ID_BTN_DET },
             { L"安装 / 重装 Python", ID_BTN_PY },
             { L"打开程序目录", ID_BTN_APP },
@@ -1502,10 +1580,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"反馈", ID_BTN_FEEDBACK },
             { L"自动检查更新：开", ID_BTN_AUTOUPD },
             { L"定时检查：关", ID_BTN_TIMEDUPD },
+            { L"离线模式：关", ID_BTN_OFFLINE },
+            { L"更新后保持状态：开", ID_BTN_KEEPSTATE },
             { L"主程序字号 +", ID_BTN_FUP },
             { L"主程序字号 -", ID_BTN_FDN },
         };
-        for (int i = 0; i < 21; i++) {
+        for (int i = 0; i < 23; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -1521,20 +1601,36 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
         // 字号改滑块了，原来那四颗按钮不显示（留着不影响别的索引）
-        for (int i = 0; i < 21; i++) {
+        for (int i = 0; i < 23; i++) {
             if (i == 4 || i == 5 || i == 19 || i == 20) ShowWindow(g_btns[i], SW_HIDE);
         }
-        for (int i = 0; i < 21; i++)
+        for (int i = 0; i < 23; i++)
             SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
         // 分组标题是普通 STATIC，主题换了不会自己变；也挂同一个子类拿焦点/悬停刷新
         for (int i = 0; i < 4; i++)
             SetWindowSubclass(g_sec[i], (SUBCLASSPROC)BtnHoverProc, 200 + i, 0);
+        // 标题改成父窗口自绘（字不会被按钮压住，也能跟着字号变），STATIC 只当占位
+        for (int i = 0; i < 4; i++) ShowWindow(g_sec[i], SW_HIDE);
 
         // 隐藏按钮：2×2，无文字，和背景同色，命中率几乎为 0
         g_btnGhost = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                      0, 0, 2, 2, hWnd, (HMENU)(INT_PTR)ID_BTN_GHOST, g_inst, NULL);
 
+        // 滑块右边的数字框：直接打字改字号，没有上下箭头那种
+        {
+            for (int i = 0; i < 2; i++) {
+                g_sldEdit[i] = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                               ES_NUMBER | ES_CENTER | WS_BORDER,
+                                               0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)(2001 + i), g_inst, NULL);
+                SendMessageW(g_sldEdit[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+                SendMessageW(g_sldEdit[i], EM_SETLIMITTEXT, 3, 0);
+                SetWindowSubclass(g_sldEdit[i], (SUBCLASSPROC)SldEditProc, 300 + i, 0);
+            }
+        }
+
         LoadPrefs();
+        if (g_sldEdit[0]) { wchar_t b[8]; swprintf_s(b, L"%d", g_fontPt); SetWindowTextW(g_sldEdit[0], b); }
+        if (g_sldEdit[1]) { wchar_t b[8]; swprintf_s(b, L"%d", g_uiPt); SetWindowTextW(g_sldEdit[1], b); }
         g_python = FindPython();
         g_pyVer = PythonVersion(g_python);
         RefreshInfo();
@@ -1561,6 +1657,26 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         RECT rc;
         GetClientRect(hWnd, &rc);
         FillRect(dc, &rc, g_brBg);
+        // 分组标题自己画：字跟着界面字号走，左边加一条短竖线，也不会被按钮压住
+        {
+            const wchar_t* secText[4] = { L"Python 环境", L"外观", L"行为", L"更新" };
+            HGDIOBJ of = SelectObject(dc, g_fontUI);
+            for (int i = 0; i < 4; i++) {
+                RECT r = g_secRc[i];
+                if (IsRectEmpty(&r)) continue;
+                int bh = (r.bottom - r.top) * 45 / 100;
+                if (bh < 6) bh = 6;
+                RECT bar = { r.left, (r.top + r.bottom) / 2 - bh / 2, r.left + 3, (r.top + r.bottom) / 2 + bh / 2 };
+                HBRUSH bb = CreateSolidBrush(C_ACCENT);
+                FillRect(dc, &bar, bb);
+                DeleteObject(bb);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, C_DIM);
+                RECT tr = { r.left + 10, r.top, r.right, r.bottom };
+                DrawTextW(dc, secText[i], -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            SelectObject(dc, of);
+        }
         DrawSecInfoDot(dc, g_sec[3], C_DIM);
         DrawSlider(dc, g_sldRc[0], L"主程序字号", g_fontPt, 6, 72);
         DrawSlider(dc, g_sldRc[1], L"设置字号", g_uiPt, 8, 40);
@@ -1594,18 +1710,30 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_info, pad, 42 + off, fullW, infoH, TRUE);
 
         int y = 42 + off + infoH + 8;
+        int secH = g_uiPt * 2 + 6;
+        if (secH < 20) secH = 20;
         // —— Python 环境
-        MoveWindow(g_sec[0], pad, y, fullW, 16, TRUE); y += 16;
+        g_secRc[0] = { pad, y, pad + fullW, y + secH };
+        MoveWindow(g_sec[0], pad, y, fullW, secH, TRUE); y += secH;
         MoveWindow(g_btns[0], pad, y, halfW, rowH, TRUE);
         MoveWindow(g_btns[1], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
         MoveWindow(g_btns[2], pad, y, halfW, rowH, TRUE);
         MoveWindow(g_btns[3], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap + 10;
 
         // —— 外观
-        MoveWindow(g_sec[1], pad, y, fullW, 16, TRUE); y += 16;
+        g_secRc[1] = { pad, y, pad + fullW, y + secH };
+        MoveWindow(g_sec[1], pad, y, fullW, secH, TRUE); y += secH;
         g_sldRc[0] = { pad, y, pad + fullW, y + rowH };
+        {
+            int ew = 46, eh = rowH - 8; if (eh < 20) eh = 20;
+            if (g_sldEdit[0]) MoveWindow(g_sldEdit[0], pad + fullW - ew, y + (rowH - eh) / 2, ew, eh, TRUE);
+        }
         y += rowH;
         g_sldRc[1] = { pad, y, pad + fullW, y + rowH };
+        {
+            int ew = 46, eh = rowH - 8; if (eh < 20) eh = 20;
+            if (g_sldEdit[1]) MoveWindow(g_sldEdit[1], pad + fullW - ew, y + (rowH - eh) / 2, ew, eh, TRUE);
+        }
         y += rowH + gap;
         for (int i = 0; i < 4; i++)
             MoveWindow(g_btns[7 + i], pad + i * (quarterW + gap), y, quarterW, rowH, TRUE);
@@ -1614,17 +1742,21 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_btns[12], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap + 10;
 
         // —— 行为（默认打开方式属于行为，不再跟外观挤在一起）
-        MoveWindow(g_sec[2], pad, y, fullW, 16, TRUE); y += 16;
+        g_secRc[2] = { pad, y, pad + fullW, y + secH };
+        MoveWindow(g_sec[2], pad, y, fullW, secH, TRUE); y += secH;
         MoveWindow(g_btns[13], pad, y, halfW, rowH, TRUE);
         MoveWindow(g_btns[14], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
         MoveWindow(g_btns[6], pad, y, fullW, rowH, TRUE); y += rowH + gap + 10;
 
         // —— 更新
-        MoveWindow(g_sec[3], pad, y, fullW, 16, TRUE); y += 16;
+        g_secRc[3] = { pad, y, pad + fullW, y + secH };
+        MoveWindow(g_sec[3], pad, y, fullW, secH, TRUE); y += secH;
         MoveWindow(g_btns[15], pad, y, halfW, rowH, TRUE);
         MoveWindow(g_btns[16], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
         MoveWindow(g_btns[17], pad, y, halfW, rowH, TRUE);
         MoveWindow(g_btns[18], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[21], pad, y, halfW, rowH, TRUE);
+        MoveWindow(g_btns[22], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
 
         if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
         // 内容比客户区高（多半是界面字号调大了）：把窗口自己撑高，别让按钮掉出去
@@ -1669,6 +1801,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         FillRect(dc, &rc, g_brBg);
         return 1;
     }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_PANEL);
+        static HBRUSH eb = NULL;
+        if (!eb) eb = CreateSolidBrush(C_PANEL);
+        return (LRESULT)eb;
+    }
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wParam;
         SetBkMode(dc, TRANSPARENT);
@@ -1689,20 +1829,25 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (SliderHit(i, pt, &v)) {
                 g_sldDrag = i;
                 SetCapture(hWnd);
-                SliderSetValue(i, v);
+                SliderSetValue(i, v, false);
                 return 0;
             }
         }
         break;
     }
     case WM_LBUTTONUP:
-        if (g_sldDrag >= 0) { g_sldDrag = -1; ReleaseCapture(); }
+        if (g_sldDrag >= 0) {
+            int which = g_sldDrag;
+            g_sldDrag = -1;
+            ReleaseCapture();
+            SliderCommit(which);
+        }
         return 0;
     case WM_MOUSEMOVE: {
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
         if (g_sldDrag >= 0) {
             int v = 0;
-            if (SliderHit(g_sldDrag, pt, &v)) SliderSetValue(g_sldDrag, v);
+            if (SliderHit(g_sldDrag, pt, &v)) SliderSetValue(g_sldDrag, v, false);
             return 0;
         }
         bool in = PtInRect(&g_circleRc, pt) && !IsRectEmpty(&g_circleRc);
@@ -1783,6 +1928,30 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
         }
+        case ID_BTN_OFFLINE: {
+            bool on = OfflineMode();
+            // 切的时候给个明确回话，不然点了跟没点一样
+            SetWindowTextW(g_btns[21], L"正在切换离线模式…");
+            UpdateWindow(g_btns[21]);
+            if (WritePrefBool("offline", !on)) {
+                if (!on) {
+                    // 进离线：把定时任务的痕迹也停了，别半夜还去联网
+                    MessageBoxW(hWnd, L"正在切换离线模式中，请稍后。\n\n切换完成后程序不再联网检查更新，"
+                                      L"定时检查和启动时的自动检查都会停掉。",
+                                L"离线模式", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hWnd, L"已退出离线模式，之后会照常检查更新。", L"离线模式", MB_OK | MB_ICONINFORMATION);
+                }
+                RefreshInfo();
+                RepaintAll();
+            }
+            break;
+        }
+        case ID_BTN_KEEPSTATE: {
+            bool on = KeepStateEnabled();
+            if (WritePrefBool("keepstate", !on)) { RefreshInfo(); RepaintAll(); }
+            break;
+        }
         case ID_BTN_APP: OpenPath(AppDirPath()); break;
         case ID_BTN_LOG: {
             SHCreateDirectoryExW(NULL, LogDirPath().c_str(), NULL);
@@ -1823,7 +1992,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
             SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
             SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
-            for (int i = 0; i < 21; i++)
+            for (int i = 0; i < 23; i++)
                 if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             for (int i = 0; i < 4; i++)
                 if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);

@@ -1,9 +1,9 @@
-// integrity.h —— 文件完整性校验的「一个比特」
-// 约定：校验不是主程序自己做的，交给 PyEditCheck.exe；它跑完只在共享内存里写 1 个字节：
-//   1 = 全部文件对得上，可以启动
-//   0 = 有文件不对（或者还没跑）
-// 主程序启动只读这一个字节，读不到（程序被人为拿掉）就当 0 处理。
-// 这样启动阶段不用自己算哈希，速度最快；校验逻辑坏了也只影响那一个程序。
+// integrity.h —— 文件完整性校验的「两个比特」
+// 约定：校验不是主程序自己做的，交给 PyEditCheck.exe；它跑完只在共享内存头一个字节里写两位：
+//   bit0 (0x01) = 核心文件全部对得上，可以启动
+//   bit1 (0x02) = 修复程序 PyEditRescue.exe 在不在（它自己不进哈希清单，只记存在性）
+// 日志、缓存、配置这些会自己变的文件不进清单；卸载程序必须进清单（它丢了就没法卸干净）。
+// 主程序启动只读这一个字节，读不到（Check 没跑/被杀）就当 0 处理。
 #pragma once
 #ifndef PYEDIT_INTEGRITY_H
 #define PYEDIT_INTEGRITY_H
@@ -35,7 +35,18 @@ inline int ReadBit() {
     if (!h) return -1;
     int v = -1;
     void* p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 16);
-    if (p) { v = (*(char*)p == 1) ? 1 : 0; UnmapViewOfFile(p); }
+    if (p) { v = ((*(unsigned char*)p & 0x01) != 0) ? 1 : 0; UnmapViewOfFile(p); }
+    CloseHandle(h);
+    return v;
+}
+
+// bit1：修复程序在不在。读不到也当 0（没修复能力，但照样能启动）
+inline int ReadRescueBit() {
+    HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, kMapName);
+    if (!h) return -1;
+    int v = 0;
+    void* p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 16);
+    if (p) { v = ((*(unsigned char*)p & 0x02) != 0) ? 1 : 0; UnmapViewOfFile(p); }
     CloseHandle(h);
     return v;
 }
@@ -46,10 +57,24 @@ inline void WriteBit(char v, int totalFiles = 0, int checked = 0) {
     if (!h) return;
     void* p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 16);
     if (p) {
-        char* b = (char*)p;
-        *b = v;
+        unsigned char* b = (unsigned char*)p;
+        // 只动 bit0，bit1 由 WriteRescueBit 单独维护
+        if (v) *b |= 0x01; else *b &= (unsigned char)~0x01;
         *(short*)(b + 2) = (short)totalFiles;
         *(short*)(b + 4) = (short)checked;
+        UnmapViewOfFile(p);
+    }
+    CloseHandle(h);
+}
+
+// Check 用：写 bit1（修复程序存在 = 1）
+inline void WriteRescueBit(bool exists) {
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 16, kMapName);
+    if (!h) return;
+    void* p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 16);
+    if (p) {
+        unsigned char* b = (unsigned char*)p;
+        if (exists) *b |= 0x02; else *b &= (unsigned char)~0x02;
         UnmapViewOfFile(p);
     }
     CloseHandle(h);

@@ -1188,7 +1188,9 @@ static std::string Sha256OfFile(const std::wstring& path, bool& okOut) {
 static void WriteIntegrityManifest(const std::wstring& dir) {
     static const wchar_t* kFiles[] = {
         L"PyEditor.exe", L"PyEditLaunch.exe", L"PySettings.exe", L"PyLibMgr.exe",
-        L"PyEditShell.exe", L"PyEditRescue.exe", L"PyEditCheck.exe", L"Updater.exe",
+        // 修复程序自己不进清单：它本来就是「文件烂了才用」的那颗救星，
+        // 而且它由云端单独下发，版本可能比本体新，用它的存在性单算一个比特
+        L"PyEditShell.exe", L"PyEditCheck.exe", L"Updater.exe",
         L"Uninstall.exe", L"pyedit_core.dll",
     };
     std::string out;
@@ -1233,6 +1235,27 @@ static void WriteIntegrityManifest(const std::wstring& dir) {
         DWORD w = 0;
         WriteFile(g, u8.data(), (DWORD)u8.size(), &w, NULL);
         CloseHandle(g);
+    }
+
+    // 装完立刻把校验程序拉起来跑一次：它把两个比特写好，主程序下次启动就是秒开，
+    // 不用再等「检查一次吗」那个弹窗。跑不起来也不影响安装，下次启动主程序会自己补。
+    {
+        std::wstring chk = dir + L"\\PyEditCheck.exe";
+        if (GetFileAttributesW(chk.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            STARTUPINFOW si2;
+            ZeroMemory(&si2, sizeof(si2));
+            si2.cb = sizeof(si2);
+            si2.dwFlags = STARTF_USESHOWWINDOW;
+            si2.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi2;
+            ZeroMemory(&pi2, sizeof(pi2));
+            std::wstring c2 = L"\"" + chk + L"\"";
+            if (CreateProcessW(NULL, &c2[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, dir.c_str(), &si2, &pi2)) {
+                WaitForSingleObject(pi2.hProcess, 6000);
+                CloseHandle(pi2.hThread);
+                CloseHandle(pi2.hProcess);
+            }
+        }
     }
 }
 

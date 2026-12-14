@@ -244,7 +244,11 @@ static void ApplyThemeColors() {
 #define V_S1(x) #x
 #define V_S(x) V_S1(x)          // 两级：先把 VER_MAJOR 展开成 1，再字符串化
 #define V_W(x) L"" V_S(x)
+#if VER_REV > 0
+#define APP_VERSION       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH) L"" "." V_W(VER_REV)
+#else
 #define APP_VERSION       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#endif
 #define APP_VERSION_FULL  APP_VERSION
 #if VER_MAJOR == 0
 #define APP_VERSION_LABEL APP_VERSION L"" " 测试版"
@@ -254,7 +258,11 @@ static void ApplyThemeColors() {
 #define APP_VERSION_TAG   L""
 #endif
 
+#if VER_REV > 0
+#define APP_VER_ASCII V_S(VER_MAJOR) "." V_S(VER_MINOR) "." V_S(VER_PATCH) "." V_S(VER_REV)
+#else
 #define APP_VER_ASCII V_S(VER_MAJOR) "." V_S(VER_MINOR) "." V_S(VER_PATCH)
+#endif
 #define APP_VER       APP_VERSION
 #define APP_VER_FULL  APP_VERSION
 #define APP_VER_TEXT  APP_VERSION_LABEL

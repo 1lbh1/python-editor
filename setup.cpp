@@ -48,7 +48,11 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 #include "verfile.h"
 #define V_S(x) #x
 #define V_W(x) L"" V_S(x)
+#if VER_REV > 0
+#define SETUP_VER       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH) L"" "." V_W(VER_REV)
+#else
 #define SETUP_VER       V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#endif
 #if VER_MAJOR == 0
 #define SETUP_VER_TEXT  SETUP_VER L"" " 测试版"
 #else

@@ -17,7 +17,11 @@
 #ifndef APP_VER_TEXT
 #define STR2(x) #x
 #define STR1(x) STR2(x)
+#if VER_REV > 0
+#define APP_VER_TEXT STR1(VER_MAJOR) "." STR1(VER_MINOR) "." STR1(VER_PATCH) "." STR1(VER_REV)
+#else
 #define APP_VER_TEXT STR1(VER_MAJOR) "." STR1(VER_MINOR) "." STR1(VER_PATCH)
+#endif
 #endif
 
 static std::wstring ExeDir() {

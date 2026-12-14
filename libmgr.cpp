@@ -20,7 +20,11 @@
 #include "version.h"
 #define V_S(x) #x
 #define V_W(x) L"" V_S(x)
+#if VER_REV > 0
+#define APP_VER  V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH) L"" "." V_W(VER_REV)
+#else
 #define APP_VER  V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#endif
 #if VER_MAJOR == 0
 #define APP_VER_TEXT APP_VER L"" " 测试版"
 #else

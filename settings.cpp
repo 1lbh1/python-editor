@@ -18,7 +18,11 @@
 #include "version.h"
 #define V_S(x) #x
 #define V_W(x) L"" V_S(x)
+#if VER_REV > 0
+#define APP_VER  V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH) L"" "." V_W(VER_REV)
+#else
 #define APP_VER  V_W(VER_MAJOR) L"" "." V_W(VER_MINOR) L"" "." V_W(VER_PATCH)
+#endif
 #if VER_MAJOR == 0
 #define APP_VER_TEXT APP_VER L"" " 测试版"
 #else
@@ -853,11 +857,136 @@ static void DrawSecInfoDot(HDC dc, HWND sec, COLORREF col) {
     (void)mem;
 }
 
+
+// ---------------- 字号滑块 ----------------
+// 字号用 +/− 一颗颗点太累，改成两条能拖的滑块：
+//   上面一条管主程序（编辑器），下面一条只管这个设置窗口。
+static RECT g_sldRc[2] = { {0,0,0,0}, {0,0,0,0} };
+static int  g_sldDrag = -1;
+
+static void RebuildUiFonts(HWND hWnd) {
+    HFONT of = g_fontUI, ot = g_fontTitle, om = g_fontMono;
+    g_fontUI = MakeFont(g_uiPt, FW_NORMAL, L"Microsoft YaHei UI");
+    g_fontTitle = MakeFont(g_uiPt + 5, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
+    if (g_title) SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
+    if (g_info) SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+    for (int i = 0; i < 21; i++)
+        if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    for (int i = 0; i < 4; i++)
+        if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    if (of) DeleteObject(of);
+    if (ot) DeleteObject(ot);
+    if (om) DeleteObject(om);
+    (void)hWnd;
+}
+
+static void DrawSlider(HDC dc, const RECT& r, const wchar_t* label, int v, int lo, int hi) {
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, g_fontUI);
+    SetTextColor(dc, C_DIM);
+    RECT rt = r;
+    DrawTextW(dc, label, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    wchar_t num[16];
+    swprintf_s(num, L"%d", v);
+    SetTextColor(dc, C_TEXT);
+    RECT rn = r;
+    DrawTextW(dc, num, -1, &rn, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    // 轨道
+    int lx = r.left + 96, rx = r.right - 34;
+    if (rx - lx < 40) { lx = r.left + 60; rx = r.right - 28; }
+    if (rx <= lx) return;
+    int cy = (r.top + r.bottom) / 2;
+    int th = 4;
+    HBRUSH tb = CreateSolidBrush(C_BORDER);
+    RECT track = { lx, cy - th / 2, rx, cy + th / 2 };
+    HRGN tr = CreateRoundRectRgn(track.left, track.top, track.right + 1, track.bottom + 1, th, th);
+    SelectClipRgn(dc, tr);
+    FillRect(dc, &track, tb);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(tr);
+
+    int kn = (v - lo) * 100 / (hi - lo);
+    if (kn < 0) kn = 0;
+    if (kn > 100) kn = 100;
+    int kx = lx + (rx - lx) * kn / 100;
+
+    // 已填充的一段
+    HBRUSH ab = CreateSolidBrush(C_ACCENT);
+    RECT fill = { lx, cy - th / 2, kx, cy + th / 2 };
+    if (fill.right > fill.left) {
+        HRGN fr = CreateRoundRectRgn(fill.left, fill.top, fill.right + 1, fill.bottom + 1, th, th);
+        SelectClipRgn(dc, fr);
+        FillRect(dc, &fill, ab);
+        SelectClipRgn(dc, NULL);
+        DeleteObject(fr);
+    }
+    DeleteObject(ab);
+    DeleteObject(tb);
+
+    // 圆钮
+    HBRUSH kb = CreateSolidBrush(C_ACCENT);
+    HGDIOBJ ob = SelectObject(dc, kb);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, kx - 7, cy - 7, kx + 7, cy + 7);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(kb);
+}
+
+static void SliderSetValue(int which, int v) {
+    if (which == 0) {
+        if (v < 6) v = 6;
+        if (v > 72) v = 72;
+        if (v == g_fontPt) return;
+        g_fontPt = v;
+        SavePrefs();
+        RefreshInfo();
+    } else {
+        if (v < 8) v = 8;
+        if (v > 40) v = 40;
+        if (v == g_uiPt) return;
+        g_uiPt = v;
+        char buf[16];
+        sprintf_s(buf, "%d", g_uiPt);
+        theme::SetPrefKey("uifont", buf);
+        RebuildUiFonts(g_main);
+        RefreshInfo();
+        // 行高跟字号走，得重新排一遍位置
+        {
+            RECT rc;
+            GetClientRect(g_main, &rc);
+            SendMessageW(g_main, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right, rc.bottom));
+        }
+        RepaintAll();
+    }
+    InvalidateRect(g_main, NULL, FALSE);
+}
+
+static bool SliderHit(int which, POINT pt, int* outVal) {
+    RECT r = g_sldRc[which];
+    if (!PtInRect(&r, pt)) return false;
+    int lx = r.left + 96, rx = r.right - 34;
+    if (rx - lx < 40) { lx = r.left + 60; rx = r.right - 28; }
+    int v = 0;
+    if (rx > lx) {
+        int kn = (pt.x - lx) * 100 / (rx - lx);
+        if (kn < 0) kn = 0;
+        if (kn > 100) kn = 100;
+        int lo = (which == 0) ? 6 : 8, hi = (which == 0) ? 72 : 40;
+        v = lo + (hi - lo) * kn / 100;
+    }
+    if (outVal) *outVal = v;
+    return true;
+}
+
 static void RefreshInfo() {
     if (!g_info) return;
     std::wstring s;
     s += L"版本 " + std::wstring(APP_VER_TEXT);
-    s += L"    程序字号 " + std::to_wstring(g_fontPt) + L"pt / 设置字号 " + std::to_wstring(g_uiPt) + L"pt";
+    s += L"    主程序字号 " + std::to_wstring(g_fontPt) + L"pt / 设置字号 " + std::to_wstring(g_uiPt) + L"pt";
     s += L"\r\n";
     if (g_python.empty()) {
         s += L"Python 未检测到 —— 点「安装 / 重装 Python」装一个";
@@ -1151,7 +1280,11 @@ static void DoSend(HWND h, const std::string& u8) {
     job->text = u8;
     SYSTEMTIME st; GetLocalTime(&st);
     char ver[32];
+#if VER_REV > 0
+    sprintf_s(ver, "%d.%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH, VER_REV);
+#else
     sprintf_s(ver, "%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH);
+#endif
     job->ver = ver;
     char osv[128] = "";
     HKEY k;
@@ -1369,8 +1502,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"反馈", ID_BTN_FEEDBACK },
             { L"自动检查更新：开", ID_BTN_AUTOUPD },
             { L"定时检查：关", ID_BTN_TIMEDUPD },
-            { L"程序字号 +", ID_BTN_FUP },
-            { L"程序字号 -", ID_BTN_FDN },
+            { L"主程序字号 +", ID_BTN_FUP },
+            { L"主程序字号 -", ID_BTN_FDN },
         };
         for (int i = 0; i < 21; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -1386,6 +1519,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                            0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)(1200 + i), g_inst, NULL);
                 SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             }
+        }
+        // 字号改滑块了，原来那四颗按钮不显示（留着不影响别的索引）
+        for (int i = 0; i < 21; i++) {
+            if (i == 4 || i == 5 || i == 19 || i == 20) ShowWindow(g_btns[i], SW_HIDE);
         }
         for (int i = 0; i < 21; i++)
             SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
@@ -1425,6 +1562,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hWnd, &rc);
         FillRect(dc, &rc, g_brBg);
         DrawSecInfoDot(dc, g_sec[3], C_DIM);
+        DrawSlider(dc, g_sldRc[0], L"主程序字号", g_fontPt, 6, 72);
+        DrawSlider(dc, g_sldRc[1], L"设置字号", g_uiPt, 8, 40);
         EndPaint(hWnd, &ps);
         return 0;
     }
@@ -1464,10 +1603,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         // —— 外观
         MoveWindow(g_sec[1], pad, y, fullW, 16, TRUE); y += 16;
-        MoveWindow(g_btns[4], pad, y, quarterW, rowH, TRUE);
-        MoveWindow(g_btns[5], pad + (quarterW + gap), y, quarterW, rowH, TRUE);
-        MoveWindow(g_btns[19], pad + (quarterW + gap) * 2, y, quarterW, rowH, TRUE);
-        MoveWindow(g_btns[20], pad + (quarterW + gap) * 3, y, quarterW, rowH, TRUE);
+        g_sldRc[0] = { pad, y, pad + fullW, y + rowH };
+        y += rowH;
+        g_sldRc[1] = { pad, y, pad + fullW, y + rowH };
         y += rowH + gap;
         for (int i = 0; i < 4; i++)
             MoveWindow(g_btns[7 + i], pad + i * (quarterW + gap), y, quarterW, rowH, TRUE);
@@ -1544,8 +1682,29 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return (LRESULT)g_brBg;
     }
+    case WM_LBUTTONDOWN: {
+        POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+        for (int i = 0; i < 2; i++) {
+            int v = 0;
+            if (SliderHit(i, pt, &v)) {
+                g_sldDrag = i;
+                SetCapture(hWnd);
+                SliderSetValue(i, v);
+                return 0;
+            }
+        }
+        break;
+    }
+    case WM_LBUTTONUP:
+        if (g_sldDrag >= 0) { g_sldDrag = -1; ReleaseCapture(); }
+        return 0;
     case WM_MOUSEMOVE: {
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+        if (g_sldDrag >= 0) {
+            int v = 0;
+            if (SliderHit(g_sldDrag, pt, &v)) SliderSetValue(g_sldDrag, v);
+            return 0;
+        }
         bool in = PtInRect(&g_circleRc, pt) && !IsRectEmpty(&g_circleRc);
         static bool shown = false;
         if (in != shown) {

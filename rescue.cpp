@@ -26,10 +26,18 @@
 
 #define S2(x) #x
 #define S1(x) S2(x)
+#if VER_REV > 0
+#define SELF_VER S1(VER_MAJOR) "." S1(VER_MINOR) "." S1(VER_PATCH) "." S1(VER_REV)
+#else
 #define SELF_VER S1(VER_MAJOR) "." S1(VER_MINOR) "." S1(VER_PATCH)
+#endif
 static std::wstring SelfVerW() {
     char b[32];
+#if VER_REV > 0
+    sprintf_s(b, "%d.%d.%d.%d", (int)VER_MAJOR, (int)VER_MINOR, (int)VER_PATCH, (int)VER_REV);
+#else
     sprintf_s(b, "%d.%d.%d", (int)VER_MAJOR, (int)VER_MINOR, (int)VER_PATCH);
+#endif
     return std::wstring(b, b + strlen(b));
 }
 

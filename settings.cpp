@@ -89,6 +89,8 @@ static void ApplyThemeColors() {
 #define ID_BTN_FEEDBACK 1120   // 反馈：写内容 → 打开 GitHub 反馈页（内容同时存进仓库 反馈.txt）
 #define ID_BTN_AUTOUPD  1121   // 自动检查更新：启动后 24 小时查一次，可以关
 #define ID_BTN_TIMEDUPD 1122   // 定时检查：交给 Windows 任务计划按点拉起 Updater.exe
+#define ID_BTN_FUP      1123   // 程序（编辑器）字号 +
+#define ID_BTN_FDN      1124   // 程序（编辑器）字号 -
 #define ID_BTN_GHOST    1199   // 隐藏按钮：2×2 像素，和背景同色，几乎点不到
 #define ID_FB_SEND      1201   // 反馈窗口：发送
 #define ID_FB_CANCEL    1202   // 反馈窗口：取消
@@ -101,7 +103,7 @@ static void ApplyThemeColors() {
 static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_info = NULL, g_title = NULL;
 static HWND g_btnGhost = NULL;
-static HWND g_btns[19] = {0};
+static HWND g_btns[21] = {0};
 static HWND g_sec[4] = {0};        // 分组小标题：Python / 外观 / 行为 / 更新
 static HWND g_hovBtn = NULL;       // 鼠标现在停在哪颗按钮上（自己画悬停色）
 
@@ -358,9 +360,20 @@ static int RunHiddenWait(const std::wstring& cmdline) {
     return (int)code;
 }
 
+static volatile LONG g_timedOn = -1;    // -1 还不知道，0 关，1 开（查询要跑 schtasks，很慢，不能卡在界面线程）
+static volatile LONG g_timerBusy = 0;
+#define WM_APP_TIMERDONE (WM_APP + 71)
+
 static bool TimedUpdEnabled() {
     std::wstring q = L"schtasks /query /tn " + std::wstring(kTimerTask);
     return RunHiddenWait(q) == 0;
+}
+
+static DWORD WINAPI TimerQueryProc(LPVOID p) {
+    LONG v = TimedUpdEnabled() ? 1 : 0;
+    InterlockedExchange(&g_timedOn, v);
+    PostMessageW((HWND)p, WM_APP_TIMERDONE, 2, 0);   // 2 = 只是刷新文案
+    return 0;
 }
 
 static bool TimedUpdSet(bool on) {
@@ -759,18 +772,98 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
     }
 }
 
+
+// ---------------- 「更新」标题旁的 ⓘ ----------------
+// 定时检查这名字看不出是干嘛的，旁边放一个圆圈感叹号，鼠标移上去才说明，移开就没。
+static HWND g_tipWnd = NULL;
+static TOOLINFOW g_ti;
+static bool g_tiAdded = false;
+static RECT g_circleRc = {0, 0, 0, 0};
+
+static const wchar_t* kTipText =
+    L"定时检查：让 Windows 任务计划每 6 小时拉起一次更新器，"
+    L"替你查有没有新版本。\n关掉也没关系——程序每次启动还会自己查一次。";
+
+static void EnsureTip(HWND owner) {
+    if (!g_tipWnd) {
+        g_tipWnd = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+                                   WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                   owner, NULL, g_inst, NULL);
+        if (!g_tipWnd) return;
+        ZeroMemory(&g_ti, sizeof(g_ti));
+        g_ti.cbSize = sizeof(g_ti);
+        g_ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+        g_ti.hwnd = owner;
+        g_ti.uId = 1;
+        g_ti.lpszText = (LPWSTR)kTipText;
+        SendMessageW(g_tipWnd, TTM_ADDTOOLW, 0, (LPARAM)&g_ti);
+        SendMessageW(g_tipWnd, TTM_SETMAXTIPWIDTH, 0, (LPARAM)300);
+        g_tiAdded = true;
+    }
+}
+
+static void TipShow(bool show) {
+    if (!g_tipWnd) { if (!show) return; }
+    if (show) {
+        EnsureTip(g_main);
+        if (!g_tipWnd) return;
+        POINT p;
+        p.x = g_circleRc.right + 6;
+        p.y = g_circleRc.bottom + 2;
+        ClientToScreen(g_main, &p);
+        SendMessageW(g_tipWnd, TTM_TRACKPOSITION, 0, MAKELPARAM(p.x, p.y));
+        SendMessageW(g_tipWnd, TTM_TRACKACTIVATE, TRUE, (LPARAM)&g_ti);
+    } else if (g_tipWnd) {
+        SendMessageW(g_tipWnd, TTM_TRACKACTIVATE, FALSE, (LPARAM)&g_ti);
+    }
+}
+
+// 在「更新」标题右边画一个 15px 的圆，里面一个感叹号
+static void DrawSecInfoDot(HDC dc, HWND sec, COLORREF col) {
+    if (!sec) return;
+    RECT r;
+    GetWindowRect(sec, &r);
+    MapWindowPoints(NULL, g_main, (POINT*)&r, 2);
+    HDC mem = NULL;
+    SIZE sz = {0, 0};
+    SelectObject(dc, g_fontUI);
+    GetTextExtentPoint32W(dc, L"更新", 2, &sz);
+    int cx = r.left + sz.cx + 12;
+    int cy = r.top + (r.bottom - r.top) / 2;
+    int rad = 7;
+    g_circleRc.left = cx - rad;
+    g_circleRc.right = cx + rad;
+    g_circleRc.top = cy - rad;
+    g_circleRc.bottom = cy + rad;
+
+    HPEN pen = CreatePen(PS_SOLID, 1, col);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, g_circleRc.left, g_circleRc.top, g_circleRc.right + 1, g_circleRc.bottom + 1);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+
+    SelectObject(dc, g_fontUI);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, col);
+    RECT tr = g_circleRc;
+    DrawTextW(dc, L"!", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    (void)mem;
+}
+
 static void RefreshInfo() {
     if (!g_info) return;
     std::wstring s;
     s += L"版本 " + std::wstring(APP_VER_TEXT);
-    s += L"    界面字号 " + std::to_wstring(g_uiPt) + L"pt";
+    s += L"    程序字号 " + std::to_wstring(g_fontPt) + L"pt / 设置字号 " + std::to_wstring(g_uiPt) + L"pt";
     s += L"\r\n";
     if (g_python.empty()) {
         s += L"Python 未检测到 —— 点「安装 / 重装 Python」装一个";
     } else {
         bool isBundled = (g_python.find(AppDirPath() + L"\\python\\") == 0);
         s += L"Python " + g_pyVer + (isBundled ? L"（内置）" : L"（系统）");
-        s += BundledPythonEnabled() ? L" · 内置开关 开" : L" · 内置开关 关";
     }
     // 只有真出问题才多写一行，正常时底部保持干净
     if (!g_verArg.empty() && g_verArg != std::wstring(APP_VER))
@@ -805,8 +898,10 @@ static void RefreshInfo() {
         SetWindowTextW(g_btns[14], AutoRunEnabled() ? L"开机自启：开" : L"开机自启：关");
     if (g_btns[17])
         SetWindowTextW(g_btns[17], AutoUpdEnabled() ? L"自动检查更新：开" : L"自动检查更新：关");
-    if (g_btns[18])
-        SetWindowTextW(g_btns[18], TimedUpdEnabled() ? L"定时检查：开" : L"定时检查：关");
+    if (g_btns[18]) {
+        LONG t = g_timedOn;
+        SetWindowTextW(g_btns[18], t == 1 ? L"定时检查：开" : (t == 0 ? L"定时检查：关" : L"定时检查：…"));
+    }
 }
 
 static DWORD WINAPI DetectProc(LPVOID) {
@@ -1221,6 +1316,8 @@ static void OpenFeedback(HWND owner) {
         c.hInstance = GetModuleHandleW(NULL);
         c.hCursor = LoadCursor(NULL, IDC_ARROW);
         c.hbrBackground = g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1);
+        // 不给图标的话标题栏是 Windows 的默认程序图标，一眼假
+        c.hIcon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
         c.lpszClassName = L"PyFbWnd";
         RegisterClassW(&c);
         g_fbClassDone = true;
@@ -1252,7 +1349,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                  0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
         SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
-        struct { const wchar_t* text; int id; } defs[19] = {
+        struct { const wchar_t* text; int id; } defs[21] = {
             { L"重新检测 Python", ID_BTN_DET },
             { L"安装 / 重装 Python", ID_BTN_PY },
             { L"打开程序目录", ID_BTN_APP },
@@ -1272,8 +1369,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"反馈", ID_BTN_FEEDBACK },
             { L"自动检查更新：开", ID_BTN_AUTOUPD },
             { L"定时检查：关", ID_BTN_TIMEDUPD },
+            { L"程序字号 +", ID_BTN_FUP },
+            { L"程序字号 -", ID_BTN_FDN },
         };
-        for (int i = 0; i < 19; i++) {
+        for (int i = 0; i < 21; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -1288,7 +1387,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             }
         }
-        for (int i = 0; i < 19; i++)
+        for (int i = 0; i < 21; i++)
             SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
         // 分组标题是普通 STATIC，主题换了不会自己变；也挂同一个子类拿焦点/悬停刷新
         for (int i = 0; i < 4; i++)
@@ -1312,6 +1411,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_themeSig = sig;
         }
         SetTimer(hWnd, 7, 1200, NULL);
+        // 定时检查的状态要跑 schtasks 才知道，放后台问，界面先显示「…」
+        {
+            HANDLE th = CreateThread(NULL, 0, TimerQueryProc, (LPVOID)hWnd, 0, NULL);
+            if (th) CloseHandle(th);
+        }
         return 0;
     }
     case WM_PAINT: {
@@ -1320,6 +1424,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         RECT rc;
         GetClientRect(hWnd, &rc);
         FillRect(dc, &rc, g_brBg);
+        DrawSecInfoDot(dc, g_sec[3], C_DIM);
         EndPaint(hWnd, &ps);
         return 0;
     }
@@ -1359,8 +1464,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         // —— 外观
         MoveWindow(g_sec[1], pad, y, fullW, 16, TRUE); y += 16;
-        MoveWindow(g_btns[4], pad, y, halfW, rowH, TRUE);
-        MoveWindow(g_btns[5], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[4], pad, y, quarterW, rowH, TRUE);
+        MoveWindow(g_btns[5], pad + (quarterW + gap), y, quarterW, rowH, TRUE);
+        MoveWindow(g_btns[19], pad + (quarterW + gap) * 2, y, quarterW, rowH, TRUE);
+        MoveWindow(g_btns[20], pad + (quarterW + gap) * 3, y, quarterW, rowH, TRUE);
+        y += rowH + gap;
         for (int i = 0; i < 4; i++)
             MoveWindow(g_btns[7 + i], pad + i * (quarterW + gap), y, quarterW, rowH, TRUE);
         y += rowH + gap;
@@ -1398,6 +1506,21 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         (void)H;
         return 0;
     }
+    case WM_APP_TIMERDONE: {
+        InterlockedExchange(&g_timerBusy, 0);
+        if (wParam == 1) {
+            MessageBoxW(hWnd, L"系统任务计划已经改好了：每 6 小时让更新器自己查一次。\n\n"
+                              L"想看或删它，到「任务计划程序」里找 PyEditorAutoCheck。",
+                        L"定时检查", MB_OK | MB_ICONINFORMATION);
+        } else if (wParam == 0) {
+            MessageBoxW(hWnd, L"系统任务计划没改成功（可能被组策略或杀软拦了）。\n\n"
+                              L"可以手动在「任务计划程序」里建一个，任务名 PyEditorAutoCheck。",
+                        L"定时检查", MB_OK | MB_ICONWARNING);
+        }
+        RefreshInfo();
+        RepaintAll();
+        return 0;
+    }
     case WM_TIMER:
         if (wParam == 7) { ReloadThemeIfChanged(); return 0; }
         break;
@@ -1420,6 +1543,33 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if ((HWND)lParam == g_sec[i]) SetTextColor(dc, C_DIM);
         }
         return (LRESULT)g_brBg;
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+        bool in = PtInRect(&g_circleRc, pt) && !IsRectEmpty(&g_circleRc);
+        static bool shown = false;
+        if (in != shown) {
+            shown = in;
+            TipShow(in);
+        }
+        TRACKMOUSEEVENT tme;
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hWnd;
+        TrackMouseEvent(&tme);
+        break;
+    }
+    case WM_MOUSELEAVE:
+        TipShow(false);
+        return 0;
+    case WM_ACTIVATE: {
+        // 切走再切回来时清掉悬停按钮，不然它会用悬停色一直亮着
+        if (g_hovBtn) {
+            HWND old = g_hovBtn;
+            g_hovBtn = NULL;
+            InvalidateRect(old, NULL, FALSE);
+        }
+        return 0;
     }
     case WM_DRAWITEM:
         DrawButton((DRAWITEMSTRUCT*)lParam);
@@ -1446,13 +1596,23 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case ID_BTN_FEEDBACK: OpenFeedback(hWnd); break;
         case ID_BTN_TIMEDUPD: {
-            bool on = TimedUpdEnabled();
-            if (!TimedUpdSet(!on)) {
-                MessageBoxW(hWnd, L"系统任务计划没改成功（可能被组策略或杀软拦了）。\n\n"
-                                  L"可以手动在「任务计划程序」里看一眼，任务名 PyEditorAutoCheck。",
-                            L"定时检查", MB_OK | MB_ICONWARNING);
+            if (InterlockedExchange(&g_timerBusy, 1)) break;   // 正在处理，别叠着点
+            SetWindowTextW(g_btns[18], L"定时检查：处理中…");
+            SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
+            {
+                struct Arg { HWND h; };
+                static HWND s_h;
+                s_h = hWnd;
+                HANDLE th = CreateThread(NULL, 0, [](LPVOID) -> DWORD {
+                    bool on = TimedUpdEnabled();
+                    bool ok = TimedUpdSet(!on);
+                    InterlockedExchange(&g_timedOn, ok ? (!on ? 1 : 0) : on);
+                    PostMessageW(s_h, WM_APP_TIMERDONE, ok ? 1 : 0, 0);
+                    return 0;
+                }, NULL, 0, NULL);
+                if (th) CloseHandle(th);
+                else { InterlockedExchange(&g_timerBusy, 0); RefreshInfo(); }
             }
-            RefreshAfterPrefChange();
             break;
         }
         case ID_BTN_AUTOUPD: {
@@ -1470,13 +1630,26 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             OpenPath(LogDirPath());
             break;
         }
-        case ID_BTN_BIG:
-        case ID_BTN_SMALL: {
-            // 只动设置窗口的字号：编辑器和下面的日志区一律不变，免得一键放太大把编辑区撑爆
-            int d = (id == ID_BTN_BIG) ? 1 : -1;
-            int nv = g_uiPt + d;
+        case ID_BTN_FUP:
+        case ID_BTN_FDN: {
+            // 主程序（编辑器）字号：改 prefs 里的 fontsize，编辑器下次刷新就跟着走
+            int d = (id == ID_BTN_FUP) ? 1 : -1;
+            int nv = g_fontPt + d;
             if (nv < 6) nv = 6;
             if (nv > 72) nv = 72;
+            if (nv == g_fontPt) break;
+            g_fontPt = nv;
+            SavePrefs();
+            RefreshInfo();
+            break;
+        }
+        case ID_BTN_BIG:
+        case ID_BTN_SMALL: {
+            // 设置窗口自己的字号：只影响这个窗口，上下限 8~40（再大按钮就装不下了）
+            int d = (id == ID_BTN_BIG) ? 1 : -1;
+            int nv = g_uiPt + d;
+            if (nv < 8) nv = 8;
+            if (nv > 40) nv = 40;
             if (nv == g_uiPt) break;
             g_uiPt = nv;
             char buf[16];
@@ -1491,7 +1664,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
             SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
             SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
-            for (int i = 0; i < 19; i++)
+            for (int i = 0; i < 21; i++)
                 if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             for (int i = 0; i < 4; i++)
                 if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);

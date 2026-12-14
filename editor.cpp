@@ -4106,6 +4106,18 @@ static LRESULT CALLBACK PyPageProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         if (!g_brEditPage) g_brEditPage = CreateSolidBrush(C_EDIT_BG);
         return (LRESULT)g_brEditPage;
     }
+    case WM_ACTIVATE:
+    case WM_NCACTIVATE: {
+        // 前台/后台来回切的时候，鼠标其实早就不在按钮上了，但悬停状态还留着，
+        // 重画就会按悬停色（浅色主题下接近白）刷一遍，看着像按钮突然变白。
+        if (g_btnHover) { g_btnHover = 0; }
+        g_tabHover = -1;
+        for (int i = 0; i < 9; i++) if (g_hBtns[i]) InvalidateRect(g_hBtns[i], NULL, TRUE);
+        if (g_hTabs) InvalidateRect(g_hTabs, NULL, TRUE);
+        InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+    }
+
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
         if (dis->CtlID >= ID_PAGE_FIRST && dis->CtlID <= ID_PAGE_LAST) {

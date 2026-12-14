@@ -8553,8 +8553,31 @@ static void ShowUpdateAnnouncement() {
 // 校验本身交给 PyEditCheck.exe，主程序只认共享内存里的一个字节：
 //   1 → 放行，直接往下加载（最快）
 //   0/没有 → 问一句要不要重新检查；检查不过就给「自动修复」这一条活路
+// 启动校验：全静默。不弹「要不要检查」，直接自己跑一遍，跑通了就进。
+// 只有真的不通过（文件确实对不上 / 检查程序根本起不来）才弹窗。
+static bool RunCheckSilent(const std::wstring& dir, const std::wstring& chk, int waitMs) {
+    HANDLE map = integrity::CreateBit();
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring cmd = L"\"" + chk + L"\"";
+    bool ok = false;
+    if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        ok = integrity::WaitBit(waitMs);
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hProcess);
+    }
+    if (map) CloseHandle(map);
+    return ok;
+}
+
 static bool StartupIntegrityGate() {
-    if (integrity::ReadBit() == 1) return true;     // 已经校验过，秒过
+    if (integrity::ReadBit() == 1) return true;     // 这次会话已经校验过，秒过
 
     std::wstring dir;
     {
@@ -8570,26 +8593,9 @@ static bool StartupIntegrityGate() {
     bool hasRescue = (GetFileAttributesW(rescue.c_str()) != INVALID_FILE_ATTRIBUTES);
 
     if (hasChk) {
-        int r = MessageBoxW(NULL,
-                            L"文件完整性检查程序还没跑过。\n\n现在检查一次吗？（几秒钟，查完就能进）",
-                            L"文件完整性", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
-        if (r == IDYES) {
-            HANDLE map = integrity::CreateBit();
-            STARTUPINFOW si;
-            ZeroMemory(&si, sizeof(si));
-            si.cb = sizeof(si);
-            PROCESS_INFORMATION pi;
-            ZeroMemory(&pi, sizeof(pi));
-            std::wstring cmd = L"\"" + chk + L"\"";
-            if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                               NULL, dir.c_str(), &si, &pi)) {
-                CloseHandle(pi.hThread);
-                bool okBit = integrity::WaitBit(9000);
-                CloseHandle(pi.hProcess);
-                if (map) CloseHandle(map);
-                if (okBit) return true;
-            } else if (map) CloseHandle(map);
-        }
+        // 静默跑，最长等 12 秒；被杀软拖慢就再给一次机会，全程不打扰用户
+        if (RunCheckSilent(dir, chk, 12000)) return true;
+        if (RunCheckSilent(dir, chk, 20000)) return true;
     }
 
     // 到这儿就是不通过：有应急程序就多给一条「自动修复」
@@ -8610,82 +8616,6 @@ static bool StartupIntegrityGate() {
     return false;
 }
 
-
-// ---------------- 启动前的完整性闸门 ----------------
-// 规矩：校验不在这里做，只看 PyEditCheck.exe 写下的那一个比特。
-//   1 → 直接过；
-//   0 / 没有 → 问一句要不要重新跑检查，跑通了就过；
-//   还是不通过 → 文件完整性未通过；目录里有应急修复程序就多一个「自动修复」。
-static bool IntegrityGate() {
-    if (integrity::ReadBit() == 1) return true;
-
-    std::wstring dir = InstDirPath();
-    std::wstring chk = dir + L"\\PyEditCheck.exe";
-    std::wstring rescue = dir + L"\\PyEditRescue.exe";
-    bool hasChk = PathFileExistsW(chk.c_str());
-    bool hasRescue = PathFileExistsW(rescue.c_str());
-
-    if (hasChk) {
-        // 先自己悄悄跑一次（十个文件算哈希，几十毫秒）：跑通了就当没事发生，
-        // 不弹窗、不打断。只有跑了还不通过、或者根本没跑起来，才轮到下面的提示。
-        HANDLE map = integrity::CreateBit();
-        STARTUPINFOW si;
-        ZeroMemory(&si, sizeof(si));
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi;
-        ZeroMemory(&pi, sizeof(pi));
-        std::wstring cmd = L"\"" + chk + L"\"";
-        if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            bool ok = integrity::WaitBit(5000);
-            WaitForSingleObject(pi.hProcess, 1500);
-            CloseHandle(pi.hProcess);
-            if (map) CloseHandle(map);
-            if (ok) return true;
-        } else if (map) CloseHandle(map);
-
-        // 检查程序没跑起来（被杀软拦了？）：这一种才问要不要再试
-        int r = MessageBoxW(NULL, L"文件完整性检查程序没能启动。\n\n再试一次吗？",
-                            L"文件完整性", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
-        if (r == IDYES) {
-            HANDLE m2 = integrity::CreateBit();
-            STARTUPINFOW si2;
-            ZeroMemory(&si2, sizeof(si2));
-            si2.cb = sizeof(si2);
-            si2.dwFlags = STARTF_USESHOWWINDOW;
-            si2.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi2;
-            ZeroMemory(&pi2, sizeof(pi2));
-            if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si2, &pi2)) {
-                CloseHandle(pi2.hThread);
-                bool ok2 = integrity::WaitBit(9000);
-                WaitForSingleObject(pi2.hProcess, 1500);
-                CloseHandle(pi2.hProcess);
-                if (m2) CloseHandle(m2);
-                if (ok2) return true;
-            } else if (m2) CloseHandle(m2);
-        }
-    }
-
-    std::wstring msg = L"文件完整性未通过，程序不能正常启动。\n\n";
-    msg += hasChk ? L"可能是程序文件被改动、被杀软隔离，或者上次更新没装完。\n\n"
-                  : L"安装目录里找不到检查程序 PyEditCheck.exe，这个副本已经不完整了。\n\n";
-    if (hasRescue) {
-        msg += L"点「是」打开应急修复：它会按你当前这一版重新下载安装包并修好；\n点「否」直接退出。";
-        int r2 = MessageBoxW(NULL, msg.c_str(), L"文件完整性未通过",
-                             MB_YESNO | MB_ICONERROR | MB_SETFOREGROUND);
-        if (r2 == IDYES) {
-            std::wstring cmd = L"\"" + rescue + L"\" --repair";
-            ShellExecuteW(NULL, L"open", rescue.c_str(), L"--repair", dir.c_str(), SW_SHOWNORMAL);
-        }
-    } else {
-        msg += L"建议重新运行一次安装包。";
-        MessageBoxW(NULL, msg.c_str(), L"文件完整性未通过", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
-    }
-    return false;
-}
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
     (void)hPrev;

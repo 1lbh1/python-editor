@@ -705,6 +705,33 @@ static void StartDownload() {
     if (t) CloseHandle(t); else { g_err = L"下载线程起不来"; SetState(ST_FAIL); }
 }
 
+// 拉起主程序前先悄悄跑一次完整性校验：它把两个比特写好后，主程序就是秒开，不弹任何窗。
+// 校验程序不在/起不来也不拦：主程序自己还有一层静默补跑的兜底。
+static void RunCheckBeforeLaunch() {
+    std::wstring dir = SelfDir();
+    std::wstring chk = dir + L"\\PyEditCheck.exe";
+    if (GetFileAttributesW(chk.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring cmd = L"\"" + chk + L"\"";
+    if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, dir.c_str(), &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static void LaunchEditor() {
+    RunCheckBeforeLaunch();
+    std::wstring exe = SelfDir() + L"\\PyEditor.exe";
+    ShellExecuteW(NULL, L"open", exe.c_str(), NULL, SelfDir().c_str(), SW_SHOWNORMAL);
+}
+
 static void LaunchInstall(const std::wstring& setup) {
     std::wstring params = L"/silent-install \"" + SelfDir() + L"\"";
     SHELLEXECUTEINFOW sei;
@@ -794,8 +821,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 MessageBoxW(h, L"更新完成，是否启动主程序并退出更新程序？",
                             L"更新完成", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
                 (void)box;
-                std::wstring exe = SelfDir() + L"\\PyEditor.exe";
-                ShellExecuteW(NULL, L"open", exe.c_str(), NULL, SelfDir().c_str(), SW_SHOWNORMAL);
+                LaunchEditor();
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
             return 0;
@@ -924,8 +950,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int hv = HitTest(pt);
         if (hv == 3) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
         if (hv == 1 && g_state == ST_INSTALLED) {
-            std::wstring exe = SelfDir() + L"\\PyEditor.exe";
-            ShellExecuteW(NULL, L"open", exe.c_str(), NULL, SelfDir().c_str(), SW_SHOWNORMAL);
+            LaunchEditor();
             PostMessageW(h, WM_CLOSE, 0, 0);
             return 0;
         }

@@ -173,12 +173,14 @@ static void RepaintAll() {
 
 static HBRUSH g_brBg = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
+static HFONT g_fontBtn = NULL;   // 按钮字：固定不超过 10pt，不跟着设置字号涨
 static HFONT g_fontFb = NULL;   // 反馈窗编辑框字体，字号封顶，不跟着设置字号一起飙
 static HFONT g_fontFbBtn = NULL; // 反馈窗按钮/提示：固定 10pt
 static std::wstring g_python;
 static std::wstring g_pyVer;
 static int g_fontPt = 11;      // 编辑器字号（只显示，不在这里改）
 static int g_uiPt = 10;        // 设置界面自己的字号，上限放到 72，只管这个窗口
+static int BtnPt() { return g_uiPt > 10 ? 10 : g_uiPt; }   // 按钮/分组标题的固定小字
 static bool g_modeRun = false;
 static volatile LONG g_busy = 0;
 static std::wstring g_cwd;
@@ -898,15 +900,17 @@ static RECT g_secRc[4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };  // 分
 
 static void RebuildUiFonts(HWND hWnd) {
     HFONT of = g_fontUI, ot = g_fontTitle, om = g_fontMono;
-    g_fontUI = MakeFont(g_uiPt, FW_NORMAL, L"Microsoft YaHei UI");
-    g_fontTitle = MakeFont(g_uiPt + 5, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    g_fontUI = MakeFont(BtnPt(), FW_NORMAL, L"Microsoft YaHei UI");
+    g_fontTitle = MakeFont(BtnPt() + 4, FW_SEMIBOLD, L"Microsoft YaHei UI");
     g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
+    if (g_fontBtn) DeleteObject(g_fontBtn);
+    g_fontBtn = MakeFont(BtnPt(), FW_NORMAL, L"Microsoft YaHei UI");
     if (g_title) SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
     if (g_info) SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
     for (int i = 0; i < 23; i++)
-        if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
     for (int i = 0; i < 4; i++)
-        if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
     for (int i = 0; i < 2; i++)
         if (g_sldEdit[i]) SendMessageW(g_sldEdit[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
     if (of) DeleteObject(of);
@@ -1943,7 +1947,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         for (int i = 0; i < 24; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
-            SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
         }
 
         // 分组小标题：16 颗按钮平铺在一起本来像一堵墙，加上标题才知道哪几颗是一类
@@ -1952,7 +1956,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             for (int i = 0; i < 4; i++) {
                 g_sec[i] = CreateWindowExW(0, L"STATIC", secText[i], WS_CHILD | WS_VISIBLE | SS_LEFT,
                                            0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)(1200 + i), g_inst, NULL);
-                SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+                SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
             }
         }
         // 字号改滑块了，原来那四颗按钮不显示（留着不影响别的索引）
@@ -2051,7 +2055,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         int pad = 18;
         // 行高跟界面字号走：字号拉到 72 的时候按钮也得跟着长，不然字全被裁掉
         int rowH = 34, gap = 10;
-        if (g_uiPt > 11) rowH = g_uiPt * 2 + 14;
+        if (BtnPt() > 11) rowH = BtnPt() * 2 + 14;
         int infoH = 64;
         if (g_uiPt > 11) infoH = (int)(g_uiPt * 1.7) * 3 + 8;
         int fullW = W - pad * 2;
@@ -2389,9 +2393,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
             SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
             for (int i = 0; i < 23; i++)
-                if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+                if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
             for (int i = 0; i < 4; i++)
-                if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+                if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
             RefreshInfo();
             RepaintAll();
             break;

@@ -56,5 +56,10 @@
     "setup": "https://aka.doubaocdn.com/s/XnTCvk2y1y",
     "sha256": "b35facc680c1fa92e1cf2e1ca16d1281c06640be7444eda0d27bc8c746906a9a",
     "size": 14825984
+  },
+  "1.7.5": {
+    "setup": "https://aka.doubaocdn.com/s/w3hE45bMeL",
+    "sha256": "30b3a500c8e7cf0a50457003aa613b76ba1c56ea15d22ea51b556353ac9c23a0",
+    "size": 14836224
   }
 }

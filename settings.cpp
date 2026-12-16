@@ -1254,7 +1254,9 @@ static int HttpReq(const wchar_t* method, const std::wstring& url, const std::st
             std::string hdr = "Accept: application/vnd.github+json\r\nContent-Type: application/json\r\n";
             if (!token.empty()) hdr += "Authorization: token " + token + "\r\n";
             std::wstring wh(hdr.begin(), hdr.end());
-            BOOL ok = HttpSendRequestW(req, wh.c_str(), (DWORD)wh.size(),
+            // wh.size() 是字符数，WinINet 要的是字节数：少给一半的话头会被截断，
+            // 请求就成了「半个头 + 正文」，GitHub 那边收进去的东西是错位的
+            BOOL ok = HttpSendRequestW(req, wh.c_str(), (DWORD)(wh.size() * sizeof(wchar_t)),
                                        body.empty() ? NULL : (LPVOID)body.data(), (DWORD)body.size());
             if (ok) {
                 DWORD sc = 0, sl2 = sizeof(sc);
@@ -1302,70 +1304,204 @@ static std::wstring JsonEscW(const std::string& s) {
     return o;
 }
 
-struct FbJob { std::string text; std::string ver; std::string os; };
-
-static DWORD WINAPI FbThread(LPVOID p) {
-    FbJob* job = (FbJob*)p;
-    std::string* res = new std::string();
-    int okFlag = 0;
-
-    std::string token = std::string(kFbTokA) + kFbTokB;
-    std::string key = std::string(kFbKeyA) + kFbKeyB;
-    if (token.empty() || key.empty()) { *res = "NOBUILD"; delete job; PostMessageW(g_hFb, WM_FB_DONE, 0, (LPARAM)res); return 0; }
-
-    // 一条反馈 = 一行 base64(加密(JSON))
-    std::string plain = "{\"ver\":\"" + job->ver + "\",\"os\":\"" + job->os + "\",\"text\":\"" + job->text + "\"}";
-    std::string line = B64Enc(MaskBytes(plain, key));
-
-    const std::wstring api = L"https://api.github.com/repos/1lbh1/python-editor/contents/%E5%8F%8D%E9%A6%88.txt";
-    std::string bodyOut;
-    int code = 0;
-    std::string sha;
-    std::string cur;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        std::wstring getUrl = api + L"?ref=feedback";
-        code = HttpReq(L"GET", getUrl, "", token, bodyOut);
-        if (code == 200) {
-            sha = JsonStrField(bodyOut, "sha");
-            std::string c64 = JsonStrField(bodyOut, "content");
-            cur = B64Dec(c64);
-        } else if (code == 404) {
-            sha.clear(); cur.clear();
-        } else {
-            break;
-        }
-        if (!cur.empty() && cur.back() != '\n') cur += "\r\n";
-        std::string next = cur + line + "\r\n";
-        std::string payload = "{\"message\":\"feedback\",\"content\":\"" + B64Enc(next) +
-                              "\",\"branch\":\"feedback\"";
-        if (!sha.empty()) payload += ",\"sha\":\"" + sha + "\"";
-        payload += "}";
-        bodyOut.clear();
-        code = HttpReq(L"PUT", api, payload, token, bodyOut);
-        if (code == 200 || code == 201) { okFlag = 1; break; }
-        // 409/422 = 别人刚好也提交了，重新取一次 sha 再试
-        if (code != 409 && code != 422) break;
-    }
-
-    if (okFlag) *res = "OK";
-    else if (code == 0) *res = "NET";
-    else *res = "HTTP" + std::to_string(code);
-    delete job;
-    PostMessageW(g_hFb, WM_FB_DONE, (WPARAM)okFlag, (LPARAM)res);
-    return 0;
+// ---------------- 本地反馈库 feedback.db ----------------
+// 一行一条，制表符分隔：id \t 时间 \t 版本 \t 系统 \t 状态(0 未修 / 1 已修) \t 内容
+static std::wstring FbDbPath() {
+    wchar_t p[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", p, MAX_PATH * 2);
+    std::wstring dir = std::wstring(p) + L"\\PyEditor";
+    CreateDirectoryW(dir.c_str(), NULL);
+    return dir + L"\\feedback.db";
 }
 
-static void DoSend(HWND h, const std::string& u8) {
-    FbJob* job = new FbJob();
-    job->text = u8;
+static std::string FbEsc(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') continue;
+        else if (c == '\t') o += "\\t";
+        else o += c;
+    }
+    return o;
+}
+
+static std::string FbUnesc(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            char n = s[++i];
+            if (n == 'n') o += '\n';
+            else if (n == 't') o += '\t';
+            else o += n;
+        } else o += s[i];
+    }
+    return o;
+}
+
+static std::string ReadAllFileA(const std::wstring& path) {
+    std::string out;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return out;
+    char buf[8192];
+    DWORD rd = 0;
+    while (ReadFile(f, buf, sizeof(buf), &rd, NULL) && rd > 0) out.append(buf, rd);
+    CloseHandle(f);
+    return out;
+}
+
+static bool WriteAllFileA(const std::wstring& path, const std::string& data) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                           NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    bool ok = (WriteFile(f, data.data(), (DWORD)data.size(), &wr, NULL) != 0);
+    CloseHandle(f);
+    return ok;
+}
+
+struct FbRow { int id; std::string ts, ver, os, text; int st; };
+
+static std::vector<FbRow> FbParse(const std::string& db) {
+    std::vector<FbRow> rows;
+    size_t p = 0;
+    while (p < db.size()) {
+        size_t e = db.find('\n', p);
+        if (e == std::string::npos) e = db.size();
+        std::string ln = db.substr(p, e - p);
+        p = e + 1;
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        if (ln.empty() || ln[0] == '#') continue;
+        std::vector<std::string> f;
+        size_t q = 0;
+        for (;;) {
+            size_t t = ln.find('\t', q);
+            if (t == std::string::npos) { f.push_back(ln.substr(q)); break; }
+            f.push_back(ln.substr(q, t - q));
+            q = t + 1;
+        }
+        if (f.size() < 6) continue;
+        FbRow r;
+        r.id = atoi(f[0].c_str());
+        r.ts = f[1]; r.ver = f[2]; r.os = f[3];
+        r.st = atoi(f[4].c_str());
+        r.text = FbUnesc(f[5]);
+        if (r.id > 0) rows.push_back(r);
+    }
+    return rows;
+}
+
+static std::string FbRowsText(const std::vector<FbRow>& rows) {
+    std::string out;
+    for (size_t i = 0; i < rows.size(); i++) {
+        const FbRow& r = rows[i];
+        out += std::to_string(r.id) + "\t" + r.ts + "\t" + r.ver + "\t" + r.os + "\t" +
+               std::to_string(r.st) + "\t" + FbEsc(r.text) + "\r\n";
+    }
+    return out;
+}
+
+static int FbDbAdd(const std::string& ver, const std::string& os, const std::string& text) {
+    std::wstring path = FbDbPath();
+    std::vector<FbRow> rows = FbParse(ReadAllFileA(path));
+    int maxId = 0;
+    for (size_t i = 0; i < rows.size(); i++) if (rows[i].id > maxId) maxId = rows[i].id;
     SYSTEMTIME st; GetLocalTime(&st);
-    char ver[32];
+    char ts[32];
+    sprintf_s(ts, "%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+              st.wHour, st.wMinute, st.wSecond);
+    FbRow r;
+    r.id = maxId + 1; r.ts = ts; r.ver = ver; r.os = os; r.st = 0; r.text = text;
+    rows.push_back(r);
+    WriteAllFileA(path, FbRowsText(rows));
+    return r.id;
+}
+
+// 已修的从库里删掉，没修的原样保留
+static int FbDbPurge(const std::vector<int>& ids) {
+    if (ids.empty()) return 0;
+    std::wstring path = FbDbPath();
+    std::vector<FbRow> all = FbParse(ReadAllFileA(path));
+    std::vector<FbRow> keep;
+    int n = 0;
+    for (size_t i = 0; i < all.size(); i++) {
+        bool kill = false;
+        for (size_t j = 0; j < ids.size(); j++) if (ids[j] == all[i].id) { kill = true; break; }
+        if (kill) n++; else keep.push_back(all[i]);
+    }
+    if (n) WriteAllFileA(path, FbRowsText(keep));
+    return n;
+}
+
+static int FbDbPending() {
+    int n = 0;
+    std::vector<FbRow> all = FbParse(ReadAllFileA(FbDbPath()));
+    for (size_t i = 0; i < all.size(); i++) if (all[i].st == 0) n++;
+    return n;
+}
+
+static const std::wstring kFbDbApi  = L"https://api.github.com/repos/1lbh1/python-editor/contents/feedback.db";
+static const std::wstring kFbFixApi = L"https://api.github.com/repos/1lbh1/python-editor/contents/fixed.txt";
+
+// 覆盖式写一个文本文件到 feedback 分支
+static int GhPutText(const std::wstring& api, const std::string& text,
+                     const std::string& msg, const std::string& token) {
+    std::string bodyOut;
+    int code = HttpReq(L"GET", api + L"?ref=feedback", "", token, bodyOut);
+    std::string sha;
+    if (code == 200) sha = JsonStrField(bodyOut, "sha");
+    else if (code != 404) return code;
+    std::string payload = "{\"message\":\"" + msg + "\",\"content\":\"" + B64Enc(text) +
+                          "\",\"branch\":\"feedback\"";
+    if (!sha.empty()) payload += ",\"sha\":\"" + sha + "\"";
+    payload += "}";
+    bodyOut.clear();
+    return HttpReq(L"PUT", api, payload, token, bodyOut);
+}
+
+// 先按 fixed.txt 把已修的条目删掉，再把整库传上去
+static std::string FbSyncNow(bool upload) {
+    std::string token = std::string(kFbTokA) + kFbTokB;
+    if (token.empty()) return "NOBUILD";
+    std::string bodyOut;
+    if (HttpReq(L"GET", kFbFixApi + L"?ref=feedback", "", token, bodyOut) == 200) {
+        std::string txt = B64Dec(JsonStrField(bodyOut, "content"));
+        std::vector<int> ids;
+        size_t p = 0;
+        while (p < txt.size()) {
+            size_t e = txt.find_first_of("\r\n", p);
+            std::string ln = txt.substr(p, (e == std::string::npos ? txt.size() : e) - p);
+            p = (e == std::string::npos) ? txt.size() : e + 1;
+            if (ln.empty() || ln[0] == '#') continue;
+            int id = atoi(ln.c_str());
+            if (id > 0) ids.push_back(id);
+        }
+        FbDbPurge(ids);
+    }
+    if (!upload) return "OK";
+    int c = GhPutText(kFbDbApi, ReadAllFileA(FbDbPath()), "feedback-db", token);
+    if (c == 200 || c == 201) return "OK";
+    if (c == 0) return "NET";
+    return "HTTP" + std::to_string(c);
+}
+
+// 安装目录里备一个「同步反馈.bat」：程序传不上去的时候双击它就补传一次
+static void EnsureSyncBat() {
+    std::wstring bat = AppDirPath() + L"\\同步反馈.bat";
+    if (GetFileAttributesW(bat.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    std::string t = "@echo off\r\ncd /d \"%~dp0\"\r\nstart \"\" \"PySettings.exe\" /syncfb\r\n";
+    WriteAllFileA(bat, t);
+}
+
+static void CurVerOs(std::string& ver, std::string& os) {
+    char v[32];
 #if VER_REV > 0
-    sprintf_s(ver, "%d.%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH, VER_REV);
+    sprintf_s(v, "%d.%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH, VER_REV);
 #else
-    sprintf_s(ver, "%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH);
+    sprintf_s(v, "%d.%d.%d", VER_MAJOR, VER_MINOR, VER_PATCH);
 #endif
-    job->ver = ver;
+    ver = v;
     char osv[128] = "";
     HKEY k;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
@@ -1378,22 +1514,29 @@ static void DoSend(HWND h, const std::string& u8) {
         }
         RegCloseKey(k);
     }
-    job->os = osv;
-    // 内容里的引号/换行要先转义成 JSON 合法形式
-    std::string esc;
-    for (char c : u8) {
-        if (c == '"') esc += "\\\"";
-        else if (c == '\\') esc += "\\\\";
-        else if (c == '\n') esc += "\\n";
-        else if (c == '\r') continue;
-        else esc += c;
-    }
-    job->text = esc;
+    os = osv;
+}
+
+static DWORD WINAPI FbThread(LPVOID) {
+    std::string* res = new std::string(FbSyncNow(true));
+    int okFlag = (*res == "OK") ? 1 : 0;
+    PostMessageW(g_hFb, WM_FB_DONE, (WPARAM)okFlag, (LPARAM)res);
+    return 0;
+}
+
+static void DoSend(HWND h, const std::string& u8) {
+    // 先落进本机反馈库（网络挂了也丢不了），再起线程把整库传上去
+    std::string ver, os;
+    CurVerOs(ver, os);
+    FbDbAdd(ver, os, u8);
+
+    std::string token = std::string(kFbTokA) + kFbTokB;
+    if (token.empty()) return;
     if (g_hFbSend) EnableWindow(g_hFbSend, FALSE);
-    SetWindowTextW(g_hFbSend, L"发送中…");
-    HANDLE th = CreateThread(NULL, 0, FbThread, job, 0, NULL);
+    SetWindowTextW(g_hFbSend, L"同步中…");
+    HANDLE th = CreateThread(NULL, 0, FbThread, NULL, 0, NULL);
     if (th) CloseHandle(th);
-    else { delete job; if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); } }
+    else if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); }
 }
 
 static bool g_fbClassDone = false;
@@ -1424,37 +1567,22 @@ static void SubmitFeedback(HWND h) {
     w.resize((size_t)n);
     std::string u8 = WideToUtf8(w);
 
-    // 本地留底：网络挂了内容也不至于白写
-    std::wstring path = FeedbackPath();
-    std::wstring dir = path.substr(0, path.rfind(L'\\'));
-    CreateDirectoryW(dir.c_str(), NULL);
-    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f != INVALID_HANDLE_VALUE) {
-        SYSTEMTIME st; GetLocalTime(&st);
-        char head[96];
-        sprintf_s(head, "[%04d-%02d-%02d %02d:%02d] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
-        DWORD wr = 0;
-        WriteFile(f, head, (DWORD)strlen(head), &wr, NULL);
-        WriteFile(f, u8.data(), (DWORD)u8.size(), &wr, NULL);
-        WriteFile(f, "\r\n", 2, &wr, NULL);
-        CloseHandle(f);
-    }
-
-    // 内置了写权限就直接发，没内置（开源构建）退回打开提交页
+    // 内置了写权限就直接进库并同步，没内置（开源构建）退回打开提交页
     std::string tok = std::string(kFbTokA) + kFbTokB;
-    std::string key = std::string(kFbKeyA) + kFbKeyB;
-    if (!tok.empty() && !key.empty()) {
+    if (!tok.empty()) {
         DoSend(h, u8);
         return;
     }
 
-    // 兜底：GitHub 提交页，正文太长就截断（URL 有长度上限）
-    std::string body = u8.size() > 1200 ? u8.substr(0, 1200) + "\n(后面太长，已截断，完整内容见本机 feedback.txt)" : u8;
+    std::string ver, os;
+    CurVerOs(ver, os);
+    int id = FbDbAdd(ver, os, u8);
+    std::string body = u8.size() > 1200 ? u8.substr(0, 1200) + "\n(后面太长，已截断，完整内容在本地反馈库)" : u8;
     std::wstring url = L"https://github.com/1lbh1/python-editor/issues/new?title=feedback&body=" + UrlEnc(body);
     ShellExecuteW(h, L"open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
-    MessageBoxW(h, L"内容已存到本机 feedback.txt。\n\n浏览器里会打开提交页，点「Submit new issue」就发出去了。",
-                L"反馈", MB_ICONINFORMATION);
+    wchar_t msg[256];
+    swprintf_s(msg, L"已存进本地反馈库（第 %d 条）。\n\n浏览器里会打开提交页，点「Submit new issue」就发出去了。", id);
+    MessageBoxW(h, msg, L"反馈", MB_ICONINFORMATION);
     DestroyWindow(h);
 }
 
@@ -1501,16 +1629,17 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         delete r;
         if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); }
         if (wp) {
-            MessageBoxW(h, L"反馈已发送，谢了。", L"反馈", MB_ICONINFORMATION);
+            MessageBoxW(h, L"已存进本地反馈库，也同步上去了。", L"反馈", MB_ICONINFORMATION);
             DestroyWindow(h);
         } else if (v == "NET") {
-            MessageBoxW(h, L"连不上 GitHub，内容已经存在本机 feedback.txt 里了。\n\n过会儿再点一次发送就行。",
+            MessageBoxW(h, L"内容已经存进本地反馈库，这次没连上 GitHub。\n\n"
+                           L"双击安装目录里的「同步反馈.bat」随时能补传。",
                         L"反馈", MB_ICONWARNING);
         } else if (v == "NOBUILD") {
-            MessageBoxW(h, L"这个构建没带上传凭据，内容存在本机 feedback.txt 里了。", L"反馈", MB_ICONINFORMATION);
+            MessageBoxW(h, L"这个构建没带上传凭据，内容只存在本地反馈库里。", L"反馈", MB_ICONINFORMATION);
         } else {
-            std::wstring msg = L"发送失败（" + std::wstring(v.begin(), v.end()) +
-                               L"）。内容已经存在本机 feedback.txt 里了。";
+            std::wstring msg = L"同步失败（" + std::wstring(v.begin(), v.end()) +
+                               L"），内容已经存进本地反馈库了，回头双击「同步反馈.bat」再传。";
             MessageBoxW(h, msg.c_str(), L"反馈", MB_ICONWARNING);
         }
         return 0;
@@ -2127,6 +2256,20 @@ static void ParseVerArg(LPWSTR cmdLine) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
     (void)hPrev;
     ParseVerArg(cmdLine);
+    // 双击「同步反馈.bat」走这里：只同步反馈库，不开设置窗
+    if (cmdLine && (wcsstr(cmdLine, L"/syncfb") || wcsstr(cmdLine, L"/SYNCFB"))) {
+        std::string r = FbSyncNow(true);
+        std::wstring msg;
+        if (r == "OK") msg = L"反馈库已同步。";
+        else if (r == "NET") msg = L"连不上 GitHub，等会儿再双击一次。";
+        else if (r == "NOBUILD") msg = L"这个构建没带上传凭据。";
+        else msg = L"同步失败（" + std::wstring(r.begin(), r.end()) + L"）。";
+        MessageBoxW(NULL, msg.c_str(), L"同步反馈", MB_ICONINFORMATION | MB_TOPMOST);
+        return 0;
+    }
+
+    EnsureSyncBat();
+
     // 设置只允许有一个：已经在开着就直接把那个提到前面，别再起一个
     {
         HWND exist = FindWindowW(L"PySettingsWnd", NULL);

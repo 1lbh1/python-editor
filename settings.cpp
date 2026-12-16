@@ -172,7 +172,8 @@ static void RepaintAll() {
 
 static HBRUSH g_brBg = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
-static HFONT g_fontFb = NULL;   // 反馈窗专用字体，字号封顶，不跟着设置字号一起飙
+static HFONT g_fontFb = NULL;   // 反馈窗编辑框字体，字号封顶，不跟着设置字号一起飙
+static HFONT g_fontFbBtn = NULL; // 反馈窗按钮/提示：固定 10pt
 static std::wstring g_python;
 static std::wstring g_pyVer;
 static int g_fontPt = 11;      // 编辑器字号（只显示，不在这里改）
@@ -874,7 +875,13 @@ static void DrawSecInfoDot(HDC dc, HWND sec, COLORREF col) {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, col);
     RECT tr = g_circleRc;
+    // 圈里那颗 i 用固定 8pt 粗体：以前借用设置字号，字号一调大，字比圈还高，
+    // 「i」直接糊在圈线上，看着像画糊了
+    static HFONT fDot = NULL;
+    if (!fDot) fDot = MakeFont(8, FW_BOLD, L"Segoe UI");
+    HGDIOBJ od = SelectObject(dc, fDot ? fDot : g_fontUI);
     DrawTextW(dc, L"i", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, od);
     (void)mem;
 }
 
@@ -1695,8 +1702,10 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             0, 0, 10, 10, h, (HMENU)1301, NULL, NULL);
         // 反馈窗自带一套字号：设置字号调到 40 是为了看清设置页，
         // 顺手把反馈框的字也撑成箩筐大就没法用了，这里封顶
-        int fbPt = g_uiPt > 13 ? 12 : g_uiPt;
+        int fbPt = g_uiPt > 12 ? 12 : g_uiPt;
+        if (fbPt < 9) fbPt = 9;
         if (!g_fontFb) g_fontFb = MakeFont(fbPt, FW_NORMAL, L"Microsoft YaHei UI");
+        if (!g_fontFbBtn) g_fontFbBtn = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
         g_hFbImgBtn = CreateWindowW(L"BUTTON", L"附图片",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                     0, 0, 10, 10, h, (HMENU)ID_FB_IMG, NULL, NULL);
@@ -1708,12 +1717,15 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                                     0, 0, 10, 10, h, (HMENU)ID_FB_CANCEL, NULL, NULL);
         g_hFbImgTip = CreateWindowW(L"STATIC", L"没选图片", WS_CHILD | WS_VISIBLE | SS_LEFT,
                                     0, 0, 10, 10, h, (HMENU)1302, NULL, NULL);
-        if (g_fontFb) {
+        if (g_fontFb)
             SendMessageW(g_hFbEdit, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
-            SendMessageW(g_hFbImgBtn, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
-            SendMessageW(g_hFbSend, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
-            SendMessageW(g_hFbCancel, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
-            SendMessageW(g_hFbImgTip, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
+        // 按钮和提示文字固定 10pt：以前跟着编辑框字号走，12pt 的按钮字撑在 34px 高的按钮里
+        // 像贴了张纸条，看着就笨
+        if (g_fontFbBtn) {
+            SendMessageW(g_hFbImgBtn, WM_SETFONT, (WPARAM)g_fontFbBtn, TRUE);
+            SendMessageW(g_hFbSend, WM_SETFONT, (WPARAM)g_fontFbBtn, TRUE);
+            SendMessageW(g_hFbCancel, WM_SETFONT, (WPARAM)g_fontFbBtn, TRUE);
+            SendMessageW(g_hFbImgTip, WM_SETFONT, (WPARAM)g_fontFbBtn, TRUE);
         }
         SetWindowSubclass(g_hFbImgBtn, (SUBCLASSPROC)BtnHoverProc, 1, 0);
         SetWindowSubclass(g_hFbSend, (SUBCLASSPROC)BtnHoverProc, 2, 0);

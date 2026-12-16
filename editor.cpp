@@ -338,6 +338,8 @@ static HFONT g_fontUI = NULL;
 static HFONT g_fontEditor = NULL;
 static HFONT g_fontGutter = NULL;
 static HFONT g_fontPlus = NULL;   // 标签栏那颗加号，比正文大一点才像个按钮
+static HFONT g_fontOut = NULL;    // 日志区等宽字体：跟主程序字号走，但要能在 72 之前收住
+static HFONT g_fontNav = NULL;    // 右上角「编辑器 / 库 / 设置」：比正文小两号，别喧宾夺主
 static HBRUSH g_brBg = NULL;
 static HPEN   g_penBorder = NULL;
 static HBRUSH g_brEditMain = NULL;   // 主窗口里 EDIT 的背景刷（热换主题时要重建）
@@ -2173,7 +2175,8 @@ static int TabWidthOf(HDC dc, const Doc& d) {
 static void DrawTabs(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_brBg);
     SetBkMode(dc, TRANSPARENT);
-    HFONT oldFont = (HFONT)SelectObject(dc, g_fontUI);
+    // 标签页的字用小两号的导航字体：主程序字号是给代码区看的，标签跟着一样大就太吵了
+    HFONT oldFont = (HFONT)SelectObject(dc, g_fontNav ? g_fontNav : g_fontUI);
     g_tabRects.clear();
     g_tabCloseRects.clear();
     g_tabIndexMap.clear();
@@ -2870,7 +2873,9 @@ static void LoadPrefs() {
                 g_cmpEnabled = (line.substr(9) != L"off");
             } else if (line.rfind(L"fontsize=", 0) == 0) {
                 int v = _wtoi(line.c_str() + 9);
-                if (v >= 6 && v <= 32) g_fontPt = v;
+                if (v < 6) v = 6;
+                if (v > 72) v = 72;   // 跟设置里那个输入框一个范围，别一边能填 72 一边只认 32
+                g_fontPt = v;
             }
             if (e == std::wstring::npos) break;
             pos = e + 1;
@@ -4617,6 +4622,7 @@ static void ApplyEditTheme(HWND hEdit, bool output) {
 // 以前它只管编辑区，拖了跟没拖一样，纯摆设。
 static BOOL CALLBACK UiFontProc(HWND h, LPARAM lp) {
     if (h == g_hEdit || h == g_hOut || h == g_hGutter) return TRUE;   // 这几个是等宽字体，单独管
+    if (h == g_hNav[0] || h == g_hNav[1] || h == g_hNav[2]) return TRUE;  // 导航栏自己一套小字号
     SendMessageW(h, WM_SETFONT, (WPARAM)lp, TRUE);
     return TRUE;
 }
@@ -4624,12 +4630,23 @@ static BOOL CALLBACK UiFontProc(HWND h, LPARAM lp) {
 static void RebuildUIFont() {
     int pt = g_fontPt;
     if (pt < 8) pt = 8;
-    if (pt > 22) pt = 22;
+    if (pt > 22) pt = 22;   // 界面控件封顶：再大就把按钮挤爆了，正文/日志不受这个限制
     HFONT nf = MakeFont(pt, FW_NORMAL, L"Microsoft YaHei UI");
     if (!nf) return;
     HFONT of = g_fontUI;
     g_fontUI = nf;
     if (g_hMain) EnumChildWindows(g_hMain, UiFontProc, (LPARAM)nf);
+    // 导航栏单独小两号：字号拉到 20 的时候，「编辑器 / 库 / 设置」再跟正文一样大就成一排大字报了
+    int navPt = pt - 2;
+    if (navPt < 9) navPt = 9;
+    if (navPt > 12) navPt = 12;   // 标签栏和导航条封顶 12pt：它们只管认路，不负责显示正文
+    HFONT onv = g_fontNav;
+    g_fontNav = MakeFont(navPt, FW_NORMAL, L"Microsoft YaHei UI");
+    if (g_fontNav && g_hNav[0]) {
+        for (int i = 0; i < 3; i++)
+            if (g_hNav[i]) SendMessageW(g_hNav[i], WM_SETFONT, (WPARAM)g_fontNav, TRUE);
+    }
+    if (onv) DeleteObject(onv);
     if (of) DeleteObject(of);
 }
 
@@ -4647,6 +4664,10 @@ static void RefreshEditorFont() {
         SendMessageW(g_hEdit, EM_SETTABSTOPS, 1, (LPARAM)tabStops);
     }
     if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+    // 日志区也吃主程序字号：以前它用的是系统默认字体，设多大都不动
+    if (g_fontOut) { DeleteObject(g_fontOut); g_fontOut = NULL; }
+    g_fontOut = MakeFont(g_fontPt, FW_NORMAL, L"Consolas");
+    if (g_hOut && g_fontOut) SendMessageW(g_hOut, WM_SETFONT, (WPARAM)g_fontOut, TRUE);
     RebuildUIFont();
     if (g_hMain) InvalidateRect(g_hMain, NULL, TRUE);
 }
@@ -7451,6 +7472,8 @@ static void CreateControls(HWND hWnd) {
     g_hOut = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY,
         0, 0, 10, 10, hWnd, (HMENU)ID_OUT, g_hInst, NULL);
+    if (!g_fontOut) g_fontOut = MakeFont(g_fontPt, FW_NORMAL, L"Consolas");
+    SendMessageW(g_hOut, WM_SETFONT, (WPARAM)(g_fontOut ? g_fontOut : g_fontUI), TRUE);
     ApplyEditTheme(g_hOut, true);
     g_oldOutProc = (WNDPROC)SetWindowLongPtrW(g_hOut, GWLP_WNDPROC, (LONG_PTR)OutSubProc);
 
@@ -7476,7 +7499,8 @@ static void CreateControls(HWND hWnd) {
             g_hNav[i] = CreateWindowExW(0, L"BUTTON", navText[i],
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)navId[i], g_hInst, NULL);
-            SendMessageW(g_hNav[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hNav[i], WM_SETFONT,
+                         (WPARAM)(g_fontNav ? g_fontNav : g_fontUI), TRUE);
             SetWindowSubclass(g_hNav[i], BtnSubProc, (UINT_PTR)(100 + i), 0);
         }
     }

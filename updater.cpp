@@ -18,6 +18,9 @@
 
 #include "theme.h"
 #include "updjson.h"
+#include "verfile.h"
+
+static void UpdLog(const std::string& line);   // 定义在后面，这里先用
 
 // 五份更新信息：明文 update.json + 两份「两段 base64、顺序相反」的加密版，各带两个入口
 
@@ -120,6 +123,28 @@ static std::wstring RegInstallDir() {
 // 先找自己所在目录，再问注册表，最后猜默认安装位置。
 // Updater 被单独拷出来用的时候，前一条必然落空，不至于直接判「读不到版本」。
 static std::string InstalledVer(const std::wstring& dir) {
+    // 先看安装目录里的 version.json：那是安装程序写的完整四段版本号。
+    // 以前只认 exe 的版本资源，而资源里第四段一直是 0，所以 1.7.3.1 和 1.7.3.2
+    // 在更新器眼里都是「1.7.3」，装完新版照样喊有新版本，像个复读机。
+    {
+        HANDLE f = CreateFileW((dir + L"\\version.json").c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD sz = GetFileSize(f, NULL);
+            std::string body;
+            if (sz != INVALID_FILE_SIZE && sz > 0 && sz < 65536) {
+                body.resize(sz);
+                DWORD got = 0;
+                ReadFile(f, &body[0], sz, &got, NULL);
+                body.resize(got);
+            }
+            CloseHandle(f);
+            std::string v = VerParseBlob(body);
+            if (!v.empty()) { UpdLog("version.json ver=" + v); return v; }
+            UpdLog("version.json unparsable len=" + std::to_string(body.size()));
+        }
+    }
     std::string v = VerOfExe(dir + L"\\PyEditor.exe");
     if (!v.empty()) return v;
     std::wstring rd = RegInstallDir();
@@ -144,8 +169,11 @@ static std::string VerOfExe(const std::wstring& exe) {
     VS_FIXEDFILEINFO* fi = NULL; UINT len = 0;
     if (VerQueryValueW(buf.data(), L"\\", (LPVOID*)&fi, &len) && fi) {
         char out[64];
-        sprintf_s(out, "%u.%u.%u",
-                  HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS));
+        // 四段都取出来：第四段藏在 dwFileVersionLS 的低位，以前漏了它，
+        // 1.7.3.1 / 1.7.3.2 就分不出来
+        sprintf_s(out, "%u.%u.%u.%u",
+                  HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
+                  HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
         return std::string(out);
     }
     return std::string();

@@ -41,5 +41,10 @@
   },
   "1.7.2.5": "https://aka.doubaocdn.com/s/Uq119PmAwX",
   "1.7.3": "https://aka.doubaocdn.com/s/KcLOfaHdcB",
-  "1.7.3.1": "https://aka.doubaocdn.com/s/O64NUsgdG8"
+  "1.7.3.1": "https://aka.doubaocdn.com/s/O64NUsgdG8",
+  "1.7.3.2": {
+    "setup": "https://aka.doubaocdn.com/s/1YWUkk7SIo",
+    "sha256": "3a50ab524489f12a909ce6645a6151502a30101560f1ca71e38ba59a77a52bc8",
+    "size": 14801408
+  }
 }

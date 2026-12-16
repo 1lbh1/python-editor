@@ -172,6 +172,7 @@ static void RepaintAll() {
 
 static HBRUSH g_brBg = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
+static HFONT g_fontFb = NULL;   // 反馈窗专用字体，字号封顶，不跟着设置字号一起飙
 static std::wstring g_python;
 static std::wstring g_pyVer;
 static int g_fontPt = 11;      // 编辑器字号（只显示，不在这里改）
@@ -1236,17 +1237,39 @@ static bool SplitUrl(const std::wstring& url, std::wstring& host, std::wstring& 
     return true;
 }
 
+// 把网络层的失败原因记一笔，用户那边连不上的时候有据可查
+static void NetLog(const char* tag, const char* url, int err) {
+    wchar_t p[MAX_PATH * 2] = L"";
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", p, MAX_PATH * 2)) return;
+    std::wstring dir = std::wstring(p) + L"\\PyEditor";
+    CreateDirectoryW(dir.c_str(), NULL);
+    std::wstring f = dir + L"\\netlog.txt";
+    HANDLE h = CreateFileW(f.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[512];
+    int n = sprintf_s(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d [%s] err=%d %s\r\n",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                      tag, err, url ? url : "");
+    if (n > 0) { DWORD wr = 0; WriteFile(h, line, (DWORD)n, &wr, NULL); }
+    CloseHandle(h);
+}
+
 // 返回 HTTP 状态码；网络层失败返回 0
 static int HttpReq(const wchar_t* method, const std::wstring& url, const std::string& body,
                    const std::string& token, std::string& out) {
     out.clear();
     std::wstring host, path;
     if (!SplitUrl(url, host, path)) return 0;
+    std::string urlA = WideToUtf8(url);
     HINTERNET inet = InternetOpenW(L"PyEdit/1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    if (!inet) return 0;
+    if (!inet) { NetLog("InternetOpen", urlA.c_str(), (int)GetLastError()); return 0; }
     int code = 0;
     HINTERNET conn = InternetConnectW(inet, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT,
                                       NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!conn) NetLog("Connect", urlA.c_str(), (int)GetLastError());
     if (conn) {
         HINTERNET req = HttpOpenRequestW(conn, method, path.c_str(), NULL, NULL, NULL,
                                          INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD |
@@ -1255,18 +1278,27 @@ static int HttpReq(const wchar_t* method, const std::wstring& url, const std::st
             std::string hdr = "Accept: application/vnd.github+json\r\nContent-Type: application/json\r\n";
             if (!token.empty()) hdr += "Authorization: token " + token + "\r\n";
             std::wstring wh(hdr.begin(), hdr.end());
-            // wh.size() 是字符数，WinINet 要的是字节数：少给一半的话头会被截断，
-            // 请求就成了「半个头 + 正文」，GitHub 那边收进去的东西是错位的
-            BOOL ok = HttpSendRequestW(req, wh.c_str(), (DWORD)(wh.size() * sizeof(wchar_t)),
+            // 真凶在系统这边：WinINet 的 HttpSendRequestW 一旦在自定义头里看到
+            // Authorization，就直接返回 12150（ERROR_HTTP_HEADER_NOT_FOUND），
+            // 连接和 TLS 都是好的，所以 curl 通、程序不通。改成先用
+            // HttpAddRequestHeadersW 把整个头挂到请求上，再用「无头」方式发送。
+            HttpAddRequestHeadersW(req, wh.c_str(), (DWORD)-1,
+                                   HTTP_ADDREQ_FLAG_ADD | HTTP_ADDREQ_FLAG_REPLACE);
+            BOOL ok = HttpSendRequestW(req, NULL, 0,
                                        body.empty() ? NULL : (LPVOID)body.data(), (DWORD)body.size());
             if (ok) {
                 DWORD sc = 0, sl2 = sizeof(sc);
-                HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &sc, &sl2, NULL);
+                if (!HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                                    &sc, &sl2, NULL))
+                    NetLog("QueryStatus", urlA.c_str(), (int)GetLastError());
                 code = (int)sc;
+                if (code == 0) NetLog("Send", urlA.c_str(), 0);
                 char buf[4096];
                 DWORD rd = 0;
                 while (InternetReadFile(req, buf, sizeof(buf), &rd) && rd > 0)
                     out.append(buf, rd);
+            } else {
+                NetLog("SendRequest", urlA.c_str(), (int)GetLastError());
             }
             InternetCloseHandle(req);
         }
@@ -1661,20 +1693,27 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         g_hFbEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
             0, 0, 10, 10, h, (HMENU)1301, NULL, NULL);
-        g_hFbImgBtn = CreateWindowW(L"BUTTON", L"附图片", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        // 反馈窗自带一套字号：设置字号调到 40 是为了看清设置页，
+        // 顺手把反馈框的字也撑成箩筐大就没法用了，这里封顶
+        int fbPt = g_uiPt > 13 ? 12 : g_uiPt;
+        if (!g_fontFb) g_fontFb = MakeFont(fbPt, FW_NORMAL, L"Microsoft YaHei UI");
+        g_hFbImgBtn = CreateWindowW(L"BUTTON", L"附图片",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                     0, 0, 10, 10, h, (HMENU)ID_FB_IMG, NULL, NULL);
-        g_hFbSend = CreateWindowW(L"BUTTON", L"发送", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g_hFbSend = CreateWindowW(L"BUTTON", L"发送",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
                                   0, 0, 10, 10, h, (HMENU)ID_FB_SEND, NULL, NULL);
-        g_hFbCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g_hFbCancel = CreateWindowW(L"BUTTON", L"取消",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                     0, 0, 10, 10, h, (HMENU)ID_FB_CANCEL, NULL, NULL);
         g_hFbImgTip = CreateWindowW(L"STATIC", L"没选图片", WS_CHILD | WS_VISIBLE | SS_LEFT,
                                     0, 0, 10, 10, h, (HMENU)1302, NULL, NULL);
-        if (g_fontUI) {
-            SendMessageW(g_hFbEdit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            SendMessageW(g_hFbImgBtn, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            SendMessageW(g_hFbSend, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            SendMessageW(g_hFbCancel, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            SendMessageW(g_hFbImgTip, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        if (g_fontFb) {
+            SendMessageW(g_hFbEdit, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
+            SendMessageW(g_hFbImgBtn, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
+            SendMessageW(g_hFbSend, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
+            SendMessageW(g_hFbCancel, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
+            SendMessageW(g_hFbImgTip, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
         }
         SetWindowSubclass(g_hFbImgBtn, (SUBCLASSPROC)BtnHoverProc, 1, 0);
         SetWindowSubclass(g_hFbSend, (SUBCLASSPROC)BtnHoverProc, 2, 0);
@@ -1733,6 +1772,10 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); }
         if (wp) {
             MessageBoxW(h, L"已存进本地反馈库，也同步上去了。", L"反馈", MB_ICONINFORMATION);
+            // 发成功就把输入框清干净，省得再点一次把同一条又发一遍
+            if (g_hFbEdit) SetWindowTextW(g_hFbEdit, L"");
+            g_fbImgFile.clear();
+            if (g_hFbImgTip) SetWindowTextW(g_hFbImgTip, L"没选图片");
         } else if (v == "NET") {
             MessageBoxW(h, L"内容已经存进本地反馈库，这次没连上 GitHub。\n\n"
                            L"双击安装目录里的「同步反馈.bat」随时能补传。",
@@ -2443,6 +2486,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     while (GetMessageW(&msg, NULL, 0, 0)) {
         // 按钮全是自绘的，Tab 不会自己动；交给 IsDialogMessage 在 WS_TABSTOP 控件间转移焦点
         if (g_main && IsWindow(g_main) && IsDialogMessageW(g_main, &msg)) continue;
+        // 反馈窗也得走一遍：不给它 IsDialogMessage，Tab 不动、回车不触发「发送」
+        if (g_hFb && IsWindow(g_hFb) && IsDialogMessageW(g_hFb, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

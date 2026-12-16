@@ -2283,8 +2283,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
                 // /nolaunch：应急修复程序要自己验一遍启动，别在这儿抢着拉起来
                 bool noLaunch = cl.find(L"/nolaunch") != std::wstring::npos;
                 std::wstring exe = dir + L"\\PyEditor.exe";
-                if (!noLaunch && PathFileExistsW(exe.c_str()))
-                    ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+                if (!noLaunch) {
+                    // 自动更新是「编辑器先退、安装器接手」，装完之后得由这边收尾并给结果。
+                    // 只有一个确定按钮：点完就拉起主程序，安装器自己退出。
+                    MessageBoxW(NULL, L"更新完成，是否启动主程序并退出更新程序？",
+                                L"更新完成", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+                    if (PathFileExistsW(exe.c_str()))
+                        ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+                }
                 return 0;
             }
             // 失败必须出声：自动更新时界面已经没了，不提示就等于静默失败
@@ -2294,6 +2300,39 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
                                L"把编辑器彻底退出（必要时重启一次电脑），再手动跑一遍安装包就行。")
                 : std::wstring(L"自动更新没完成，这些组件还是旧版本：\n") + g_verBad +
                   L"\n\n把它们关掉（或重启一次电脑），再手动跑一遍安装包。";
+            // 失败原因落日志：自动更新时界面已经没了，只有这个能事后查
+            {
+                wchar_t lad[MAX_PATH] = L"";
+                GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+                if (lad[0]) {
+                    std::wstring ld = std::wstring(lad) + L"\\PyEditor\\logs";
+                    CreateDirectoryW((std::wstring(lad) + L"\\PyEditor").c_str(), NULL);
+                    CreateDirectoryW(ld.c_str(), NULL);
+                    HANDLE lf = CreateFileW((ld + L"\\install-silent.log").c_str(), FILE_APPEND_DATA,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (lf != INVALID_HANDLE_VALUE) {
+                        SYSTEMTIME st; GetLocalTime(&st);
+                        std::wstring line = L"[";
+                        wchar_t tb[64];
+                        swprintf_s(tb, L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                                   st.wHour, st.wMinute, st.wSecond);
+                        line += tb;
+                        line += L"] 静默安装失败 dir=" + dir;
+                        if (!g_verBad.empty()) line += L" 版本没对上：" + g_verBad;
+                        line += L"\r\n";
+                        std::string u8;
+                        int n = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), NULL, 0, NULL, NULL);
+                        if (n > 0) {
+                            u8.resize(n);
+                            WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), &u8[0], n, NULL, NULL);
+                            DWORD wr = 0;
+                            WriteFile(lf, u8.data(), (DWORD)u8.size(), &wr, NULL);
+                        }
+                        CloseHandle(lf);
+                    }
+                }
+            }
             MessageBoxW(NULL, m.c_str(), L"更新未完成", MB_ICONERROR | MB_OK);
             return 2;
         }

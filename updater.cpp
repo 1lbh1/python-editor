@@ -85,7 +85,6 @@ enum { ST_CHECK = 0, ST_UPTODATE, ST_NEW, ST_DOWN, ST_DONE, ST_FAIL, ST_INSTALLE
 static HWND g_hw = NULL;
 static HFONT g_fTitle = NULL, g_fState = NULL, g_fBody = NULL, g_fBtn = NULL;
 static int  g_state = ST_CHECK;
-static HANDLE g_setupProc = NULL;   // 安装包进程：等它退干净再报「更新完成」
 static int  g_pct = 0, g_known = 0;
 static int  g_hover = 0;           // 1 主按钮 / 2 次按钮 / 3 关闭
 static volatile LONG g_cancel = 0;
@@ -469,6 +468,15 @@ static DWORD WINAPI DownloadWork(LPVOID) {
     std::wstring wurl(g_url.begin(), g_url.end());
     std::wstring why;
     bool ok = DownloadFile(wurl, sf, &why);
+    if (!ok && why != L"net") {
+        // sha 不对 / 大小不对，多半是 CDN 第一下还是旧包或者只给了一半。
+        // 隔一分钟再要一次基本就能拿到新的，比让用户自己点重试靠谱。
+        UpdLog("retry download after " + std::string(why.begin(), why.end()));
+        Sleep(2500);
+        DeleteFileW(sf.c_str());
+        why.clear();
+        ok = DownloadFile(wurl, sf, &why);
+    }
     if (!ok) {
         sf = why;          // 借用这个字段把失败原因带回 UI
     }
@@ -600,7 +608,7 @@ static void DrawUI(HWND h) {
         break;
     case ST_DONE:
         line1 = L"正在安装";
-        line2 = L"安装程序正在展开文件，装完会自动跳下一步";
+        line2 = L"安装程序已接管，它装完会告诉你结果";
         break;
     case ST_INSTALLED:
         line1 = L"更新完成";
@@ -668,7 +676,7 @@ static void DrawUI(HWND h) {
     case ST_DOWN:     mLabel = L"取消下载"; sLabel = L"发布页"; break;
     case ST_DONE:     mLabel = L"安装中…";                     break;
     case ST_INSTALLED:mLabel = L"启动编辑器";                   break;
-    case ST_FAIL:     mLabel = L"重试";     sLabel = L"发布页"; break;
+    case ST_FAIL:     mLabel = L"重试";     sLabel = L"手动修复"; break;
     }
     drawBtn(L.btnMain, mLabel, true, g_hover == 1);
     if (!sLabel.empty()) drawBtn(L.btnSub, sLabel, false, g_hover == 2);
@@ -747,10 +755,12 @@ static void LaunchInstall(const std::wstring& setup) {
         SetState(ST_FAIL);
         return;
     }
-    g_setupProc = sei.hProcess;     // 句柄留着，靠它判断装完没
-    g_pct = 0;
+    // 句柄不留：安装器一起来这边就得退。Updater.exe 一直开着的话，它自己就是
+    // 一个锁，安装器删不掉它，最后只能报「更新未完成」——这就是之前更新失败的根因。
+    if (sei.hProcess) CloseHandle(sei.hProcess);
+    g_pct = 100;
     SetState(ST_DONE);
-    SetTimer(g_hw, 5, 500, NULL);   // 每半秒看一眼安装程序还在不在
+    SetTimer(g_hw, 3, 900, NULL);   // 显示一下「正在安装」，然后自己退出
 }
 
 static int HitTest(POINT pt) {
@@ -805,24 +815,6 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 // 阶段进度：问清单这几步走完就满格，满了才代表「检查完成」
                 if (g_pct < 96) { g_pct += 12; if (g_pct > 96) g_pct = 96; }
                 InvalidateRect(h, NULL, FALSE);
-            }
-            return 0;
-        }
-        if (w == 5) {
-            // 安装程序还在跑就接着等；退出了说明装完了
-            if (g_setupProc && WaitForSingleObject(g_setupProc, 0) != WAIT_OBJECT_0) return 0;
-            KillTimer(h, 5);
-            if (g_setupProc) { CloseHandle(g_setupProc); g_setupProc = NULL; }
-            g_pct = 100;
-            SetState(ST_INSTALLED);
-            {
-                // 只有一个「确定」：点了就拉起主程序，然后这边退出
-                HWND box = NULL;
-                MessageBoxW(h, L"更新完成，是否启动主程序并退出更新程序？",
-                            L"更新完成", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
-                (void)box;
-                LaunchEditor();
-                PostMessageW(h, WM_CLOSE, 0, 0);
             }
             return 0;
         }
@@ -949,13 +941,23 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
         int hv = HitTest(pt);
         if (hv == 3) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
-        if (hv == 1 && g_state == ST_INSTALLED) {
-            LaunchEditor();
-            PostMessageW(h, WM_CLOSE, 0, 0);
-            return 0;
-        }
+
         if (hv == 2) {
             if (g_state == ST_NEW) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
+            if (g_state == ST_FAIL) {
+                // 手动修复：交给应急修复程序，它按当前这一版重新拉安装包补齐文件
+                std::wstring rs = SelfDir() + L"\\PyEditRescue.exe";
+                if (GetFileAttributesW(rs.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    ShellExecuteW(h, L"open", rs.c_str(), L"--repair", SelfDir().c_str(), SW_SHOWNORMAL);
+                    PostMessageW(h, WM_CLOSE, 0, 0);
+                } else {
+                    MessageBoxW(h, L"安装目录里没有修复程序（PyEditRescue.exe）。\n\n"
+                                   L"只能重新跑一遍安装包，或者打开发布页手动下载。",
+                                L"手动修复", MB_OK | MB_ICONWARNING);
+                    ShellExecuteW(h, L"open", kPage, NULL, NULL, SW_SHOWNORMAL);
+                }
+                return 0;
+            }
             ShellExecuteW(h, L"open", kPage, NULL, NULL, SW_SHOWNORMAL);
             return 0;
         }

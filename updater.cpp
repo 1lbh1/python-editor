@@ -447,6 +447,31 @@ static std::string QuerySources(const std::string& cur, const std::string& skip,
         if (best.empty() || CmpVer(v, bestVer) > 0) { best = norm; bestVer = v; }
         if (!cur.empty() && CmpVer(v, cur) > 0) break;   // 已经比本机高，后面不用问了
     }
+
+    // 五个源全躺了：退一步读安装目录里自带的那份 update.json。
+    // 装的时候一起放进去的，断网也能看出「本机是不是比包里的旧」。
+    if (best.empty()) {
+        HANDLE f = CreateFileW((SelfDir() + L"\\update.json").c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD sz = GetFileSize(f, NULL);
+            std::string body;
+            if (sz != INVALID_FILE_SIZE && sz > 0 && sz < 262144) {
+                body.resize(sz);
+                DWORD got = 0;
+                ReadFile(f, &body[0], sz, &got, NULL);
+                body.resize(got);
+            }
+            CloseHandle(f);
+            std::string norm = updjson::Normalize(body);
+            std::string v = Field(norm, "ver");
+            if (!v.empty()) {
+                UpdLog("local update.json ver=" + v);
+                best = norm; bestVer = v;
+            }
+        }
+    }
     return best;
 }
 

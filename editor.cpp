@@ -4613,6 +4613,26 @@ static void ApplyEditTheme(HWND hEdit, bool output) {
     SendMessageW(hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
 }
 
+// 主程序字号也管界面：工具栏、状态栏、各个页面的控件全都跟着走。
+// 以前它只管编辑区，拖了跟没拖一样，纯摆设。
+static BOOL CALLBACK UiFontProc(HWND h, LPARAM lp) {
+    if (h == g_hEdit || h == g_hOut || h == g_hGutter) return TRUE;   // 这几个是等宽字体，单独管
+    SendMessageW(h, WM_SETFONT, (WPARAM)lp, TRUE);
+    return TRUE;
+}
+
+static void RebuildUIFont() {
+    int pt = g_fontPt;
+    if (pt < 8) pt = 8;
+    if (pt > 22) pt = 22;
+    HFONT nf = MakeFont(pt, FW_NORMAL, L"Microsoft YaHei UI");
+    if (!nf) return;
+    HFONT of = g_fontUI;
+    g_fontUI = nf;
+    if (g_hMain) EnumChildWindows(g_hMain, UiFontProc, (LPARAM)nf);
+    if (of) DeleteObject(of);
+}
+
 // 字号变了：重建编辑器等宽字体，并回写到编辑区/日志区
 static void RefreshEditorFont() {
     if (g_fontEditor) { DeleteObject(g_fontEditor); g_fontEditor = NULL; }
@@ -4627,6 +4647,8 @@ static void RefreshEditorFont() {
         SendMessageW(g_hEdit, EM_SETTABSTOPS, 1, (LPARAM)tabStops);
     }
     if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+    RebuildUIFont();
+    if (g_hMain) InvalidateRect(g_hMain, NULL, TRUE);
 }
 
 // ---------------- prefs 热重载：设置里改主题/字号，编辑器不用重启 ----------------
@@ -8132,6 +8154,16 @@ static void StartUpdateCheck(bool interactive) {
             MessageBoxW(g_hMain, L"正在检查或下载，稍等一下。", L"检查更新", MB_ICONINFORMATION);
         return;
     }
+    // 手点「检查更新」就走独立的 Updater.exe（自带窗口和进度），
+    // 主程序不再自己开线程去撞网络 —— 更新程序本来就该是个单独的程序
+    if (interactive) {
+        std::wstring upd = InstDirPath() + L"\\Updater.exe";
+        if (PathFileExistsW(upd.c_str())) {
+            HINSTANCE rr = ShellExecuteW(g_hMain, L"open", upd.c_str(), NULL, NULL, SW_SHOWNORMAL);
+            if ((INT_PTR)rr > 32) return;
+        }
+    }
+
     g_updBusy = true;
     g_updDownloading = false;
     g_updBusyTick = GetTickCount();
@@ -8712,6 +8744,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     }
 
     g_fontUI = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
+    {
+        // 启动就按存下来的字号建界面字体，别等用户再拖一次
+        int pt = g_fontPt < 8 ? 8 : (g_fontPt > 22 ? 22 : g_fontPt);
+        HFONT nf = MakeFont(pt, FW_NORMAL, L"Microsoft YaHei UI");
+        if (nf) { if (g_fontUI) DeleteObject(g_fontUI); g_fontUI = nf; }
+    }
     g_fontSpTitle = MakeFont(15, FW_SEMIBOLD, L"Microsoft YaHei UI");
     g_fontSpSub = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
     g_fontEditor = MakeFont(g_fontPt, FW_NORMAL, L"Consolas");

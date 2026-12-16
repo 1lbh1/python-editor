@@ -1237,6 +1237,24 @@ static void WriteIntegrityManifest(const std::wstring& dir) {
         CloseHandle(g);
     }
 
+    // 安装目录里落一份 update.json：更新器五个远程源全挂时拿它兜底，
+    // 断网也能看出本机版本跟安装包差多少
+    {
+        char vv[64];
+#if VER_REV > 0
+        sprintf_s(vv, "{\"ver\":\"%d.%d.%d.%d\",\"note\":\"安装包自带\"}", VER_MAJOR, VER_MINOR, VER_PATCH, VER_REV);
+#else
+        sprintf_s(vv, "{\"ver\":\"%d.%d.%d\",\"note\":\"安装包自带\"}", VER_MAJOR, VER_MINOR, VER_PATCH);
+#endif
+        HANDLE q = CreateFileW((dir + L"\\update.json").c_str(), GENERIC_WRITE, 0, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (q != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(q, vv, (DWORD)strlen(vv), &w, NULL);
+            CloseHandle(q);
+        }
+    }
+
     // 装完立刻把校验程序拉起来跑一次：它把两个比特写好，主程序下次启动就是秒开，
     // 不用再等「检查一次吗」那个弹窗。跑不起来也不影响安装，下次启动主程序会自己补。
     {

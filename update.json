@@ -1,1 +1,1 @@
-{"ver": "1.7.3", "setup": "https://aka.doubaocdn.com/s/KcLOfaHdcB", "page": "https://github.com/1lbh1/python-editor", "note": "反馈窗改成独立窗口（不再跟着设置最小化/关闭），按钮自绘不再泛白，能附图，发完不再消失；反馈条目修好的自动清掉", "sha256": "d63db8f4f814455fdc748ee44d562885be33d0555b5e0978a2aa48f6cb09fc4c", "size": 14797312}
+{"ver": "1.7.3.1", "setup": "https://aka.doubaocdn.com/s/O64NUsgdG8", "page": "https://github.com/1lbh1/python-editor", "note": "主程序字号现在真的管界面了；检查更新改走独立的更新程序；更新器断网时会读安装目录里的 update.json；更新标题旁那颗圈圈改成 i", "sha256": "60976fc375a8461ea9222f41a8b1f36b19f4335601038add10b4d7597bb91d11", "size": 14799360}

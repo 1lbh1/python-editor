@@ -855,7 +855,7 @@ static void DrawSecInfoDot(HDC dc, HWND sec, COLORREF col) {
     GetTextExtentPoint32W(dc, L"更新", 2, &sz);
     int cx = r.left + sz.cx + 12;
     int cy = r.top + (r.bottom - r.top) / 2;
-    int rad = 7;
+    int rad = 8;
     g_circleRc.left = cx - rad;
     g_circleRc.right = cx + rad;
     g_circleRc.top = cy - rad;
@@ -873,7 +873,7 @@ static void DrawSecInfoDot(HDC dc, HWND sec, COLORREF col) {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, col);
     RECT tr = g_circleRc;
-    DrawTextW(dc, L"!", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, L"i", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     (void)mem;
 }
 

@@ -94,6 +94,7 @@ static void ApplyThemeColors() {
 #define ID_BTN_AUTOUPD  1121   // 自动检查更新：启动后 24 小时查一次，可以关
 #define ID_BTN_TIMEDUPD 1122   // 定时检查：交给 Windows 任务计划按点拉起 Updater.exe
 #define ID_BTN_OFFLINE  1125   // 离线模式：开了就完全不联网查更新
+#define ID_BTN_COMP     1127   // 装/卸「代码块」组件
 #define ID_BTN_KEEPSTATE 1126  // 更新完保持当前状态（标签、会话原样恢复）
 #define ID_BTN_FUP      1123   // 程序（编辑器）字号 +
 #define ID_BTN_FDN      1124   // 程序（编辑器）字号 -
@@ -110,7 +111,7 @@ static void ApplyThemeColors() {
 static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_info = NULL, g_title = NULL;
 static HWND g_btnGhost = NULL;
-static HWND g_btns[23] = {0};
+static HWND g_btns[24] = {0};
 static HWND g_sec[4] = {0};        // 分组小标题：Python / 外观 / 行为 / 更新
 static HWND g_hovBtn = NULL;       // 鼠标现在停在哪颗按钮上（自己画悬停色）
 
@@ -771,7 +772,7 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
         int kind = -1;
         if (cid == (UINT)ID_BTN_UPDATE || cid == (UINT)ID_BTN_FEEDBACK ||
             cid == (UINT)ID_BTN_AUTOUPD || cid == (UINT)ID_BTN_TIMEDUPD ||
-            cid == (UINT)ID_BTN_OFFLINE || cid == (UINT)ID_BTN_KEEPSTATE) {
+            cid == (UINT)ID_BTN_OFFLINE || cid == (UINT)ID_BTN_KEEPSTATE || cid == (UINT)ID_BTN_COMP) {
             kind = (cid == (UINT)ID_BTN_UPDATE) ? 0 : (cid == (UINT)ID_BTN_FEEDBACK ? 1 : 2);
         }
         if (kind >= 0) {
@@ -1594,6 +1595,57 @@ static void CurVerOs(std::string& ver, std::string& os) {
     os = osv;
 }
 
+// 装东西的时候给个沙漏，别让人以为没反应
+struct CursorWait {
+    HCURSOR old;
+    explicit CursorWait(bool) { old = SetCursor(LoadCursor(NULL, IDC_WAIT)); }
+    void Stop() { SetCursor(old); }
+};
+
+// ---------------- 「代码块」组件：从 GitHub 拉清单装进安装目录 ----------------
+// 组件只是一个小清单文件，真正的积木界面在主程序里；装了它主程序才多出「代码块」按钮。
+// 只认官方：清单里那句 sig 是写死在程序里的口令，别人照着抄一份也能有按钮，但改内容对不上就装不上。
+static std::wstring CompDir() { return AppDirPath() + L"\\components\\blocks"; }
+static std::wstring CompManifest() { return CompDir() + L"\\manifest.json"; }
+static bool CompInstalled() {
+    return GetFileAttributesW(CompManifest().c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static const char* kCompSig = "BLCK-1lbh1-official-9f2a";
+static const wchar_t* kCompApi =
+    L"https://api.github.com/repos/1lbh1/python-editor/contents/components/blocks/manifest.json";
+
+// 装：拉清单 → 校验 sig → 写文件。返回空串表示成功
+static std::wstring CompInstall() {
+    std::string token = std::string(kFbTokA) + kFbTokB;
+    std::string body;
+    int code = HttpReq(L"GET", kCompApi, "", token, body);
+    if (code != 200) return L"连不上 GitHub（" + std::to_wstring(code) + L"）";
+    std::string txt = B64Dec(JsonStrField(body, "content"));
+    if (txt.empty()) return L"清单内容是空的";
+    if (txt.find("\"id\":\"blocks\"") == std::string::npos) return L"清单里的组件 id 不对";
+    if (txt.find(kCompSig) == std::string::npos) return L"清单签名对不上，不是官方那份";
+    SHCreateDirectoryExW(NULL, CompDir().c_str(), NULL);
+    WriteAllFileA(CompManifest(), txt);
+    return L"";
+}
+
+// 卸：连目录一起删掉，主程序下次启动就少那个按钮
+static void CompRemove() {
+    std::wstring d = CompDir();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            DeleteFileW((d + L"\\" + fd.cFileName).c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(d.c_str());
+    RemoveDirectoryW((AppDirPath() + L"\\components").c_str());
+}
+
 static HWND g_hFbImgBtn = NULL, g_hFbImgTip = NULL;
 static std::wstring g_fbImgFile;      // 这条反馈要附的图片（完整路径）
 
@@ -1862,7 +1914,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                  0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
         SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
-        struct { const wchar_t* text; int id; } defs[23] = {
+        struct { const wchar_t* text; int id; } defs[24] = {
             { L"重新检测 Python", ID_BTN_DET },
             { L"安装 / 重装 Python", ID_BTN_PY },
             { L"打开程序目录", ID_BTN_APP },
@@ -1886,8 +1938,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"更新后保持状态：开", ID_BTN_KEEPSTATE },
             { L"主程序字号 +", ID_BTN_FUP },
             { L"主程序字号 -", ID_BTN_FDN },
+            { L"安装「代码块」组件", ID_BTN_COMP },
         };
-        for (int i = 0; i < 23; i++) {
+        for (int i = 0; i < 24; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -1903,10 +1956,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
         // 字号改滑块了，原来那四颗按钮不显示（留着不影响别的索引）
-        for (int i = 0; i < 23; i++) {
+        for (int i = 0; i < 24; i++) {
             if (i == 4 || i == 5 || i == 19 || i == 20) ShowWindow(g_btns[i], SW_HIDE);
         }
-        for (int i = 0; i < 23; i++)
+        for (int i = 0; i < 24; i++)
             SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
         // 分组标题是普通 STATIC，主题换了不会自己变；也挂同一个子类拿焦点/悬停刷新
         for (int i = 0; i < 4; i++)
@@ -2059,6 +2112,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_btns[18], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
         MoveWindow(g_btns[21], pad, y, halfW, rowH, TRUE);
         MoveWindow(g_btns[22], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
+        MoveWindow(g_btns[23], pad, y, fullW, rowH, TRUE); y += rowH + gap;
 
         if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
         // 字号调大就把窗口撑高；调回去也要能缩回来，否则窗口会一直卡在最大那个高度
@@ -2243,6 +2297,30 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (WritePrefBool("autoupd", !on)) {
                 if (on) { std::wstring st = PrefsPath(); DeleteFileW((st.substr(0, st.rfind(L'\\')) + L"\\update.state").c_str()); }
                 RefreshAfterPrefChange();
+            }
+            break;
+        }
+        case ID_BTN_COMP: {
+            if (CompInstalled()) {
+                if (MessageBoxW(hWnd, L"卸掉「代码块」组件？主程序那边那个按钮会一起消失。",
+                                L"组件", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
+                    CompRemove();
+                    MessageBoxW(hWnd, L"卸掉了。重启一下主程序，按钮就没了。", L"组件", MB_OK);
+                    RefreshInfo(); RepaintAll();
+                }
+            } else {
+                CursorWait cw(true);
+                std::wstring err = CompInstall();
+                cw.Stop();
+                if (err.empty()) {
+                    MessageBoxW(hWnd, L"装好了。重启一下主程序，右上角会多一个「代码块」按钮。\n\n"
+                                      L"点它就把当前这个 .py 摊成一摞能拖的积木，改完自动写回代码。",
+                                L"组件", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    std::wstring m = L"没装上：" + err;
+                    MessageBoxW(hWnd, m.c_str(), L"组件", MB_OK | MB_ICONWARNING);
+                }
+                RefreshInfo(); RepaintAll();
             }
             break;
         }

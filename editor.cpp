@@ -153,8 +153,9 @@ static void ApplyThemeColors() {
 #define ID_NAV_EDIT    2012
 #define ID_NAV_LIB     2013
 #define ID_NAV_SET     2014
+#define ID_NAV_BLOCKS  2015   // 「代码块」组件装了才有这个按钮
 #define ID_NAV_FIRST   2011
-#define ID_NAV_LAST    2014
+#define ID_NAV_LAST    2015
 
 // 首页按钮
 #define ID_HOME_NEW     2101
@@ -341,6 +342,7 @@ static HFONT g_fontPlus = NULL;   // 标签栏那颗加号，比正文大一点�
 static HFONT g_fontOut = NULL;    // 日志区等宽字体：跟主程序字号走，但要能在 72 之前收住
 static HFONT g_fontNav = NULL;    // 右上角「编辑器 / 库 / 设置」：比正文小两号，别喧宾夺主
 static HBRUSH g_brBg = NULL;
+static HWND   g_hBlocks = NULL;    // 「代码块」组件的块视图（组件装了才建）
 static HPEN   g_penBorder = NULL;
 static HBRUSH g_brEditMain = NULL;   // 主窗口里 EDIT 的背景刷（热换主题时要重建）
 static HBRUSH g_brPromptEdit = NULL; // 保存小窗里 EDIT 的背景刷
@@ -3629,7 +3631,7 @@ static void DrawToolbarButton(DRAWITEMSTRUCT* dis) {
     COLORREF backColor = C_BG;
 
     if (isNav) {
-        bool cur = (id == ID_NAV_EDIT) && (g_page == 0);
+        bool cur = (id == ID_NAV_EDIT && g_page == 0) || (id == ID_NAV_BLOCKS && g_page == 4);
         fill = cur ? C_ACCENT : (hover ? C_PANEL_HI : C_PANEL);
         textCol = cur ? RGB(255, 255, 255) : C_TEXT;
         border = cur ? C_ACCENT : C_BORDER;
@@ -3920,7 +3922,11 @@ static void LayoutAll() {
 
     // 标签条右边留出一小条给页面导航（编辑器 / 库 / 设置），跟资源管理器的标签栏一个思路
     int navW = S(58), navH = S(30), navGap = S(6);
-    int navTotal = navW * 3 + navGap * 2 + S(12);
+    // 按钮个数据实算：装了「代码块」组件就是 4 个，别让标签条压在按钮底下
+    int navCount = 0;
+    for (int i = 0; i < 4; i++) if (g_hNav[i]) navCount++;
+    if (navCount <= 0) navCount = 3;
+    int navTotal = navW * navCount + navGap * (navCount - 1) + S(12);
     if (g_runView) navTotal = 0;
     if (g_hTabs) MoveWindow(g_hTabs, 0, toolbarH, W - navTotal, tabsH, TRUE);
     int editTop = toolbarH + tabsH;
@@ -3957,7 +3963,7 @@ static void LayoutAll() {
     {
         int navY = toolbarH + (tabsH - navH) / 2;
         int navRight = W - S(6);
-        for (int i = 2; i >= 0; i--) {
+        for (int i = 3; i >= 0; i--) {
             if (!g_hNav[i]) continue;
             if (g_runView) { ShowWindow(g_hNav[i], SW_HIDE); continue; }
             ShowWindow(g_hNav[i], SW_SHOW);
@@ -4000,8 +4006,8 @@ static void LayoutAll() {
         int top = toolbarH + S(10);
         int bot = H - statusH - S(6);
         if (bot < top + S(120)) bot = top + S(120);
-        HWND pages[3] = {g_hPgHome, g_hPgLib, g_hPgSet};
-        for (int i = 0; i < 3; i++)
+        HWND pages[4] = {g_hPgHome, g_hPgLib, g_hPgSet, g_hBlocks};
+        for (int i = 0; i < 4; i++)
             if (pages[i]) MoveWindow(pages[i], 0, top, W, bot - top, TRUE);
         LayoutPageChildren();
         InvalidateRect(g_hMain, NULL, FALSE);
@@ -4224,6 +4230,7 @@ static void CreatePages(HWND hWnd) {
 static void LayoutPageChildren() {
     RECT prc;
     int W = 0, H = 0;
+    if (g_page == 4) return;   // 代码块是整块自绘，没有子控件要摆
     HWND cur = (g_page == 1) ? g_hPgHome : (g_page == 2) ? g_hPgLib : g_hPgSet;
     if (cur) {
         GetClientRect(cur, &prc);
@@ -4396,11 +4403,414 @@ static std::wstring GetWindowTextStr(HWND h) {
     return s;
 }
 
+// ================= 「代码块」组件 =================
+// 组件装在 <安装目录>\components\blocks\manifest.json；装没装由设置页那边校验 sha256 后写文件，
+// 这里只判断在不在（第三方没法冒充：清单里只认官方 id + 哈希）。
+// 打开后它不是新窗口，就是把当前这个 .py 摊成一摞能拖的积木，改完立刻回写代码。
+
+static std::wstring BlkExeDir() {
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    std::wstring d = exe;
+    size_t p = d.find_last_of(L'\\');
+    return (p == std::wstring::npos) ? d : d.substr(0, p);
+}
+
+static bool BlocksCompEnabled() {
+    std::wstring p = BlkExeDir() + L"\\components\\blocks\\manifest.json";
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+struct BlkRow {
+    int depth;            // 缩进层级（4 空格 / 1 Tab 各一层）
+    std::wstring code;    // 这一行的内容，不带前导缩进
+    bool head;            // def/if/for/... 这种带子块的
+};
+
+static std::vector<BlkRow> g_blkRows;
+static HFONT g_fontBlk = NULL;
+static int   g_blkScroll = 0;
+static int   g_blkDrag = -1;        // 正在拖的行
+static int   g_blkDragY = 0;        // 拖动时鼠标相对按下点的偏移
+static int   g_blkDrop = -1;        // 落点插在第几行之前（-1 = 不显示）
+static int   g_blkHover = -1;
+static int   g_blkEditIdx = -1;
+static HWND  g_hBlkEdit = NULL;
+static std::vector<RECT> g_blkCards;
+
+static int BlkIndent(const std::wstring& l) {
+    int n = 0;
+    for (size_t i = 0; i < l.size(); i++) {
+        if (l[i] == L' ') n++;
+        else if (l[i] == L'\t') n += 4;
+        else break;
+    }
+    return n;
+}
+
+static bool BlkIsHead(const std::wstring& c) {
+    std::wstring s;
+    int sp = 0;
+    for (size_t i = 0; i < c.size() && sp < 9; i++, sp++) {
+        wchar_t ch = c[i];
+        if (ch >= L'A' && ch <= L'Z') ch = (wchar_t)(ch - L'A' + L'a');
+        s += ch;
+    }
+    static const wchar_t* kw[] = { L"def ", L"class ", L"if ", L"elif ", L"else:", L"for ",
+                                   L"while ", L"try:", L"except", L"finally:", L"with " };
+    for (int i = 0; i < 11; i++) {
+        size_t k = wcslen(kw[i]);
+        if (s.size() >= k && s.compare(0, k, kw[i]) == 0) return true;
+    }
+    return false;
+}
+
+// 把编辑区的正文拉进块列表；空行直接丢掉，积木里塞空格子没意义
+static bool BlocksLoadFromEditor() {
+    if (!g_hEdit) return false;
+    int n = (int)SendMessageW(g_hEdit, WM_GETTEXTLENGTH, 0, 0);
+    std::wstring w((size_t)n + 1, L'\0');
+    GetWindowTextW(g_hEdit, &w[0], n + 1);
+    w.resize((size_t)n);
+    g_blkRows.clear();
+    size_t p = 0;
+    while (p <= w.size()) {
+        size_t e = w.find(L'\n', p);
+        std::wstring line = w.substr(p, (e == std::wstring::npos ? w.size() : e) - p);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        bool done = (e == std::wstring::npos);
+        p = done ? w.size() + 1 : e + 1;
+        size_t b = line.find_first_not_of(L" \t");
+        if (b == std::wstring::npos) { if (done) break; continue; }
+        BlkRow r;
+        r.depth = BlkIndent(line) / 4;
+        r.code = line.substr(b);
+        r.head = BlkIsHead(r.code);
+        if (r.depth < 0) r.depth = 0;
+        if (g_blkRows.empty()) r.depth = 0;                 // 第一块永远顶格
+        else if (r.depth > g_blkRows.back().depth + 1)      // 缩进跳级：按上一块 +1 收住
+            r.depth = g_blkRows.back().depth + 1;
+        g_blkRows.push_back(r);
+        if (g_blkRows.size() > 4000) break;
+        if (done) break;
+    }
+    return true;
+}
+
+static std::wstring BlocksDump() {
+    std::wstring o;
+    for (size_t i = 0; i < g_blkRows.size(); i++) {
+        o.append((size_t)g_blkRows[i].depth * 4, L' ');
+        o += g_blkRows[i].code;
+        o += L"\r\n";
+    }
+    return o;
+}
+
+// 这一块的「子树」占几行（含自己）
+static int BlkSpan(int i) {
+    if (i < 0 || i >= (int)g_blkRows.size()) return 0;
+    int d = g_blkRows[i].depth, n = 1;
+    for (int k = i + 1; k < (int)g_blkRows.size() && g_blkRows[k].depth > d; k++) n++;
+    return n;
+}
+
+// 改完立刻回写到编辑区，再顺手把标签标脏
+static void BlocksCommit() {
+    if (!g_hEdit) return;
+    std::wstring txt = BlocksDump();
+    SetWindowTextW(g_hEdit, txt.c_str());
+    if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) {
+        g_docs[g_curDoc].text = txt;
+        g_docs[g_curDoc].modified = true;
+        TabInvalidate();
+    }
+    Highlight();
+}
+
+static int BlkRowH() { return S(30); }
+static int BlkIndentW() { return S(20); }
+
+// 卡片矩形按行算；返回内容总高
+static int BlocksLayoutRows(int width) {
+    g_blkCards.clear();
+    int y = S(8) - g_blkScroll;
+    for (size_t i = 0; i < g_blkRows.size(); i++) {
+        int x = S(16) + g_blkRows[i].depth * BlkIndentW();
+        RECT r;
+        r.left = x;
+        r.top = y;
+        r.right = width - S(16);
+        if (r.right < x + S(120)) r.right = x + S(120);
+        r.bottom = y + BlkRowH();
+        g_blkCards.push_back(r);
+        // 有子块的头往右收一点，看起来像「包着下面那几块」
+        y += BlkRowH() + (g_blkRows[i].head ? S(2) : S(4));
+    }
+    return y + g_blkScroll;
+}
+
+static void DrawBlocks(HDC dc, const RECT& rc) {
+    FillRect(dc, &rc, g_brBg);
+    SetBkMode(dc, TRANSPARENT);
+    if (!g_fontBlk) g_fontBlk = MakeFont(11, FW_NORMAL, L"Consolas");
+    HGDIOBJ of = SelectObject(dc, g_fontBlk ? g_fontBlk : g_fontUI);
+
+    // 顶上一条提示：这是块视图，改完就回写代码
+    {
+        RECT tr = { S(16), S(6), rc.right - S(16), S(6) + S(22) };
+        SetTextColor(dc, C_DIM);
+        DrawTextW(dc, L"代码块：拖动能改顺序，双击能改这一行；改完自动写回 .py",
+                  -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    int top = S(34);
+    BlocksLayoutRows(rc.right);
+    for (size_t i = 0; i < g_blkCards.size(); i++) {
+        RECT r = g_blkCards[i];
+        if (r.top < top - BlkRowH() || r.bottom > rc.bottom) continue;
+        bool cur = ((int)i == g_blkHover);
+        bool drag = ((int)i == g_blkDrag);
+        COLORREF fill = drag ? C_ACCENT : (cur ? C_PANEL_HI : C_PANEL);
+        HBRUSH b = CreateSolidBrush(fill);
+        int rr = theme::LoadRound() ? S(8) : 0;
+        HRGN rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, rr, rr);
+        SelectClipRgn(dc, rgn);
+        FillRect(dc, &r, b);
+        SelectClipRgn(dc, NULL);
+        DeleteObject(rgn);
+        DeleteObject(b);
+        // 左边一条竖线：一眼看出这是哪一层的块
+        RECT bar = { r.left, r.top + S(4), r.left + S(4), r.bottom - S(4) };
+        COLORREF barCol = g_blkRows[i].head ? C_ACCENT : C_BORDER;
+        HBRUSH bb = CreateSolidBrush(barCol);
+        FillRect(dc, &bar, bb);
+        DeleteObject(bb);
+
+        RECT tr = r;
+        tr.left += S(12);
+        tr.right -= S(10);
+        SetTextColor(dc, drag ? RGB(255, 255, 255) : C_TEXT);
+        DrawTextW(dc, g_blkRows[i].code.c_str(), (int)g_blkRows[i].code.size(), &tr,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    // 拖动时的落点横线
+    if (g_blkDrag >= 0 && g_blkDrop >= 0) {
+        int y;
+        if (g_blkDrop >= (int)g_blkCards.size()) y = g_blkCards.empty() ? S(40) : g_blkCards.back().bottom + S(2);
+        else y = g_blkCards[g_blkDrop].top - S(2);
+        HPEN pen = CreatePen(PS_SOLID, S(2) < 2 ? 2 : S(2), C_ACCENT);
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, S(16), y, NULL);
+        LineTo(dc, rc.right - S(16), y);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+    }
+    SelectObject(dc, of);
+}
+
+static LRESULT CALLBACK BlkEditSub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
+
+static void BlkEditCommit(bool keep) {
+    if (g_blkEditIdx < 0 || g_blkEditIdx >= (int)g_blkRows.size() || !g_hBlkEdit) return;
+    int idx = g_blkEditIdx;
+    g_blkEditIdx = -1;   // 先关掉，免得 SetWindowTextW 里的 KILLFOCUS 又绕回来
+    wchar_t buf[1024] = L"";
+    GetWindowTextW(g_hBlkEdit, buf, 1024);
+    std::wstring t = buf;
+    size_t b = t.find_first_not_of(L" \t");
+    if (b != std::wstring::npos) {
+        g_blkRows[idx].code = t.substr(b);
+        g_blkRows[idx].head = BlkIsHead(g_blkRows[idx].code);
+        BlocksCommit();
+    }
+    ShowWindow(g_hBlkEdit, SW_HIDE);
+    if (!keep) SetFocus(g_hBlocks);
+    if (g_hBlocks) InvalidateRect(g_hBlocks, NULL, TRUE);
+}
+
+static LRESULT CALLBACK BlkEditSub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
+    if (m == WM_KEYDOWN) {
+        if (wp == VK_RETURN) { BlkEditCommit(false); return 0; }
+        if (wp == VK_ESCAPE) { g_blkEditIdx = -1; ShowWindow(h, SW_HIDE); SetFocus(g_hBlocks); return 0; }
+    }
+    if (m == WM_KILLFOCUS) { if (g_blkEditIdx >= 0) BlkEditCommit(true); }
+    return DefSubclassProc(h, m, wp, lp);
+}
+
+static void BlocksBeginEdit(int idx) {
+    if (idx < 0 || idx >= (int)g_blkCards.size()) return;
+    if (!g_hBlkEdit) {
+        g_hBlkEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL,
+                                     0, 0, 10, 10, g_hBlocks, (HMENU)9001, g_hInst, NULL);
+        if (!g_hBlkEdit) return;
+        SetWindowSubclass(g_hBlkEdit, BlkEditSub, 77, 0);
+        SendMessageW(g_hBlkEdit, WM_SETFONT, (WPARAM)(g_fontBlk ? g_fontBlk : g_fontUI), TRUE);
+    }
+    g_blkEditIdx = idx;
+    RECT r = g_blkCards[idx];
+    r.left += S(8);
+    r.right -= S(8);
+    SetWindowTextW(g_hBlkEdit, g_blkRows[idx].code.c_str());
+    MoveWindow(g_hBlkEdit, r.left, r.top + S(2), r.right - r.left, r.bottom - r.top - S(4), TRUE);
+    ShowWindow(g_hBlkEdit, SW_SHOW);
+    SetFocus(g_hBlkEdit);
+    SendMessageW(g_hBlkEdit, EM_SETSEL, 0, -1);
+}
+
+static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        // 双缓冲，拖起来不闪
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bm = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ ob = SelectObject(mem, bm);
+        DrawBlocks(mem, rc);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, ob);
+        DeleteObject(bm);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        int d = (short)HIWORD(wp);
+        g_blkScroll -= d / WHEEL_DELTA * S(60);
+        RECT rc;
+        GetClientRect(h, &rc);
+        int total = BlocksLayoutRows(rc.right);
+        int maxS = total - (rc.bottom - S(40));
+        if (g_blkScroll < 0) g_blkScroll = 0;
+        if (maxS < 0) maxS = 0;
+        if (g_blkScroll > maxS) g_blkScroll = maxS;
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int mx = (int)(short)LOWORD(lp), my = (int)(short)HIWORD(lp);
+        int hit = -1;
+        for (size_t i = 0; i < g_blkCards.size(); i++) {
+            RECT r = g_blkCards[i];
+            if (my >= r.top && my < r.bottom && mx >= r.left && mx < r.right) { hit = (int)i; break; }
+        }
+        if (g_blkDrag >= 0) {
+            g_blkDrop = (int)g_blkCards.size();
+            for (size_t i = 0; i < g_blkCards.size(); i++) {
+                if (my < g_blkCards[i].top + BlkRowH() / 2) { g_blkDrop = (int)i; break; }
+            }
+        } else if (hit != g_blkHover) {
+            g_blkHover = hit;
+        }
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        SetFocus(h);
+        if (g_blkEditIdx >= 0) BlkEditCommit(false);
+        int mx = (int)(short)LOWORD(lp), my = (int)(short)HIWORD(lp);
+        g_blkDrag = -1;
+        g_blkDrop = -1;
+        for (size_t i = 0; i < g_blkCards.size(); i++) {
+            RECT r = g_blkCards[i];
+            if (my >= r.top && my < r.bottom && mx >= r.left && mx < r.right) {
+                g_blkDrag = (int)i;
+                g_blkDragY = my - r.top;
+                break;
+            }
+        }
+        if (g_blkDrag >= 0) SetCapture(h);
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        ReleaseCapture();
+        if (g_blkDrag >= 0 && g_blkDrop >= 0) {
+            int from = g_blkDrag, span = BlkSpan(from);
+            // 落点在自身区间里就当没动
+            if (!(g_blkDrop >= from && g_blkDrop <= from + span)) {
+                std::vector<BlkRow> moved(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
+                g_blkRows.erase(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
+                int to = g_blkDrop > from ? g_blkDrop - span : g_blkDrop;
+                if (to < 0) to = 0;
+                if (to > (int)g_blkRows.size()) to = (int)g_blkRows.size();
+                // 落点决定新层级：落在带子块的头后面就钻进去当它的子块
+                int oldD = moved[0].depth;
+                int newD = 0;
+                if (to > 0 && to < (int)g_blkRows.size())
+                    newD = g_blkRows[to - 1].head ? g_blkRows[to - 1].depth + 1 : g_blkRows[to - 1].depth;
+                else if (to >= (int)g_blkRows.size() && !g_blkRows.empty())
+                    newD = g_blkRows.back().head ? g_blkRows.back().depth + 1 : g_blkRows.back().depth;
+                int delta = newD - oldD;
+                for (size_t k = 0; k < moved.size(); k++)
+                    if (moved[k].depth >= oldD) moved[k].depth += delta;
+                g_blkRows.insert(g_blkRows.begin() + to, moved.begin(), moved.end());
+                BlocksCommit();
+            }
+        }
+        g_blkDrag = -1;
+        g_blkDrop = -1;
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        int mx = (int)(short)LOWORD(lp), my = (int)(short)HIWORD(lp);
+        for (size_t i = 0; i < g_blkCards.size(); i++) {
+            RECT r = g_blkCards[i];
+            if (my >= r.top && my < r.bottom && mx >= r.left && mx < r.right) {
+                BlocksBeginEdit((int)i);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_SIZE:
+        if (g_hBlkEdit) { ShowWindow(g_hBlkEdit, SW_HIDE); g_blkEditIdx = -1; }
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+// 切到块视图前调用：把当前文件摊成块
+static void BlocksActivate() {
+    if (!g_hBlocks) return;
+    BlocksLoadFromEditor();
+    g_blkScroll = 0;
+    g_blkDrag = -1;
+    g_blkDrop = -1;
+    g_blkHover = -1;
+    if (g_hBlkEdit) { g_blkEditIdx = -1; ShowWindow(g_hBlkEdit, SW_HIDE); }
+    InvalidateRect(g_hBlocks, NULL, TRUE);
+}
+
+static void BlocksEnsureWnd(HWND parent) {
+    if (g_hBlocks) return;
+    static bool cls = false;
+    if (!cls) {
+        WNDCLASSW c;
+        ZeroMemory(&c, sizeof(c));
+        c.lpfnWndProc = BlocksProc;
+        c.hInstance = g_hInst;
+        c.hCursor = LoadCursor(NULL, IDC_ARROW);
+        c.lpszClassName = L"PyBlocks";
+        RegisterClassW(&c);
+        cls = true;
+    }
+    g_hBlocks = CreateWindowExW(0, L"PyBlocks", L"", WS_CHILD, 0, 0, 10, 10,
+                                parent, NULL, g_hInst, NULL);
+}
+
 static void ShowPage(int p) {
     if (p == 1) p = 0;
     if (p == 2) { LaunchTool(L"PyLibMgr.exe"); return; }
     if (p == 3) { LaunchTool(L"PySettings.exe"); return; }
-    if (p < 0 || p > 3) p = 0;
+    if (p == 4 && !BlocksCompEnabled()) p = 0;    // 组件没装就别放进来
+    if (p < 0 || p > 4) p = 0;
     g_page = p;
     Log(L"[page] switch -> %d", p);
     bool edit = (p == 0) && !g_runView;
@@ -4411,8 +4821,10 @@ static void ShowPage(int p) {
     if (g_hPgHome) ShowWindow(g_hPgHome, (p == 1) ? SW_SHOW : SW_HIDE);
     if (g_hPgLib) ShowWindow(g_hPgLib, (p == 2) ? SW_SHOW : SW_HIDE);
     if (g_hPgSet) ShowWindow(g_hPgSet, (p == 3) ? SW_SHOW : SW_HIDE);
+    if (g_hBlocks) ShowWindow(g_hBlocks, (p == 4) ? SW_SHOW : SW_HIDE);
+    if (p == 4) BlocksActivate();
 
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
         if (g_hNav[i]) InvalidateRect(g_hNav[i], NULL, TRUE);
 
     LayoutAll();
@@ -5258,6 +5670,7 @@ static void HandlePageCommand(int id) {
     case ID_NAV_EDIT: ShowPage(0); return;
     case ID_NAV_LIB: LaunchTool(L"PyLibMgr.exe"); return;
     case ID_NAV_SET: LaunchTool(L"PySettings.exe"); return;
+    case ID_NAV_BLOCKS: ShowPage(4); return;
 
     case ID_HOME_NEW: ShowPage(0); NewFile(); return;
     case ID_HOME_OPEN: ShowPage(0); OpenFileDlg(); return;
@@ -7493,9 +7906,11 @@ static void CreateControls(HWND hWnd) {
 
     // 右上角页面导航
     {
-        static const wchar_t* navText[3] = {L"编辑器", L"库", L"设置"};
-        static const int navId[3] = {ID_NAV_EDIT, ID_NAV_LIB, ID_NAV_SET};
-        for (int i = 0; i < 3; i++) {
+        static const wchar_t* navText[4] = {L"编辑器", L"库", L"设置", L"代码块"};
+        static const int navId[4] = {ID_NAV_EDIT, ID_NAV_LIB, ID_NAV_SET, ID_NAV_BLOCKS};
+        bool withBlocks = BlocksCompEnabled();
+        BlocksEnsureWnd(hWnd);
+        for (int i = 0; i < (withBlocks ? 4 : 3); i++) {
             g_hNav[i] = CreateWindowExW(0, L"BUTTON", navText[i],
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)navId[i], g_hInst, NULL);

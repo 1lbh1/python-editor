@@ -100,6 +100,7 @@ static void ApplyThemeColors() {
 #define ID_BTN_GHOST    1199   // 隐藏按钮：2×2 像素，和背景同色，几乎点不到
 #define ID_FB_SEND      1201   // 反馈窗口：发送
 #define ID_FB_CANCEL    1202   // 反馈窗口：取消
+#define ID_FB_IMG       1204   // 反馈窗口：附图片
 
 #define BTN_FIRST 1101
 #define BTN_LAST  1107
@@ -1361,7 +1362,7 @@ static bool WriteAllFileA(const std::wstring& path, const std::string& data) {
     return ok;
 }
 
-struct FbRow { int id; std::string ts, ver, os, text; int st; };
+struct FbRow { int id; std::string ts, ver, os, text; int st; std::string img; };
 
 static std::vector<FbRow> FbParse(const std::string& db) {
     std::vector<FbRow> rows;
@@ -1387,6 +1388,7 @@ static std::vector<FbRow> FbParse(const std::string& db) {
         r.ts = f[1]; r.ver = f[2]; r.os = f[3];
         r.st = atoi(f[4].c_str());
         r.text = FbUnesc(f[5]);
+        if (f.size() >= 7) r.img = f[6];
         if (r.id > 0) rows.push_back(r);
     }
     return rows;
@@ -1397,7 +1399,7 @@ static std::string FbRowsText(const std::vector<FbRow>& rows) {
     for (size_t i = 0; i < rows.size(); i++) {
         const FbRow& r = rows[i];
         out += std::to_string(r.id) + "\t" + r.ts + "\t" + r.ver + "\t" + r.os + "\t" +
-               std::to_string(r.st) + "\t" + FbEsc(r.text) + "\r\n";
+               std::to_string(r.st) + "\t" + FbEsc(r.text) + "\t" + r.img + "\r\n";
     }
     return out;
 }
@@ -1434,6 +1436,24 @@ static int FbDbPurge(const std::vector<int>& ids) {
     return n;
 }
 
+static std::wstring FbImgDir() {
+    wchar_t p[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", p, MAX_PATH * 2);
+    std::wstring dir = std::wstring(p) + L"\\PyEditor\\fbimg";
+    CreateDirectoryW(dir.c_str(), NULL);
+    return dir;
+}
+
+// 给某一号反馈挂一张图片（文件名形如 img12.png）
+static bool FbDbSetImg(int id, const std::string& img) {
+    std::wstring path = FbDbPath();
+    std::vector<FbRow> rows = FbParse(ReadAllFileA(path));
+    bool hit = false;
+    for (size_t i = 0; i < rows.size(); i++) if (rows[i].id == id) { rows[i].img = img; hit = true; }
+    if (hit) WriteAllFileA(path, FbRowsText(rows));
+    return hit;
+}
+
 static int FbDbPending() {
     int n = 0;
     std::vector<FbRow> all = FbParse(ReadAllFileA(FbDbPath()));
@@ -1446,12 +1466,14 @@ static const std::wstring kFbFixApi = L"https://api.github.com/repos/1lbh1/pytho
 
 // 覆盖式写一个文本文件到 feedback 分支
 static int GhPutText(const std::wstring& api, const std::string& text,
-                     const std::string& msg, const std::string& token) {
+                     const std::string& msg, const std::string& token, bool skipIfExists = false) {
     std::string bodyOut;
     int code = HttpReq(L"GET", api + L"?ref=feedback", "", token, bodyOut);
     std::string sha;
-    if (code == 200) sha = JsonStrField(bodyOut, "sha");
-    else if (code != 404) return code;
+    if (code == 200) {
+        if (skipIfExists) return 200;   // 图片传过一次就不用再传
+        sha = JsonStrField(bodyOut, "sha");
+    } else if (code != 404) return code;
     std::string payload = "{\"message\":\"" + msg + "\",\"content\":\"" + B64Enc(text) +
                           "\",\"branch\":\"feedback\"";
     if (!sha.empty()) payload += ",\"sha\":\"" + sha + "\"";
@@ -1480,6 +1502,22 @@ static std::string FbSyncNow(bool upload) {
         FbDbPurge(ids);
     }
     if (!upload) return "OK";
+
+    // 带了图片的条目，把图也塞进仓库（fbimg/ 下面），传过就跳过
+    {
+        std::vector<FbRow> rows = FbParse(ReadAllFileA(FbDbPath()));
+        for (size_t i = 0; i < rows.size(); i++) {
+            if (rows[i].img.empty()) continue;
+            std::wstring wname(rows[i].img.begin(), rows[i].img.end());
+            std::wstring imgPath = FbImgDir() + L"\\" + wname;
+            if (GetFileAttributesW(imgPath.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            std::string bin = ReadAllFileA(imgPath);
+            if (bin.empty()) continue;
+            std::wstring api = L"https://api.github.com/repos/1lbh1/python-editor/contents/fbimg/" + wname;
+            GhPutText(api, bin, "feedback-image", token, true);
+        }
+    }
+
     int c = GhPutText(kFbDbApi, ReadAllFileA(FbDbPath()), "feedback-db", token);
     if (c == 200 || c == 201) return "OK";
     if (c == 0) return "NET";
@@ -1517,6 +1555,25 @@ static void CurVerOs(std::string& ver, std::string& os) {
     os = osv;
 }
 
+static HWND g_hFbImgBtn = NULL, g_hFbImgTip = NULL;
+static std::wstring g_fbImgFile;      // 这条反馈要附的图片（完整路径）
+
+static void PickImage(HWND h) {
+    wchar_t buf[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = h;
+    ofn.lpstrFilter = L"图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0所有文件\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+    g_fbImgFile = buf;
+    std::wstring name = g_fbImgFile.substr(g_fbImgFile.rfind(L'\\') + 1);
+    if (g_hFbImgTip) SetWindowTextW(g_hFbImgTip, (L"图片：" + name).c_str());
+}
+
 static DWORD WINAPI FbThread(LPVOID) {
     std::string* res = new std::string(FbSyncNow(true));
     int okFlag = (*res == "OK") ? 1 : 0;
@@ -1528,7 +1585,19 @@ static void DoSend(HWND h, const std::string& u8) {
     // 先落进本机反馈库（网络挂了也丢不了），再起线程把整库传上去
     std::string ver, os;
     CurVerOs(ver, os);
-    FbDbAdd(ver, os, u8);
+    int id = FbDbAdd(ver, os, u8);
+    if (!g_fbImgFile.empty()) {
+        std::wstring name = g_fbImgFile.substr(g_fbImgFile.rfind(L'\\') + 1);
+        size_t dot = name.rfind(L'.');
+        std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
+        std::wstring save = L"img" + std::to_wstring(id) + ext;
+        std::wstring dst = FbImgDir() + L"\\" + save;
+        CopyFileW(g_fbImgFile.c_str(), dst.c_str(), FALSE);
+        std::string a(save.begin(), save.end());
+        FbDbSetImg(id, a);
+        g_fbImgFile.clear();
+        if (g_hFbImgTip) SetWindowTextW(g_hFbImgTip, L"没选图片");
+    }
 
     std::string token = std::string(kFbTokA) + kFbTokB;
     if (token.empty()) return;
@@ -1592,27 +1661,53 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         g_hFbEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
             0, 0, 10, 10, h, (HMENU)1301, NULL, NULL);
-        g_hFbSend = CreateWindowW(L"BUTTON", L"发送", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        g_hFbImgBtn = CreateWindowW(L"BUTTON", L"附图片", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                    0, 0, 10, 10, h, (HMENU)ID_FB_IMG, NULL, NULL);
+        g_hFbSend = CreateWindowW(L"BUTTON", L"发送", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                   0, 0, 10, 10, h, (HMENU)ID_FB_SEND, NULL, NULL);
-        g_hFbCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        g_hFbCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                     0, 0, 10, 10, h, (HMENU)ID_FB_CANCEL, NULL, NULL);
+        g_hFbImgTip = CreateWindowW(L"STATIC", L"没选图片", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                    0, 0, 10, 10, h, (HMENU)1302, NULL, NULL);
         if (g_fontUI) {
             SendMessageW(g_hFbEdit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFbImgBtn, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             SendMessageW(g_hFbSend, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             SendMessageW(g_hFbCancel, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(g_hFbImgTip, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
+        SetWindowSubclass(g_hFbImgBtn, (SUBCLASSPROC)BtnHoverProc, 1, 0);
+        SetWindowSubclass(g_hFbSend, (SUBCLASSPROC)BtnHoverProc, 2, 0);
+        SetWindowSubclass(g_hFbCancel, (SUBCLASSPROC)BtnHoverProc, 3, 0);
         SetFocus(g_hFbEdit);
         return 0;
     }
     case WM_SIZE: {
         int W = LOWORD(lp), H = HIWORD(lp), pad = 14, bh = 34, bw = 96;
         if (g_hFbEdit) MoveWindow(g_hFbEdit, pad, pad, W - pad * 2, H - pad * 2 - bh - 12, TRUE);
-        if (g_hFbSend) MoveWindow(g_hFbSend, W - pad - bw, H - pad - bh, bw, bh, TRUE);
-        if (g_hFbCancel) MoveWindow(g_hFbCancel, W - pad - bw * 2 - 10, H - pad - bh, bw, bh, TRUE);
+        int by = H - pad - bh;
+        if (g_hFbImgBtn) MoveWindow(g_hFbImgBtn, pad, by, 96, bh, TRUE);
+        if (g_hFbImgTip) MoveWindow(g_hFbImgTip, pad + 104, by + 8, W - pad * 2 - 104 - bw * 2 - 20,
+                                    bh - 14, TRUE);
+        if (g_hFbSend) MoveWindow(g_hFbSend, W - pad - bw, by, bw, bh, TRUE);
+        if (g_hFbCancel) MoveWindow(g_hFbCancel, W - pad - bw * 2 - 10, by, bw, bh, TRUE);
         return 0;
     }
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wp;
+        RECT rc;
+        GetClientRect(h, &rc);
+        HBRUSH b = CreateSolidBrush(C_BG);
+        FillRect(dc, &rc, b);
+        DeleteObject(b);
+        return 1;
+    }
+    case WM_DRAWITEM:
+        DrawButton((DRAWITEMSTRUCT*)lp);
+        return TRUE;
     case WM_COMMAND:
         if (LOWORD(wp) == ID_FB_SEND) { SubmitFeedback(h); return 0; }
+        if (LOWORD(wp) == ID_FB_IMG) { PickImage(h); return 0; }
         if (LOWORD(wp) == ID_FB_CANCEL || LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
         break;
     case WM_CTLCOLOREDIT: {
@@ -1623,6 +1718,14 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (!b) b = CreateSolidBrush(C_PANEL);
         return (LRESULT)b;
     }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, C_DIM);
+        SetBkColor(dc, C_BG);
+        static HBRUSH b = NULL;
+        if (!b) b = CreateSolidBrush(C_BG);
+        return (LRESULT)b;
+    }
     case WM_FB_DONE: {
         std::string* r = (std::string*)lp;
         std::string v = r ? *r : "";
@@ -1630,7 +1733,6 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (g_hFbSend) { EnableWindow(g_hFbSend, TRUE); SetWindowTextW(g_hFbSend, L"发送"); }
         if (wp) {
             MessageBoxW(h, L"已存进本地反馈库，也同步上去了。", L"反馈", MB_ICONINFORMATION);
-            DestroyWindow(h);
         } else if (v == "NET") {
             MessageBoxW(h, L"内容已经存进本地反馈库，这次没连上 GitHub。\n\n"
                            L"双击安装目录里的「同步反馈.bat」随时能补传。",
@@ -1642,10 +1744,21 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                                L"），内容已经存进本地反馈库了，回头双击「同步反馈.bat」再传。";
             MessageBoxW(h, msg.c_str(), L"反馈", MB_ICONWARNING);
         }
+        // 提示关掉以后把反馈窗拉回最前面，别缩到别的窗口后面去
+        if (IsWindow(h)) {
+            SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(h);
+            SetFocus(g_hFbEdit);
+        }
         return 0;
     }
     case WM_CLOSE: DestroyWindow(h); return 0;
-    case WM_DESTROY: g_hFb = NULL; g_hFbEdit = NULL; return 0;
+    case WM_DESTROY:
+        g_hFb = NULL; g_hFbEdit = NULL; g_hFbSend = NULL;
+        g_hFbCancel = NULL; g_hFbImgBtn = NULL; g_hFbImgTip = NULL;
+        // 设置窗要是早关了，反馈窗是最后一个，关掉它才退出进程
+        if (!(g_main && IsWindow(g_main))) PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -1664,9 +1777,12 @@ static void OpenFeedback(HWND owner) {
         RegisterClassW(&c);
         g_fbClassDone = true;
     }
-    g_hFb = CreateWindowExW(0, L"PyFbWnd", L"反馈",
+    // 独立顶层窗口：不认设置当 owner，设置最小化/关闭都不会带着它一起走，
+    // 任务栏上也是自己一条
+    (void)owner;
+    g_hFb = CreateWindowExW(WS_EX_APPWINDOW, L"PyFbWnd", L"反馈",
                             WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
-                            560, 460, owner, NULL, GetModuleHandleW(NULL), NULL);
+                            640, 500, NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_hFb) return;
     theme::ApplyDarkTitle(g_hFb, !theme::EffectiveLight(theme::LoadMode()));
     ShowWindow(g_hFb, SW_SHOW);
@@ -2234,7 +2350,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_DESTROY:
         KillTimer(hWnd, 7);
-        PostQuitMessage(0);
+        g_main = NULL;
+        // 反馈窗还开着就别退进程，等它自己关
+        if (!(g_hFb && IsWindow(g_hFb))) PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hWnd, msg, wParam, lParam);

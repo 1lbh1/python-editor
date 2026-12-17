@@ -1332,7 +1332,22 @@ static std::string JsonStrField(const std::string& js, const char* key) {
     p++;
     std::string o;
     while (p < js.size() && js[p] != '"') {
-        if (js[p] == '\\' && p + 1 < js.size()) { o += js[p + 1]; p += 2; }
+        if (js[p] == '\\' && p + 1 < js.size()) {
+            // GitHub 的 content 字段是按 60 字符一段、用 \n 隔开的，
+            // 以前把 \n 当成字母 n 塞回去，base64 就被污染了，解出来是乱码
+            char e = js[p + 1];
+            if (e == 'n') o += '\n';
+            else if (e == 'r') o += '\r';
+            else if (e == 't') o += '\t';
+            else if (e == 'u' && p + 5 < js.size()) {
+                char hx[5] = { js[p + 2], js[p + 3], js[p + 4], js[p + 5], 0 };
+                int cp = (int)strtol(hx, NULL, 16);
+                o += (cp > 0 && cp < 128) ? (char)cp : '?';
+                p += 6;
+                continue;
+            } else o += e;
+            p += 2;
+        }
         else o += js[p++];
     }
     return o;

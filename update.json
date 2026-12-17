@@ -1,1 +1,1 @@
-{"ver": "1.7.5.1", "setup": "https://aka.doubaocdn.com/s/1p6UMcF7U4", "page": "https://github.com/1lbh1/python-editor", "note": "修组件装不上：GitHub 返回的 base64 里那段 \\n 被当成字母 n，解出来是乱码，签名当然对不上", "sha256": "229a9e2ce79d7d7f74dc3974e0fbf13eaf3a112e1c0b7e9ebacf0b61d32a57c7", "size": 14836736}
+{"ver": "1.7.6", "setup": "https://aka.doubaocdn.com/s/cK82oJIHeY", "page": "https://github.com/1lbh1/python-editor", "note": "代码块不再整页切：只把代码区换成积木画布，标签栏/工具栏/输出区原位；离线模式全程断网、联网项全灰；组件装完不用重启", "sha256": "c22807b21dc5d98ff75148a806c02676a0740ab69b44ed0bf49f282eb7784e22", "size": 14839808}

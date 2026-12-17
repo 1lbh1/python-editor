@@ -1132,8 +1132,32 @@ static int RunSilentCheck() {
     return code;
 }
 
+// 离线模式：prefs 里 offline=on 就一个字节的网络也不碰，静默检查直接退、界面检查只提示
+static bool OfflineOn() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring f = std::wstring(lad) + L"\\PyEditor\\prefs.ini";
+    HANDLE hf = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    char buf[8192] = {0};
+    DWORD got = 0;
+    ReadFile(hf, buf, sizeof(buf) - 1, &got, NULL);
+    CloseHandle(hf);
+    return got > 0 && strstr(buf, "offline=on") != NULL;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int nShow) {
     (void)prev; (void)cmd;
+    if (OfflineOn()) {
+        bool silent = (GetCommandLineW() && wcsstr(GetCommandLineW(), L"/silent"));
+        // 离线模式下更新器整个不起作用：静默的直接退，带界面的也不去联网，只留一句说明
+        if (silent) return 0;
+        MessageBoxW(NULL, L"现在是离线模式，更新器不会联网。\n\n要用检查更新，"
+                          L"到设置里把「离线模式」关掉。",
+                    L"检查更新", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
     // Updater.exe /silent —— 静默检查，检查完直接退，不弹任何窗口
     {
         std::wstring cl = GetCommandLineW();

@@ -341,7 +341,38 @@ static void SavePrefs() {
     }
 }
 
+static bool CompInstalled();
+static bool OfflineMode();
 static void RefreshInfo();
+
+// 离线模式一开，所有要联网的东西直接灰掉：不是藏起来，是看得见但按不动，
+// 一眼就知道「现在为什么点不了」。
+static void ApplyGates() {
+    bool off = OfflineMode();
+    struct Gate { int idx; } gates[] = { {19}, {17}, {18}, {22}, {20} };
+    for (int i = 0; i < 5; i++) {
+        HWND b = g_btns[gates[i].idx];
+        if (!b) continue;
+        if (IsWindowEnabled(b) == (BOOL)!off) continue;
+        EnableWindow(b, !off);
+        InvalidateRect(b, NULL, TRUE);
+    }
+    if (off) {
+        // 离线时这两颗照旧显示「关」，别写着「开」却什么也不干
+        if (g_btns[17]) SetWindowTextW(g_btns[17], L"自动检查更新：关");
+        if (g_btns[18]) SetWindowTextW(g_btns[18], L"定时检查：关");
+    }
+    // 代码块：装过就永远能点（卸掉不用网）；没装又断网，那就只能等联网再说
+    if (g_btns[23]) {
+        bool can = CompInstalled() || !off;
+        if (IsWindowEnabled(g_btns[23]) != (BOOL)can) {
+            EnableWindow(g_btns[23], can);
+            InvalidateRect(g_btns[23], NULL, TRUE);
+        }
+    }
+}
+static bool CompInstalled();
+static bool CompInstalled();   // 组件装没装：RefreshInfo 里要用来定按钮文案
 
 // 代码补全开关存在 prefs.ini 的 complete 键里（缺省=开）
 static bool CompleteEnabled() {
@@ -712,12 +743,19 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
         DeleteObject(gb);
         return;
     }
+    bool disabled = IsWindowEnabled(dis->hwndItem) == FALSE;
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-    bool hover = (g_hovBtn == dis->hwndItem) && !pressed;
+    bool hover = (g_hovBtn == dis->hwndItem) && !pressed && !disabled;
     COLORREF fill = pressed ? C_PANEL_HI : (hover ? C_PANEL_HI : C_PANEL);
     if (pressed) fill = C_BORDER;                 // 按下去压暗一格，手感更实
     COLORREF border = (hover || pressed) ? C_ACCENT : C_BORDER;
     COLORREF text = C_TEXT;
+    if (disabled) {
+        // 不能按的要一眼看出来：底色压平、边框收掉、字退成灰
+        fill = C_BG;
+        border = C_BORDER;
+        text = C_BORDER;
+    }
 
     int rad = theme::LoadRound() ? 8 : 0;
     // 圆角裁掉的四角先擦成窗口底色。这里现建现用，不依赖缓存的背景刷：
@@ -783,6 +821,7 @@ static void DrawButton(DRAWITEMSTRUCT* dis) {
                     : (cid == (UINT)ID_BTN_KEEPSTATE) ? KeepStateEnabled() : true;
             COLORREF ic = pressed ? C_ACCENT : (on ? C_DIM : C_BORDER);
             if (hover) ic = C_ACCENT;
+            if (disabled) ic = C_BORDER;
             DrawCornerIcon(dis->hDC, dis->rcItem, kind, ic);
         }
     }
@@ -1125,6 +1164,12 @@ static void RefreshInfo() {
         LONG t = g_timedOn;
         SetWindowTextW(g_btns[18], t == 1 ? L"定时检查：开" : (t == 0 ? L"定时检查：关" : L"定时检查：…"));
     }
+    // 组件那颗：装没装直接站在按钮上，别让人点一下才知道自己已经装过了
+    if (g_btns[23]) {
+        SetWindowTextW(g_btns[23], CompInstalled() ? L"代码块组件：已装（点一下卸掉）" : L"安装「代码块」组件");
+        InvalidateRect(g_btns[23], NULL, TRUE);
+    }
+    ApplyGates();
 }
 
 static DWORD WINAPI DetectProc(LPVOID) {
@@ -2324,7 +2369,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (MessageBoxW(hWnd, L"卸掉「代码块」组件？主程序那边那个按钮会一起消失。",
                                 L"组件", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
                     CompRemove();
-                    MessageBoxW(hWnd, L"卸掉了。重启一下主程序，按钮就没了。", L"组件", MB_OK);
+                    MessageBoxW(hWnd, L"卸掉了。主程序那边那个按钮两秒内自己就收掉。", L"组件", MB_OK);
                     RefreshInfo(); RepaintAll();
                 }
             } else {
@@ -2332,9 +2377,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 std::wstring err = CompInstall();
                 cw.Stop();
                 if (err.empty()) {
-                    MessageBoxW(hWnd, L"装好了。重启一下主程序，右上角会多一个「代码块」按钮。\n\n"
-                                      L"点它就把当前这个 .py 摊成一摞能拖的积木，改完自动写回代码。",
-                                L"组件", MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(hWnd, L"装好了。不用重启、不用点确定——两秒内主程序右上角就会自己多出「代码块」按钮。\n\n"
+                                      L"点它，编辑区那块直接换成积木画布，标签页、工具栏、输出区都在原位。",
+                                L"代码块组件", MB_OK | MB_ICONINFORMATION);
                 } else {
                     std::wstring m = L"没装上：" + err;
                     MessageBoxW(hWnd, m.c_str(), L"组件", MB_OK | MB_ICONWARNING);
@@ -2348,18 +2393,23 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             // 切的时候给个明确回话，不然点了跟没点一样
             SetWindowTextW(g_btns[21], L"正在切换离线模式…");
             UpdateWindow(g_btns[21]);
-            if (WritePrefBool("offline", !on)) {
-                if (!on) {
-                    // 进离线：把定时任务的痕迹也停了，别半夜还去联网
-                    MessageBoxW(hWnd, L"正在切换离线模式中，请稍后。\n\n切换完成后程序不再联网检查更新，"
-                                      L"定时检查和启动时的自动检查都会停掉。",
-                                L"离线模式", MB_OK | MB_ICONINFORMATION);
-                } else {
-                    MessageBoxW(hWnd, L"已退出离线模式，之后会照常检查更新。", L"离线模式", MB_OK | MB_ICONINFORMATION);
-                }
-                RefreshInfo();
-                RepaintAll();
+            bool want = !on;
+            bool ok = WritePrefBool("offline", want) && (OfflineMode() == want);
+            if (!ok) {
+                MessageBoxW(hWnd, L"离线模式没切换成功：prefs.ini 写不进去。\n\n"
+                                  L"看看是不是被别的程序锁住了，或者装在只读目录：\n"
+                                  L"%LOCALAPPDATA%\\PyEditor\\prefs.ini",
+                            L"离线模式", MB_OK | MB_ICONERROR);
+            } else if (want) {
+                MessageBoxW(hWnd, L"已经切到离线模式。\n\n从现在起整个编辑器不联网："
+                                  L"检查更新、自动检查、定时检查、反馈全停，断网也照常写代码跑脚本。\n"
+                                  L"要联网回设置里点一下「离线模式」就恢复。",
+                            L"离线模式", MB_OK | MB_ICONINFORMATION);
+            } else {
+                MessageBoxW(hWnd, L"已退出离线模式，之后会照常检查更新。", L"离线模式", MB_OK | MB_ICONINFORMATION);
             }
+            RefreshInfo();
+            RepaintAll();
             break;
         }
         case ID_BTN_KEEPSTATE: {

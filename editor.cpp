@@ -280,6 +280,7 @@ static void ApplyThemeColors() {
 #define IDT_UPDATE     106   // 启动 4 秒后自动查一次更新（24 小时内只查一次）
 #define IDT_UPDSTATE   107   // 等 Updater.exe /silent 把结果写进 update.state
 #define IDT_UPDWATCH   108
+#define IDT_COMPWATCH  109   // 盯「代码块」组件在不在，装/卸了立刻反映到导航
 #define IDT_SELFTEST   109   // /selftest：应急修复程序拉起来自检，几秒后自己退出   // 看门狗：检查/下载卡住超过 30 秒就解开，别让「检查更新」永久失效
 
 // 自动更新：后台线程只做网络，界面相关的活全部 PostMessage 回主线程做
@@ -343,6 +344,8 @@ static HFONT g_fontOut = NULL;    // 日志区等宽字体：跟主程序字号�
 static HFONT g_fontNav = NULL;    // 右上角「编辑器 / 库 / 设置」：比正文小两号，别喧宾夺主
 static HBRUSH g_brBg = NULL;
 static HWND   g_hBlocks = NULL;    // 「代码块」组件的块视图（组件装了才建）
+static void   BlocksActivate();    // 切文件/进代码块时重新摊一遍积木
+static void   BlocksEnsureWnd(HWND parent);
 static HPEN   g_penBorder = NULL;
 static HBRUSH g_brEditMain = NULL;   // 主窗口里 EDIT 的背景刷（热换主题时要重建）
 static HBRUSH g_brPromptEdit = NULL; // 保存小窗里 EDIT 的背景刷
@@ -2161,6 +2164,8 @@ static void SwitchToDoc(int idx) {
     SyncCurrentTab();
     g_curDoc = idx;
     PushDocToEditor(idx);
+    // 站在积木页里换文件：画布得跟着换，不然永远显示第一篇
+    if (g_page == 4) { BlocksActivate(); return; }
     SetFocus(g_hEdit);
 }
 
@@ -3944,6 +3949,8 @@ static void LayoutAll() {
         if (g_runView && i != 2 && i != 5 && i != 7 && i != 8) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
         // 编辑视图里不显示「切换回编辑 / 复制日志 / 复制错误日志」，只有运行视图才用得上
         if (!g_runView && (i == 5 || i == 7 || i == 8)) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
+        // 代码块页里没有补全这回事，别的按钮照旧
+        if (g_page == 4 && i == 6) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
         if (!IsWindowVisible(g_hBtns[i])) ShowWindow(g_hBtns[i], SW_SHOW);
         // 刚 Show 出来的按钮不会自己走 WM_DRAWITEM，必须让它重画一遍，
         // 否则显示成品系统灰底空块（运行视图里那两个浅色方块就是这么来的）
@@ -3996,14 +4003,37 @@ static void LayoutAll() {
         InvalidateRect(g_hMain, NULL, FALSE);
         return;
     }
-    if (g_hTabs) ShowWindow(g_hTabs, SW_SHOW);
-    if (g_hGutter) ShowWindow(g_hGutter, SW_SHOW);
-    if (g_hEdit) ShowWindow(g_hEdit, SW_SHOW);
-    if (g_hSplit) ShowWindow(g_hSplit, SW_SHOW);
+    if (g_page == 4 && g_hBlocks) {
+        // 代码块不是「另一个页面」，就是把编辑页中间那块代码区换掉：
+        // 标签条、工具栏、分隔条、输出区、状态栏原样留着，切文件也还是在这一页切。
+        if (g_hTabs) ShowWindow(g_hTabs, SW_SHOW);
+        if (g_hGutter) ShowWindow(g_hGutter, SW_HIDE);
+        if (g_hEdit) ShowWindow(g_hEdit, SW_HIDE);
+        if (g_hSplit) ShowWindow(g_hSplit, SW_SHOW);
+        if (g_hOut) ShowWindow(g_hOut, SW_SHOW);
+        if (g_hInput) ShowWindow(g_hInput, SW_HIDE);
+        if (g_hCmp) ShowWindow(g_hCmp, SW_HIDE);
+        ShowWindow(g_hBlocks, SW_SHOW);
+        MoveWindow(g_hBlocks, 0, editTop, W, editH, TRUE);
+        MoveWindow(g_hSplit, 0, editBottom, W, splitH, TRUE);
+        MoveWindow(g_hOut, 0, editBottom + splitH, W, outH, TRUE);
+        MoveWindow(g_hStatus, 0, H - statusH, W, statusH, TRUE);
+        InvalidateRect(g_hBlocks, NULL, TRUE);
+        InvalidateRect(g_hMain, NULL, FALSE);
+        return;
+    }
 
     if (g_page != 0) {
+        // 库 / 设置是真整页：标签条、行号、编辑区、输出区全体让位。
+        // 以前这四行是无条件 Show 的，于是积木底下会透出半截原代码，标签条也被挡掉一半。
+        if (g_hTabs) ShowWindow(g_hTabs, SW_HIDE);
+        if (g_hGutter) ShowWindow(g_hGutter, SW_HIDE);
+        if (g_hEdit) ShowWindow(g_hEdit, SW_HIDE);
+        if (g_hSplit) ShowWindow(g_hSplit, SW_HIDE);
+        if (g_hOut) ShowWindow(g_hOut, SW_HIDE);
+        if (g_hInput) ShowWindow(g_hInput, SW_HIDE);
         if (g_hCmp) ShowWindow(g_hCmp, SW_HIDE);
-        int top = toolbarH + S(10);
+        int top = toolbarH;
         int bot = H - statusH - S(6);
         if (bot < top + S(120)) bot = top + S(120);
         HWND pages[4] = {g_hPgHome, g_hPgLib, g_hPgSet, g_hBlocks};
@@ -4013,6 +4043,11 @@ static void LayoutAll() {
         InvalidateRect(g_hMain, NULL, FALSE);
         return;
     }
+    if (g_hTabs) ShowWindow(g_hTabs, SW_SHOW);
+    if (g_hGutter) ShowWindow(g_hGutter, SW_SHOW);
+    if (g_hEdit) ShowWindow(g_hEdit, SW_SHOW);
+    if (g_hSplit) ShowWindow(g_hSplit, SW_SHOW);
+    if (g_hOut) ShowWindow(g_hOut, SW_SHOW);
 
     if (g_hCmp) {
         // 补全面板现在是浮在光标下面的小窗，不再挤占右侧一整条
@@ -4470,6 +4505,8 @@ static HWND  g_hBlkEdit = NULL;
 static std::vector<RECT> g_blkCards;
 static std::vector<RECT> g_blkTplRect;
 static POINT g_blkPt = { -1, -1 };
+static bool  g_blkTplOpen = true;          // 左边构件栏收没收
+static RECT  g_blkTplBtn = {0, 0, 0, 0};   // 构件栏开关那颗按钮
 static RECT  g_blkGoBtn = {0, 0, 0, 0};
 
 static int BlkIndent(const std::wstring& l) {
@@ -4638,12 +4675,13 @@ static void BlocksCommit() {
 
 static int BlkRowH() { return S(30); }
 static int BlkIndentW() { return S(20); }
-static int BlkTplW() { return S(132); }
+static int BlkTplW() { return g_blkTplOpen ? S(132) : 0; }
+static int BlkX0() { return S(8) + BlkTplW() + S(10); }
 
 // 卡片矩形按行算；返回内容总高
 static int BlocksLayoutRows(int width) {
     g_blkCards.clear();
-    int x0 = S(12) + BlkTplW() + S(10);
+    int x0 = BlkX0();
     int y = S(8) - g_blkScroll;
     for (size_t i = 0; i < g_blkRows.size(); i++) {
         int x = x0 + g_blkRows[i].depth * BlkIndentW();
@@ -4677,10 +4715,23 @@ static void DrawBlocks(HDC dc, const RECT& rc) {
     HGDIOBJ of = SelectObject(dc, g_fontBlk ? g_fontBlk : g_fontUI);
 
     int tplW = BlkTplW();
-    int x0 = S(12) + tplW + S(10);
+    int x0 = BlkX0();
+
+    // 构件栏开关：一颗小小的「构件」按钮，点一下就收起来，再点放开
+    {
+        g_blkTplBtn.left = S(8);
+        g_blkTplBtn.top = S(6);
+        g_blkTplBtn.right = S(8) + S(64);
+        g_blkTplBtn.bottom = S(30);
+        BlkRoundRect(dc, g_blkTplBtn, g_blkTplOpen ? C_ACCENT : C_PANEL, S(7));
+        SetTextColor(dc, g_blkTplOpen ? RGB(255, 255, 255) : C_TEXT);
+        RECT br = g_blkTplBtn;
+        DrawTextW(dc, g_blkTplOpen ? L"构件 ◂" : L"构件 ▸", -1, &br,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
 
     // ---- 左：语句面板 ----
-    {
+    if (g_blkTplOpen) {
         RECT pr = { S(8), S(8), S(8) + tplW, rc.bottom - S(8) };
         BlkRoundRect(dc, pr, C_PANEL, S(10));
         RECT hd = { pr.left + S(10), pr.top + S(6), pr.right - S(8), pr.top + S(26) };
@@ -4937,6 +4988,12 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (g_blkEditIdx >= 0) BlkEditCommit(false);
         POINT pt = { (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
 
+        // 构件栏收/放
+        if (PtInRect(&g_blkTplBtn, pt)) {
+            g_blkTplOpen = !g_blkTplOpen;
+            InvalidateRect(h, NULL, TRUE);
+            return 0;
+        }
         // 一键转成代码
         if (g_blkGoBtn.right > g_blkGoBtn.left && PtInRect(&g_blkGoBtn, pt)) {
             BlocksCommit();
@@ -5043,6 +5100,31 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
+// 组件装没装，导航条上那颗「代码块」跟着长出来 / 收回去，不用重启主程序
+static void SyncBlocksNav() {
+    if (!g_hMain) return;
+    bool want = BlocksCompEnabled();
+    bool have = (g_hNav[3] != NULL);
+    if (want == have) return;
+    if (want) {
+        BlocksEnsureWnd(g_hMain);
+        if (!g_hBlocks) return;
+        g_hNav[3] = CreateWindowExW(0, L"BUTTON", L"代码块",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            0, 0, 10, 10, g_hMain, (HMENU)(INT_PTR)ID_NAV_BLOCKS, g_hInst, NULL);
+        if (g_hNav[3]) {
+            SendMessageW(g_hNav[3], WM_SETFONT, (WPARAM)(g_fontNav ? g_fontNav : g_fontUI), TRUE);
+            SetWindowSubclass(g_hNav[3], BtnSubProc, (UINT_PTR)103, 0);
+        }
+    } else {
+        if (g_page == 4) ShowPage(0);
+        if (g_hBlocks) { DestroyWindow(g_hBlocks); g_hBlocks = NULL; }
+        if (g_hNav[3]) { DestroyWindow(g_hNav[3]); g_hNav[3] = NULL; }
+    }
+    LayoutAll();
+    InvalidateRect(g_hMain, NULL, FALSE);
+}
+
 // 切到块视图前调用：把当前文件摊成块
 static void BlocksActivate() {
     if (!g_hBlocks) return;
@@ -5082,9 +5164,20 @@ static void ShowPage(int p) {
     g_page = p;
     Log(L"[page] switch -> %d", p);
     bool edit = (p == 0) && !g_runView;
-    HWND eds[] = {g_hTabs, g_hGutter, g_hEdit, g_hSplit, g_hOut};
-    for (int i = 0; i < 5; i++)
-        if (eds[i]) ShowWindow(eds[i], edit ? SW_SHOW : SW_HIDE);
+    if (p == 4) {
+        // 代码块：骨架留全，只把「行号 + 代码区」这块换成画布
+        if (g_hTabs) ShowWindow(g_hTabs, SW_SHOW);
+        if (g_hGutter) ShowWindow(g_hGutter, SW_HIDE);
+        if (g_hEdit) ShowWindow(g_hEdit, SW_HIDE);
+        if (g_hSplit) ShowWindow(g_hSplit, SW_SHOW);
+        if (g_hOut) ShowWindow(g_hOut, SW_SHOW);
+        if (g_hInput) ShowWindow(g_hInput, SW_HIDE);
+        if (g_hCmp) ShowWindow(g_hCmp, SW_HIDE);
+    } else {
+        HWND eds[] = {g_hTabs, g_hGutter, g_hEdit, g_hSplit, g_hOut};
+        for (int i = 0; i < 5; i++)
+            if (eds[i]) ShowWindow(eds[i], edit ? SW_SHOW : SW_HIDE);
+    }
     if (g_hInput) ShowWindow(g_hInput, (edit && g_running) ? SW_SHOW : SW_HIDE);
     if (g_hPgHome) ShowWindow(g_hPgHome, (p == 1) ? SW_SHOW : SW_HIDE);
     if (g_hPgLib) ShowWindow(g_hPgLib, (p == 2) ? SW_SHOW : SW_HIDE);
@@ -6568,6 +6661,8 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             KillTimer(hWnd, IDT_SELFTEST);
             DestroyWindow(hWnd);      // 走到这里说明界面完整建起来了，退出码 0
             return 0;
+        } else if (wParam == IDT_COMPWATCH) {
+            SyncBlocksNav();
         } else if (wParam == IDT_UPDWATCH) {
             // 网络卡住（URLDownloadToFile 没有超时）时，线程永远不回来，
             // g_updBusy 一直是 true，之后点「检查更新」全被挡掉 —— 这就是
@@ -8189,6 +8284,7 @@ static void CreateControls(HWND hWnd) {
     }
 
     CreatePages(hWnd);
+    SetTimer(hWnd, IDT_COMPWATCH, 2500, NULL);
 
     DragAcceptFiles(hWnd, TRUE);
 }

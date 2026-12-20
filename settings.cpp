@@ -2377,9 +2377,16 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 std::wstring err = CompInstall();
                 cw.Stop();
                 if (err.empty()) {
-                    MessageBoxW(hWnd, L"装好了。不用重启、不用点确定——两秒内主程序右上角就会自己多出「代码块」按钮。\n\n"
-                                      L"点它，编辑区那块直接换成积木画布，标签页、工具栏、输出区都在原位。",
-                                L"代码块组件", MB_OK | MB_ICONINFORMATION);
+                    std::wstring dllp = AppDirPath() + L"\\components\\blocks\\blocks.dll";
+                    if (GetFileAttributesW(dllp.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        MessageBoxW(hWnd, L"清单装上了，但还缺 blocks.dll（积木本体）。\n\n"
+                                          L"重装一次安装包就会补上，装完这里再点一下就好。",
+                                    L"代码块组件", MB_OK | MB_ICONWARNING);
+                    } else {
+                        MessageBoxW(hWnd, L"装好了。不用重启、不用点确定——两秒内主程序右上角就会自己多出「代码块」按钮。\n\n"
+                                          L"点它，编辑区那块直接换成积木画布，标签页、工具栏、输出区都在原位。",
+                                    L"代码块组件", MB_OK | MB_ICONINFORMATION);
+                    }
                 } else {
                     std::wstring m = L"没装上：" + err;
                     MessageBoxW(hWnd, m.c_str(), L"组件", MB_OK | MB_ICONWARNING);

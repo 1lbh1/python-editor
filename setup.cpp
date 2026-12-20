@@ -71,6 +71,7 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 #define RES_SHELL   111   // 命令行入口 PyEditShell.exe，双击直接进 Python
 #define RES_RESCUE  112   // 应急修复程序 PyEditRescue.exe：装完打不开时双击它，自动重装或回退
 #define RES_CHECK   113   // 完整性校验程序 PyEditCheck.exe：只负责算哈希、写一个比特
+#define RES_BLOCKS  114   // 「代码块」组件的积木视图（blocks.dll），装到 components\blocks
 #define RES_CORE    109   // 自带核心动态库 pyedit_core.dll   // 独立卸载程序（垃圾桶图标，装的时候释放成 Uninstall.exe）
 #define RES_PYRT    200   // 内置 Python 运行时（runtime.zip，11 MB）
 #define RT_RCDATA_ID 10
@@ -1114,6 +1115,12 @@ static bool DoInstall(const std::wstring& dir) {
         EnsureComponent(g_hInst, RES_LIBMGR,    dir + L"\\PyLibMgr.exe",  L"PyLibMgr.exe",  bad);
         EnsureComponent(g_hInst, RES_SHELL,     dir + L"\\PyEditShell.exe", L"PyEditShell.exe", bad);
         EnsureCoreDll(g_hInst, RES_CORE,       dir + L"\\pyedit_core.dll", bad);
+        // 「代码块」组件的本体：DLL 跟着安装包一起放，清单（manifest.json）才由设置页按需下载
+        {
+            std::wstring bd = dir + L"\\components\\blocks";
+            SHCreateDirectoryExW(NULL, bd.c_str(), NULL);
+            EnsureCoreDll(g_hInst, RES_BLOCKS, bd + L"\\blocks.dll", bad);
+        }
         if (!bad.empty()) g_verBad = bad;   // 只记录，不打断安装：装完再提示，别把用户卡在半路
     }
     SetProgress(g_hProg, 100);

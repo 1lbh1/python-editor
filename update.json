@@ -1,1 +1,1 @@
-{"ver": "1.7.6", "setup": "https://aka.doubaocdn.com/s/cK82oJIHeY", "page": "https://github.com/1lbh1/python-editor", "note": "代码块不再整页切：只把代码区换成积木画布，标签栏/工具栏/输出区原位；离线模式全程断网、联网项全灰；组件装完不用重启", "sha256": "c22807b21dc5d98ff75148a806c02676a0740ab69b44ed0bf49f282eb7784e22", "size": 14839808}
+{"ver": "2.0.0", "setup": "https://aka.doubaocdn.com/s/RXVIwdw2C5", "page": "https://github.com/1lbh1/python-editor", "note": "2.0.0 正式版：修检查更新弹窗 100% 乱码的根因（UTF-8 被逐字节当宽字符），清单解析按真转义走", "sha256": "f404bed13d2e9a4252c2ad133db19808cae0109b629f1cf9353efce64e548280", "size": 14841344}

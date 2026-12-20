@@ -8648,9 +8648,28 @@ static std::string JsonField(const std::string& js, const char* key) {
     skipWs(p);
     if (p >= js.size() || js[p] != '"') return std::string();
     p++;
-    size_t e = js.find('"', p);
-    if (e == std::string::npos) return std::string();
-    return js.substr(p, e - p);
+    // 按真转义逐字符取，不能直接 find('"')：note 里一个 \n 或 \" 就会把整段截断
+    std::string o;
+    while (p < js.size() && js[p] != '"') {
+        if (js[p] == '\\' && p + 1 < js.size()) {
+            char e = js[p + 1];
+            if (e == 'n') o += '\n';
+            else if (e == 'r') o += '\r';
+            else if (e == 't') o += '\t';
+            else if (e == 'u' && p + 5 < js.size()) {
+                char hx[5] = { js[p + 2], js[p + 3], js[p + 4], js[p + 5], 0 };
+                int cp = (int)strtol(hx, NULL, 16);
+                // 基本多文种平面内的转成 UTF-8，超出范围的按 '?' 处理（公告里用不到）
+                if (cp < 0x80) o += (char)cp;
+                else if (cp < 0x800) { o += (char)(0xC0 | (cp >> 6)); o += (char)(0x80 | (cp & 0x3F)); }
+                else { o += (char)(0xE0 | (cp >> 12)); o += (char)(0x80 | ((cp >> 6) & 0x3F)); o += (char)(0x80 | (cp & 0x3F)); }
+                p += 6;
+                continue;
+            } else o += e;
+            p += 2;
+        } else o += js[p++];
+    }
+    return o;
 }
 
 // ---- 自动更新：网络丢后台线程，界面的事全回主线程做 ----
@@ -8792,7 +8811,7 @@ static void HandleUpdateJson(const std::string& plain, bool interactive) {
         if (interactive) MessageBoxW(g_hMain, L"更新信息格式不对。", L"检查更新", MB_ICONWARNING);
         return;
     }
-    std::wstring wnew(newest.begin(), newest.end());
+    std::wstring wnew = BytesToWideUtf8(newest.data(), (int)newest.size());
     if (VerCmpNum(newest, NarrowAscii(APP_VERSION)) <= 0) {
         if (interactive)
             MessageBoxW(g_hMain, (L"已经是最新版本 " + std::wstring(APP_VERSION) + L"。").c_str(),
@@ -8803,7 +8822,9 @@ static void HandleUpdateJson(const std::string& plain, bool interactive) {
     std::string setupUrl = JsonField(plain, "setup");
     std::string note8 = JsonField(plain, "note");
     g_updSha = JsonField(plain, "sha256");     // 老清单没这个字段就留空，只做大小校验
-    std::wstring note(note8.begin(), note8.end());
+    // 清单是 UTF-8：以前把每个字节单独当 wchar 塞进去，一个汉字变三个怪字，
+    // 所以只要 note 里有中文就 100% 乱码。这里按 UTF-8 正经解码。
+    std::wstring note = note8.empty() ? std::wstring() : BytesToWideUtf8(note8.data(), (int)note8.size());
     // 已经点过「忽略此版本」：自动检查就别再烦他（手动点「检查更新」还是会提示）
     if (!interactive && newest == LoadIgnoredVer()) return;
 

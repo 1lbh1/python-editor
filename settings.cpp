@@ -9,6 +9,8 @@
 #include <wininet.h>
 #include <string>
 #include <vector>
+#include <cstdio>
+#include <ctime>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -1323,6 +1325,14 @@ static int HttpReq(const wchar_t* method, const std::wstring& url, const std::st
     std::string urlA = WideToUtf8(url);
     HINTERNET inet = InternetOpenW(L"PyEdit/1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!inet) { NetLog("InternetOpen", urlA.c_str(), (int)GetLastError()); return 0; }
+    // 断网别耗人：WinINet 默认连 60 秒、收 30 秒，一台连着 WiFi 但没外网的机器
+    // 能让「同步中…」转到几分钟。这里压到「连 6 秒、收发 12 秒」，没网就立刻报没网。
+    {
+        DWORD toConnect = 6000, toIO = 12000;
+        InternetSetOptionW(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &toConnect, sizeof(toConnect));
+        InternetSetOptionW(inet, INTERNET_OPTION_SEND_TIMEOUT, &toIO, sizeof(toIO));
+        InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &toIO, sizeof(toIO));
+    }
     int code = 0;
     HINTERNET conn = InternetConnectW(inet, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT,
                                       NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
@@ -1456,14 +1466,27 @@ static std::string ReadAllFileA(const std::wstring& path) {
     return out;
 }
 
-static bool WriteAllFileA(const std::wstring& path, const std::string& data) {
+static bool WriteRawFileA(const std::wstring& path, const std::string& data) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return false;
     DWORD wr = 0;
-    bool ok = (WriteFile(f, data.data(), (DWORD)data.size(), &wr, NULL) != 0);
+    bool ok = (WriteFile(f, data.data(), (DWORD)data.size(), &wr, NULL) != 0) &&
+              (wr == (DWORD)data.size());
     CloseHandle(f);
     return ok;
+}
+
+// 先写 .tmp 再整份换上去：写到一半断电、或者杀软正盯着文件，
+// 原来的 CREATE_ALWAYS 会把 feedback.db 截成空文件，之前的反馈就全没了
+static bool WriteAllFileA(const std::wstring& path, const std::string& data) {
+    std::wstring tmp = path + L".tmp";
+    if (WriteRawFileA(tmp, data)) {
+        if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        DeleteFileW(tmp.c_str());   // 换不过去（目标被占用之类）就走老路
+    }
+    return WriteRawFileA(path, data);
 }
 
 struct FbRow { int id; std::string ts, ver, os, text; int st; std::string img; };
@@ -1520,7 +1543,8 @@ static int FbDbAdd(const std::string& ver, const std::string& os, const std::str
     FbRow r;
     r.id = maxId + 1; r.ts = ts; r.ver = ver; r.os = os; r.st = 0; r.text = text;
     rows.push_back(r);
-    WriteAllFileA(path, FbRowsText(rows));
+    // 落盘失败要如实告诉调用方（返回 0），别嘴上说"已存进本地反馈库"、其实一条没写
+    if (!WriteAllFileA(path, FbRowsText(rows))) return 0;
     return r.id;
 }
 
@@ -1565,6 +1589,30 @@ static int FbDbPending() {
     return n;
 }
 
+// 库里有没有一条「同样的内容、还没发出去」的：断网时用户习惯性猛点发送，
+// 以前每点一次就多一条一模一样的，一个没网的晚上能攒出十几条重复反馈。
+// 只认一小时内那几条——真过了一阵子又碰到同一个 bug，还是该记一笔新时间。
+static long long FbTsSec(const std::string& ts) {
+    int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
+    if (sscanf_s(ts.c_str(), "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &mi, &s) != 6) return -1;
+    struct tm t;
+    ZeroMemory(&t, sizeof(t));
+    t.tm_year = Y - 1900; t.tm_mon = M - 1; t.tm_mday = D;
+    t.tm_hour = h; t.tm_min = mi; t.tm_sec = s; t.tm_isdst = -1;
+    return (long long)mktime(&t);
+}
+
+static int FbDbFindPending(const std::string& text) {
+    std::vector<FbRow> all = FbParse(ReadAllFileA(FbDbPath()));
+    long long now = (long long)time(NULL);
+    for (size_t i = all.size(); i-- > 0;) {
+        if (all[i].st != 0 || all[i].text != text) continue;
+        long long t = FbTsSec(all[i].ts);
+        if (t > 0 && now >= t && now - t <= 3600) return all[i].id;
+    }
+    return 0;
+}
+
 static const std::wstring kFbDbApi  = L"https://api.github.com/repos/1lbh1/python-editor/contents/feedback.db";
 static const std::wstring kFbFixApi = L"https://api.github.com/repos/1lbh1/python-editor/contents/fixed.txt";
 
@@ -1591,7 +1639,9 @@ static std::string FbSyncNow(bool upload) {
     std::string token = std::string(kFbTokA) + kFbTokB;
     if (token.empty()) return "NOBUILD";
     std::string bodyOut;
-    if (HttpReq(L"GET", kFbFixApi + L"?ref=feedback", "", token, bodyOut) == 200) {
+    int fc = HttpReq(L"GET", kFbFixApi + L"?ref=feedback", "", token, bodyOut);
+    if (fc == 0) return "NET";   // 第一个请求就没网，后面十几秒一个的都别再撞了
+    if (fc == 200) {
         std::string txt = B64Dec(JsonStrField(bodyOut, "content"));
         std::vector<int> ids;
         size_t p = 0;
@@ -1618,7 +1668,8 @@ static std::string FbSyncNow(bool upload) {
             std::string bin = ReadAllFileA(imgPath);
             if (bin.empty()) continue;
             std::wstring api = L"https://api.github.com/repos/1lbh1/python-editor/contents/fbimg/" + wname;
-            GhPutText(api, bin, "feedback-image", token, true);
+            int ic = GhPutText(api, bin, "feedback-image", token, true);
+            if (ic == 0) return "NET";   // 传到一半掉网，直接收工，别一张一张耗
         }
     }
 
@@ -1732,15 +1783,28 @@ static void PickImage(HWND h) {
 static DWORD WINAPI FbThread(LPVOID) {
     std::string* res = new std::string(FbSyncNow(true));
     int okFlag = (*res == "OK") ? 1 : 0;
-    PostMessageW(g_hFb, WM_FB_DONE, (WPARAM)okFlag, (LPARAM)res);
+    HWND fb = g_hFb;
+    // 传的过程中用户把反馈窗关了：别再往一个死句柄上抛消息，内存也顺手放掉
+    if (fb && IsWindow(fb)) PostMessageW(fb, WM_FB_DONE, (WPARAM)okFlag, (LPARAM)res);
+    else delete res;
     return 0;
 }
 
 static void DoSend(HWND h, const std::string& u8) {
     // 先落进本机反馈库（网络挂了也丢不了），再起线程把整库传上去
-    std::string ver, os;
-    CurVerOs(ver, os);
-    int id = FbDbAdd(ver, os, u8);
+    // 同一条内容点第二次（上次断网失败）就复用库里那条，不再叠一条重复的
+    int id = FbDbFindPending(u8);
+    if (id <= 0) {
+        std::string ver, os;
+        CurVerOs(ver, os);
+        id = FbDbAdd(ver, os, u8);
+        if (id <= 0) {
+            MessageBoxW(h, L"本地反馈库写不进去（磁盘满、没权限，或者杀软锁住了 feedback.db）。\n\n"
+                           L"内容先别关窗口，把这段复制到别处存着，或者发 GitHub 的反馈页。",
+                        L"反馈", MB_ICONWARNING);
+            return;
+        }
+    }
     if (!g_fbImgFile.empty()) {
         std::wstring name = g_fbImgFile.substr(g_fbImgFile.rfind(L'\\') + 1);
         size_t dot = name.rfind(L'.');
@@ -1804,8 +1868,12 @@ static void SubmitFeedback(HWND h) {
     std::string body = u8.size() > 1200 ? u8.substr(0, 1200) + "\n(后面太长，已截断，完整内容在本地反馈库)" : u8;
     std::wstring url = L"https://github.com/1lbh1/python-editor/issues/new?title=feedback&body=" + UrlEnc(body);
     ShellExecuteW(h, L"open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
-    wchar_t msg[256];
-    swprintf_s(msg, L"已存进本地反馈库（第 %d 条）。\n\n浏览器里会打开提交页，点「Submit new issue」就发出去了。", id);
+    wchar_t msg[300];
+    if (id > 0)
+        swprintf_s(msg, L"已存进本地反馈库（第 %d 条）。\n\n浏览器里会打开提交页，点「Submit new issue」就发出去了。", id);
+    else
+        swprintf_s(msg, L"本地反馈库没写进去（磁盘满、没权限，或者杀软锁住了 feedback.db）。\n\n"
+                        L"浏览器里会打开提交页，点「Submit new issue」一样能发出去。");
     MessageBoxW(h, msg, L"反馈", MB_ICONINFORMATION);
     DestroyWindow(h);
 }
@@ -2585,7 +2653,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     ParseVerArg(cmdLine);
     // 双击「同步反馈.bat」走这里：只同步反馈库，不开设置窗
     if (cmdLine && (wcsstr(cmdLine, L"/syncfb") || wcsstr(cmdLine, L"/SYNCFB"))) {
+        HCURSOR oldCur = SetCursor(LoadCursor(NULL, IDC_WAIT));   // 没网要等几秒，别像死掉了
         std::string r = FbSyncNow(true);
+        SetCursor(oldCur);
         std::wstring msg;
         if (r == "OK") msg = L"反馈库已同步。";
         else if (r == "NET") msg = L"连不上 GitHub，等会儿再双击一次。";

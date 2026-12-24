@@ -16,6 +16,10 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <richedit.h>
+#include <objbase.h>
+#include <richole.h>
+#include <tom.h>
+#include <sys/stat.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shellapi.h>
@@ -421,6 +425,7 @@ static PROCESS_INFORMATION g_pi;
 static bool g_running = false;
 static void PumpUI();
 static HANDLE g_hReadPipe = NULL;
+static DWORD  g_runSeq = 0;           // 每次运行递增：上一轮的结束消息绝不能停掉这一轮
 
 // ---------------- 小工具 ----------------
 static void Log(const wchar_t* fmt, ...) {
@@ -428,7 +433,14 @@ static void Log(const wchar_t* fmt, ...) {
     GetTempPathW(MAX_PATH, path);
     wcscat_s(path, L"pyedit_log.txt");
     FILE* f = NULL;
-    _wfopen_s(&f, path, L"a, ccs=UTF-8");
+    struct _stat64 st;
+    if (_wstat64(path, &st) == 0 && st.st_size > 2 * 1024 * 1024) {
+        // 临时诊断日志超过 2MB 就重开一份，别陪用户跑几年把盘吃满
+        f = NULL;
+        _wfopen_s(&f, path, L"w, ccs=UTF-8");
+    } else {
+        _wfopen_s(&f, path, L"a, ccs=UTF-8");
+    }
     if (!f) return;
     va_list ap;
     va_start(ap, fmt);
@@ -436,6 +448,14 @@ static void Log(const wchar_t* fmt, ...) {
     va_end(ap);
     fwprintf(f, L"\n");
     fclose(f);
+}
+
+// 后台线程句柄用完立刻关：线程结束以后系统才能回收它的内核对象，别留着攒句柄
+static bool RunDetached(LPTHREAD_START_ROUTINE fn, LPVOID arg) {
+    HANDLE h = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    if (!h) return false;
+    CloseHandle(h);
+    return true;
 }
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -511,50 +531,71 @@ static std::wstring ACPToWide(const std::string& s, UINT cp) {
 }
 
 static bool ReadWholeFile(const std::wstring& path, std::string& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+    out.clear();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz;
-    GetFileSizeEx(h, &sz);
-    if (sz.QuadPart > 32LL * 1024 * 1024) { CloseHandle(h); return false; }
-    out.assign((size_t)sz.QuadPart, '\0');
-    DWORD read = 0;
-    if (!out.empty()) {
-        if (!ReadFile(h, &out[0], (DWORD)out.size(), &read, NULL)) { CloseHandle(h); return false; }
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 ||
+        sz.QuadPart > 32LL * 1024 * 1024) { CloseHandle(h); return false; }
+    out.reserve((size_t)sz.QuadPart);
+    char buf[65536];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, buf, sizeof(buf), &got, NULL)) {
+            // 网络盘 / 同步盘读到一半出错时，绝不能让半截内容冒充整文件，回头把原文覆盖掉
+            out.clear();
+            CloseHandle(h);
+            return false;
+        }
+        if (got == 0) break;
+        out.append(buf, got);
+        if (out.size() > 32u * 1024u * 1024u) { out.clear(); CloseHandle(h); return false; }
     }
-    out.resize((size_t)read);
     CloseHandle(h);
     return true;
 }
 
 static bool WriteWholeFile(const std::wstring& path, const std::string& data) {
-    // 先写临时文件再原子替换：写到一半被杀（安装器强杀、断电）不会留下半截文件，
-    // 把原来的会话/设置弄坏；多开时也只会“后写的赢”，不会互相写花。
-    std::wstring tmp = path + L".tmp";
+    // 先写独立临时文件再原子替换：临时名带 PID + 线程号，两个窗口同时存盘互不抢 .tmp；
+    // 必须核对写入字节数，写一半出错绝不 MoveFile 覆盖掉磁盘上的原文
+    std::wstring tmp = path + L".tmp" + std::to_wstring(GetCurrentProcessId()) +
+                       L"_" + std::to_wstring(GetCurrentThreadId());
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        // 临时文件建不出来（只读目录之类）：退回直接写，别让功能整个失效
-        h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL,
-                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        DWORD w2 = 0;
-        bool ok2 = data.empty() || WriteFile(h, data.data(), (DWORD)data.size(), &w2, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        BOOL ok = TRUE;
+        size_t off = 0;
+        while (off < data.size()) {
+            DWORD chunk = (DWORD)((data.size() - off) > 1024u * 1024u ? 1024u * 1024u : (data.size() - off));
+            written = 0;
+            ok = WriteFile(h, data.data() + off, chunk, &written, NULL);
+            if (!ok || written != chunk) { ok = FALSE; break; }
+            off += written;
+        }
         CloseHandle(h);
-        return ok2;
-    }
-    DWORD written = 0;
-    bool ok = true;
-    if (!data.empty()) {
-        if (!WriteFile(h, data.data(), (DWORD)data.size(), &written, NULL)) ok = false;
-    }
-    CloseHandle(h);
-    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+        if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        // 目标被别的程序短暂占用时不拿半截文件冒险，清掉临时文件报失败
         DeleteFileW(tmp.c_str());
         return false;
     }
-    return true;
+    // 临时文件建不出来（只读目录之类）才退回直接写，同样核对每个分块的字节数
+    h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    size_t off = 0;
+    while (off < data.size()) {
+        DWORD chunk = (DWORD)((data.size() - off) > 1024u * 1024u ? 1024u * 1024u : (data.size() - off));
+        DWORD written = 0;
+        if (!WriteFile(h, data.data() + off, chunk, &written, NULL) || written != chunk) { ok = false; break; }
+        off += written;
+    }
+    CloseHandle(h);
+    return ok;
 }
 
 // ---------------- 加密文件（AES-256-CBC，文件头 PYENC01） ----------------
@@ -749,6 +790,7 @@ static void SetEditText(const std::wstring& text) {
 // ---------------- 日志文件 ----------------
 static HANDLE g_logFile = INVALID_HANDLE_VALUE;
 static std::wstring g_logPath;
+static size_t g_logBytes = 0;
 
 static std::wstring ResolveLogDir() {
     wchar_t self[MAX_PATH];
@@ -787,9 +829,14 @@ static void InitLog() {
     g_logFile = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_logFile != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz;
+        if (GetFileSizeEx(g_logFile, &sz)) g_logBytes = (size_t)sz.QuadPart;
+    }
 }
 
-static size_t g_logBytes = 0;
+static std::string g_logPending;
+static void FlushLogPending(bool force);
 
 static void LogText(const std::wstring& text) {
     if (g_logFile == INVALID_HANDLE_VALUE || text.empty()) return;
@@ -813,14 +860,17 @@ static void LogText(const std::wstring& text) {
     }
     // 批量落盘：以前每行一次 WriteFile，脚本狂 print 时一秒几万次系统调用，
     // 主线程全耗在写盘上，界面直接冻住（点停止都没反应）
-    static std::string pending;
-    if (!out.empty()) pending += out;
-    if (pending.size() >= 64u * 1024u) {
-        DWORD wrote = 0;
-        WriteFile(g_logFile, pending.data(), (DWORD)pending.size(), &wrote, NULL);
-        g_logBytes += wrote;
-        pending.clear();
-    }
+    g_logPending += out;
+    FlushLogPending(false);
+}
+
+static void FlushLogPending(bool force) {
+    if (g_logFile == INVALID_HANDLE_VALUE || g_logPending.empty()) return;
+    if (!force && g_logPending.size() < 64u * 1024u) return;
+    DWORD wrote = 0, want = (DWORD)g_logPending.size();
+    if (WriteFile(g_logFile, g_logPending.data(), want, &wrote, NULL)) g_logBytes += wrote;
+    if (wrote == want || force || g_logPending.size() > 1024u * 1024u)
+        g_logPending.clear();
 }
 
 
@@ -828,7 +878,7 @@ static void LogText(const std::wstring& text) {
 static DWORD g_outFollowHold = 0;   // 用户手动上翻时，暂停 2.5 秒自动跟随
 // 本轮运行的完整输出（界面只留尾巴，复制日志用这份全的；日志文件里另有一份）
 static std::wstring g_outAll;
-static const size_t kOutAllMax = 2u * 1024 * 1024;
+static const size_t kOutAllMax = 512u * 1024;   // 最多留最近 512K 字符（约 1MB 内存），够复制报错栈了
 static WNDPROC g_oldOutProc = NULL;
 // 程序自己发起的滚动不算“用户在上翻”，否则每刷一次日志都会把自己锁住 2.5 秒不动
 static volatile LONG g_outSelfScroll = 0;
@@ -906,7 +956,8 @@ static void AppendOutput(const std::wstring& text) {
     if (!g_hOut) return;
     LogText(text);
     g_outAll += text;
-    if (g_outAll.size() > kOutAllMax) {
+    // 攒到 1.25 倍才裁回上限：别每来一小批就搬 1MB 字符串（以前每次追加都在做 O(N) memmove）
+    if (g_outAll.size() > kOutAllMax + kOutAllMax / 4) {
         size_t cut = g_outAll.size() - kOutAllMax;
         size_t nl = g_outAll.find(L'\n', cut);
         g_outAll.erase(0, (nl == std::wstring::npos) ? cut : nl + 1);
@@ -1243,6 +1294,37 @@ static bool InList(const wchar_t* s, int n, const wchar_t** list, int count) {
 static bool IsIdentStart(wchar_t c) { return iswalpha(c) || c == L'_' || (unsigned)c > 0x2E7F; }
 static bool IsIdentChar(wchar_t c) { return iswalnum(c) || c == L'_' || (unsigned)c > 0x2E7F; }
 
+// RichEdit 直接 EM_SETCHARFORMAT 会把每次高亮的几十上百次改色全塞进撤销栈：
+// 一是 Ctrl+Z 先撤销一堆颜色再轮到文字，二是长文档敲一会儿撤销栈就吃掉几十上百 MB。
+// 通过 ITextDocument::Undo(tomFalse/tomTrue) 暂停撤销记录，颜色照改、撤销栈干净。
+static ITextDocument* g_tom = NULL;
+static size_t g_hlCacheSize = (size_t)-1;
+static unsigned g_hlCacheHash = 0;
+static void ResetHighlightCache() { g_hlCacheSize = (size_t)-1; }
+static bool TomTryInit() {
+    if (g_tom || !g_hEdit) return g_tom != NULL;
+    IRichEditOle* ole = NULL;
+    if (SendMessageW(g_hEdit, EM_GETOLEINTERFACE, 0, (LPARAM)&ole) == 0 || !ole) return false;
+    static const GUID kIidTextDoc =
+        {0x8cc497c0, 0xa1df, 0x11ce, {0x80, 0x98, 0x00, 0xaa, 0x00, 0x47, 0xbe, 0x5d}};
+    ITextDocument* doc = NULL;
+    HRESULT hr = ole->QueryInterface(kIidTextDoc, (void**)&doc);
+    ole->Release();
+    if (FAILED(hr) || !doc) return false;
+    g_tom = doc;
+    return true;
+}
+
+struct UndoSuspend {
+    bool active;
+    UndoSuspend() : active(false) {
+        if (TomTryInit() && g_tom->Undo(tomFalse, NULL) == S_OK) active = true;
+    }
+    ~UndoSuspend() {
+        if (active && g_tom) g_tom->Undo(tomTrue, NULL);
+    }
+};
+
 static void ApplyColor(int a, int b, COLORREF col) {
     CHARRANGE cr;
     cr.cpMin = (LONG)a;
@@ -1257,6 +1339,8 @@ static void ApplyColor(int a, int b, COLORREF col) {
 }
 
 static void ApplyBaseFormat() {
+    UndoSuspend uScope;
+    BOOL modSave = (BOOL)SendMessageW(g_hEdit, EM_GETMODIFY, 0, 0);
     CHARRANGE selSave;
     ZeroMemory(&selSave, sizeof(selSave));
     SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&selSave);
@@ -1280,6 +1364,7 @@ static void ApplyBaseFormat() {
     // SCF_ALL 前把整篇选了一遍，这里必须还原，否则一改主题/字号整篇文字都是选中态
     SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&selSave);
     SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
+    SendMessageW(g_hEdit, EM_SETMODIFY, modSave, 0);
 }
 
 static volatile bool g_fmtBusy = false;
@@ -1295,23 +1380,29 @@ static void Highlight() {
     std::wstring text = GetEditText();
     if (text.size() > 150000) return;
     if (text.empty()) return;
+    UndoSuspend uScope;
 
     // 文本没变就别重新着色：光标移动、点选、滚动都会把高亮定时器叫起来，
     // 每次都整篇重刷字符格式，文档一长就卡、拖动时出残影。
     {
-        static size_t s_hlSize = (size_t)-1;
-        static unsigned s_hlHash = 0;
+        size_t& s_hlSize = g_hlCacheSize;
+        unsigned& s_hlHash = g_hlCacheHash;
         unsigned hh = 2166136261u;
         for (size_t k = 0; k < text.size(); k++) {
             hh ^= (unsigned)text[k];
             hh *= 16777619u;
         }
+        // 主题换色后文本没变也得重刷：把配色一起混进指纹
+        hh ^= (unsigned)C_TEXT * 2654435761u;
+        hh ^= (unsigned)H_KEYWORD * 40503u;
+        hh ^= (unsigned)H_STRING * 7919u;
         if (text.size() == s_hlSize && hh == s_hlHash) return;
         s_hlSize = text.size();
         s_hlHash = hh;
     }
 
     SendMessageW(g_hEdit, WM_SETREDRAW, FALSE, 0);
+    BOOL modSave = (BOOL)SendMessageW(g_hEdit, EM_GETMODIFY, 0, 0);
 
     CHARRANGE selSave;
     SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&selSave);
@@ -1422,6 +1513,7 @@ static void Highlight() {
     }
     // 选回光标后 RichEdit 可能把视图滚回插入点；这里最后再压一次原滚动位置
     SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
+    SendMessageW(g_hEdit, EM_SETMODIFY, modSave, 0);
     SendMessageW(g_hEdit, WM_SETREDRAW, TRUE, 0);
     // 颜色是逐字符改的，只 invalidate 脏区会留下旧色块（表现为文字闪烁/发花）
     RedrawWindow(g_hEdit, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
@@ -1546,6 +1638,7 @@ static void PushDocToEditor(int idx) {
     g_loading = true;
     g_filePath = d.path;
     g_modified = d.modified;
+    ResetHighlightCache();
     SendMessageW(g_hEdit, WM_SETTEXT, 0, (LPARAM)d.text.c_str());
     SendMessageW(g_hEdit, EM_EMPTYUNDOBUFFER, 0, 0);
     SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
@@ -2468,31 +2561,42 @@ static void SaveSession(bool force = false) {
     sprintf(buf, "cur=%d\npage=%d\nn=%d\n", g_curDoc, (g_page == 1 ? 1 : 0), (int)g_docs.size());
     out += buf;
     for (size_t i = 0; i < g_docs.size(); i++) {
-        Doc& d = g_docs[i];
+        const Doc& d = g_docs[i];
         std::string p8 = WideToUtf8(d.path);
         std::string n8 = WideToUtf8(d.name);
-        std::string t8 = WideToUtf8(d.text);
-        if (t8.size() > 4u * 1024 * 1024) t8.clear();   // 超大文件只记路径
-        sprintf(buf, "path=%d\n", (int)p8.size()); out += buf; out += p8 + "\n";
-        sprintf(buf, "name=%d\n", (int)n8.size()); out += buf; out += n8 + "\n";
-        sprintf(buf, "dirty=%d\nsel=%d,%d\n", d.modified ? 1 : 0, (int)d.selStart, (int)d.selEnd);
+        // 磁盘上已有的干净文件恢复时直接从磁盘读：以前把全文塞进 session，再把整份 UTF-8
+        // 留在 g_sessLast 里当比对缓存，十几个标签就白多吃一倍内存、每 20 秒全量编码一遍
+        bool omitText = (!d.path.empty() && !d.modified && d.text.size() > 128u * 1024u);
+        int trunc = 0;
+        std::string t8;
+        if (!omitText) {
+            t8 = WideToUtf8(d.text);
+            if (t8.size() > 4u * 1024 * 1024) { t8.clear(); trunc = 1; }  // 恢复时退回磁盘原文，绝不恢复成空白文件
+        }
+        out += "path=" + std::to_string((int)p8.size()) + "\n" + p8 + "\n";
+        out += "name=" + std::to_string((int)n8.size()) + "\n" + n8 + "\n";
+        sprintf(buf, "dirty=%d\nsel=%d,%d\nflags=%d,%d\ntextlen=%d\n",
+                (d.modified && !omitText) ? 1 : 0, (int)d.selStart, (int)d.selEnd,
+                d.encrypted ? 1 : 0, trunc, (int)t8.size());
         out += buf;
-        sprintf(buf, "textlen=%d\n", (int)t8.size()); out += buf; out += t8 + "\n";
+        out += t8;
+        out += "\n";
     }
     if (g_sessSlot <= 0) return;
     std::wstring dst = SlotDataPath(g_sessSlot);
 
-    // 只有一个空白未命名标签：没什么可恢复的，别在磁盘上留垃圾
-    {
-        bool trivial = g_docs.size() == 1 && g_docs[0].path.empty() &&
-                       !g_docs[0].modified && g_docs[0].text.empty();
-        if (trivial) { DeleteFileW(dst.c_str()); g_sessLast.clear(); return; }
+    bool trivial = g_docs.size() == 1 && g_docs[0].path.empty() &&
+                   !g_docs[0].modified && g_docs[0].text.empty();
+    if (trivial) {
+        DeleteFileW(dst.c_str());
+        g_sessLast.clear();
+        return;
     }
-    // 定时落盘：内容没变就不写，省 IO
     if (!force && out == g_sessLast) return;
-    g_sessLast = out;
-    WriteWholeFile(dst, out);
-    SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_HIDDEN);
+    if (WriteWholeFile(dst, out)) {
+        g_sessLast.swap(out);   // swap 不额外分配，旧字符串立刻释放
+        SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_HIDDEN);
+    }
 }
 
 static int SessInt(const std::string& line, const char* key, int dv) {
@@ -2501,7 +2605,45 @@ static int SessInt(const std::string& line, const char* key, int dv) {
     return atoi(line.c_str() + k.size());
 }
 
+static std::wstring DecodePlainForRestore(const std::string& raw) {
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+        (unsigned char)raw[2] == 0xBF)
+        return BytesToWideUtf8(raw.data() + 3, (int)raw.size() - 3);
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        std::wstring w((raw.size() - 2) / 2, L'\0');
+        if (!w.empty()) memcpy(&w[0], raw.data() + 2, w.size() * 2);
+        return w;
+    }
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFE && (unsigned char)raw[1] == 0xFF) {
+        size_t cnt = (raw.size() - 2) / 2;
+        std::wstring w(cnt, L'\0');
+        const unsigned char* p = (const unsigned char*)raw.data() + 2;
+        for (size_t i = 0; i < cnt; i++) w[i] = (wchar_t)((p[i * 2] << 8) | p[i * 2 + 1]);
+        return w;
+    }
+    // 严格 UTF-8 先试，含 BOM 以外的坏字节才按中文系统 GBK 兜底（跟 LoadFileFromPath 一致）
+    int u8len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(), NULL, 0);
+    std::wstring t;
+    if (!raw.empty() && u8len > 0) {
+        t.resize((size_t)u8len);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(), &t[0], u8len);
+    } else {
+        t = ACPToWide(raw, 936);
+    }
+    std::wstring conv;
+    conv.reserve(t.size() + 16);
+    for (size_t k = 0; k < t.size(); k++) {
+        if (t[k] == L'\r') {
+            if (k + 1 < t.size() && t[k + 1] == L'\n') continue;
+            conv += L"\r\n";
+        } else if (t[k] == L'\n') conv += L"\r\n";
+        else conv.push_back(t[k]);
+    }
+    return conv;
+}
+
 static bool RestoreSession() {
+    if (g_sessSlot <= 0) return false;
     std::string raw;
     if (!ReadWholeFile(SlotDataPath(g_sessSlot), raw)) return false;
     if (raw.compare(0, 12, "PYEDSESSION1") != 0) return false;
@@ -2518,7 +2660,7 @@ static bool RestoreSession() {
         return true;
     };
     auto blob = [&](int n, std::string& o) -> bool {
-        if (n < 0 || pos + (size_t)n > raw.size()) return false;
+        if (n < 0 || (size_t)n > 16u * 1024u * 1024u || pos + (size_t)n > raw.size()) return false;
         o = raw.substr(pos, (size_t)n);
         pos += (size_t)n;
         if (pos < raw.size() && raw[pos] == '\n') pos++;
@@ -2531,49 +2673,87 @@ static bool RestoreSession() {
     if (!line(l)) return false; n = SessInt(l, "n", 0);
     if (n <= 0 || n > 200) return false;
 
+    std::vector<Doc> parsed;
     bool bad = false;
-    for (int i = 0; i < n && !bad; i++) {
-        std::string p8, nm8, s8, t8;
-        int plen = 0, nlen = 0, dirty = 0, ss = 0, se = 0, tlen = 0;
-        if (!line(l)) { bad = true; break; } plen = SessInt(l, "path", 0);
-        if (!blob(plen, p8)) { bad = true; break; }
-        if (!line(l)) { bad = true; break; } nlen = SessInt(l, "name", 0);
-        if (!blob(nlen, nm8)) { bad = true; break; }
+    for (int i = 0; i < n; i++) {
+        std::string p8, nm8, t8;
+        int plen = 0, nlen = 0, dirty = 0, ss = 0, se = 0, tlen = 0, enc = 0, trunc = 0;
+        if (!line(l)) { bad = true; break; } plen = SessInt(l, "path", -1);
+        if (plen < 0 || !blob(plen, p8)) { bad = true; break; }
+        if (!line(l)) { bad = true; break; } nlen = SessInt(l, "name", -1);
+        if (nlen < 0 || !blob(nlen, nm8)) { bad = true; break; }
         if (!line(l)) { bad = true; break; } dirty = SessInt(l, "dirty", 0);
         if (!line(l)) { bad = true; break; }
-        {
-            std::string k = "sel=";
-            if (l.rfind(k, 0) == 0) {
-                sscanf_s(l.c_str() + k.size(), "%d,%d", &ss, &se);
+        if (l.rfind("sel=", 0) == 0) sscanf_s(l.c_str() + 4, "%d,%d", &ss, &se);
+        // 新版在 sel 后多一行 flags=enc,trunc；旧版直接是 textlen，这里兼容两种
+        if (!line(l)) { bad = true; break; }
+        if (l.rfind("flags=", 0) == 0) {
+            sscanf_s(l.c_str() + 6, "%d,%d", &enc, &trunc);
+            if (!line(l)) { bad = true; break; }
+        }
+        tlen = SessInt(l, "textlen", -1);
+        if (tlen < 0 || !blob(tlen, t8)) { bad = true; break; }
+
+        Doc d = {};
+        d.path = p8.empty() ? std::wstring() : BytesToWideUtf8(p8.data(), (int)p8.size());
+        d.name = nm8.empty() ? std::wstring() : BytesToWideUtf8(nm8.data(), (int)nm8.size());
+        if (d.name.empty() && !d.path.empty()) d.name = PathFindFileNameW(d.path.c_str());
+        if (d.name.empty()) d.name = L"未命名.py";
+        d.modified = (dirty != 0);
+        d.encrypted = (enc != 0);
+        d.selStart = ss; d.selEnd = se;
+        d.scroll.x = 0; d.scroll.y = 0;
+
+        bool haveText = false;
+        if (dirty != 0 && trunc == 0) {
+            // 有没保存的改动：会话里存的就是最新文本，绝不能用磁盘旧文件盖掉它
+            d.text = BytesToWideUtf8(t8.data(), (int)t8.size());
+            haveText = true;
+        } else if (!d.path.empty()) {
+            std::string disk;
+            if (ReadWholeFile(d.path, disk)) {
+                if (IsEncryptedBytes(disk) || LooksBinary(disk)) {
+                    d.encrypted = true;
+                    std::wstring pw;
+                    std::string plain;
+                    if (AskPassword(L"恢复加密的标签页，输入密码解密（取消则跳过这个文件）", pw) &&
+                        DecryptBytesAny(disk, pw, plain)) {
+                        d.password = pw;
+                        std::string conv = plain;
+                        d.text = BytesToWideUtf8(conv.data(), (int)conv.size());
+                        // 归一换行成 CRLF
+                        std::wstring c; c.reserve(d.text.size() + 16);
+                        for (size_t k = 0; k < d.text.size(); k++) {
+                            if (d.text[k] == L'\r') { if (k + 1 < d.text.size() && d.text[k + 1] == L'\n') continue; c += L"\r\n"; }
+                            else if (d.text[k] == L'\n') c += L"\r\n"; else c.push_back(d.text[k]);
+                        }
+                        d.text.swap(c);
+                        haveText = true;
+                    } else {
+                        // 取消密码绝不把密文当源码塞进去（一旦保存会把原文件毁成乱码）
+                        continue;
+                    }
+                } else {
+                    d.text = DecodePlainForRestore(disk);
+                    haveText = true;
+                }
             }
         }
-        if (!line(l)) { bad = true; break; } tlen = SessInt(l, "textlen", 0);
-        if (!blob(tlen, t8)) { bad = true; break; }
+        if (!haveText) d.text = BytesToWideUtf8(t8.data(), (int)t8.size());
 
-        std::wstring path = p8.empty() ? std::wstring() : BytesToWideUtf8(p8.data(), (int)p8.size());
-        std::wstring text = BytesToWideUtf8(t8.data(), (int)t8.size());
-        if (!path.empty() && dirty == 0) {
-            std::string disk;
-            if (ReadWholeFile(path, disk))
-                text = BytesToWideUtf8(disk.data(), (int)disk.size());
-        }
-        std::wstring nm = nm8.empty() ? std::wstring() : BytesToWideUtf8(nm8.data(), (int)nm8.size());
-        // 路径文件已经不在了：还保持标签，内容用内存里的
-        int idx = AddDoc(path, text, dirty != 0);
-        if (idx >= 0 && idx < (int)g_docs.size()) {
-            g_docs[idx].selStart = ss;
-            g_docs[idx].selEnd = se;
-            if (!nm.empty() && path.empty()) g_docs[idx].name = nm;
-        }
+        int cap = (int)d.text.size();
+        if (d.selStart < 0) d.selStart = 0; if (d.selStart > cap) d.selStart = cap;
+        if (d.selEnd < 0) d.selEnd = 0; if (d.selEnd > cap) d.selEnd = cap;
+        parsed.push_back(d);
     }
-    if (bad || g_docs.empty()) {
-        g_docs.clear();
-        g_curDoc = -1;
-        return false;
-    }
+    // 半截损坏也只保留已经完整读出来的标签，不再把整组现场全清掉
+    if (parsed.empty()) return false;
+    g_docs.swap(parsed);
+    g_untitledSeq = (int)g_docs.size() + 1;
     int k = cur < 0 ? 0 : cur;
     if (k >= (int)g_docs.size()) k = (int)g_docs.size() - 1;
-    SwitchToDoc(k);
+    g_curDoc = k;
+    PushDocToEditor(k);
     if (page == 1) ShowPage(1);
     return true;
 }
@@ -2945,7 +3125,19 @@ static void SavePrefs() {
 }
 
 // ---------------- Python 检测 ----------------
-static bool CaptureCmd(const std::wstring& cmd, std::wstring& outText) {
+// pip / PyInstaller 输出常是 GBK（没设 PYTHONIOENCODING 时），纯脚本输出又是 UTF-8：先严格 UTF-8，失败回 ANSI
+static std::wstring DecodeToolBytes(const char* p, size_t n) {
+    if (n == 0 || !p) return std::wstring();
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, (int)n, NULL, 0);
+    if (len > 0) {
+        std::wstring w((size_t)len, L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, (int)n, &w[0], len);
+        return w;
+    }
+    return ACPToWide(std::string(p, n), CP_ACP);
+}
+
+static bool CaptureCmd(const std::wstring& cmd, std::wstring& outText, DWORD timeoutMs = 60000) {
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = NULL;
@@ -2954,6 +3146,8 @@ static bool CaptureCmd(const std::wstring& cmd, std::wstring& outText) {
     HANDLE hR = NULL, hW = NULL;
     if (!CreatePipe(&hR, &hW, &sa, 0)) return false;
     SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+    HANDLE hNul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
@@ -2961,46 +3155,67 @@ static bool CaptureCmd(const std::wstring& cmd, std::wstring& outText) {
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = hW;
     si.hStdError = hW;
-    si.hStdInput = NULL;      // 只取输出，stdin 不需要
+    si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : NULL;
 
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
 
     std::wstring mutableCmd = cmd;
     BOOL ok = CreateProcessW(NULL, &mutableCmd[0], NULL, NULL, TRUE,
-                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, NULL, NULL, &si, &pi);
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                             NULL, NULL, &si, &pi);
     CloseHandle(hW);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
     if (!ok) { CloseHandle(hR); return false; }
+    ResumeThread(pi.hThread);
 
     char buf[8192];
-    DWORD got = 0;
     std::string acc;
-    // 轮询读管道：子进程挂住/不给数据时最多等 3 秒，绝不把界面拖死
+    bool timedOut = false;
     DWORD t0 = GetTickCount();
-    for (;;) {
-        DWORD avail = 0;
-        if (PeekNamedPipe(hR, NULL, 0, NULL, &avail, NULL) && avail) {
-            if (ReadFile(hR, buf, sizeof(buf), &got, NULL) && got > 0)
-                acc.append(buf, (size_t)got);
-            continue;
+    auto readAvail = [&]() {
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(hR, NULL, 0, NULL, &avail, NULL) || !avail) break;
+            DWORD want = avail > sizeof(buf) ? sizeof(buf) : avail;
+            DWORD got = 0;
+            if (!ReadFile(hR, buf, want, &got, NULL) || got == 0) break;
+            // 保留最近 16MB 上限：子进程疯了狂吐日志也不能把编辑器内存吃爆
+            if (acc.size() + got > 16u * 1024u * 1024u) {
+                size_t drop = acc.size() + got - 16u * 1024u * 1024u;
+                acc.erase(0, drop);
+            }
+            acc.append(buf, got);
         }
-        if (WaitForSingleObject(pi.hProcess, 60) == WAIT_OBJECT_0) {
-            while (ReadFile(hR, buf, sizeof(buf), &got, NULL) && got > 0)
-                acc.append(buf, (size_t)got);
+    };
+
+    for (;;) {
+        readAvail();
+        if (WaitForSingleObject(pi.hProcess, 30) == WAIT_OBJECT_0) {
+            // 孙进程可能还握着管道写端：非阻塞扫尾最多 300ms，绝不卡在 ReadFile 上等永远不来的 EOF
+            DWORD drainUntil = GetTickCount() + 300;
+            while (GetTickCount() < drainUntil) {
+                DWORD before = (DWORD)acc.size();
+                readAvail();
+                if ((DWORD)acc.size() == before) break;
+            }
+            readAvail();
             break;
         }
-        if (GetTickCount() - t0 > 3000) {
-            TerminateProcess(pi.hProcess, 0);
+        if ((GetTickCount() - t0) > timeoutMs) {
+            timedOut = true;
+            TerminateProcess(pi.hProcess, 1);
             break;
         }
     }
-    WaitForSingleObject(pi.hProcess, 200);
+    if (timedOut) WaitForSingleObject(pi.hProcess, 2000);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(hR);
 
-    outText = BytesToWideUtf8(acc.data(), (int)acc.size());
-    return true;
+    outText = DecodeToolBytes(acc.data(), acc.size());
+    if (timedOut) outText += L"\r\n[命令超时未结束，已强制中止]\r\n";
+    return !timedOut;
 }
 
 static std::wstring TrimStr(std::wstring s) {
@@ -3196,12 +3411,13 @@ static void StartPythonDetect(bool verbose) {
     InterlockedExchange(&g_pyAskBox, verbose ? 1 : 0);
     if (InterlockedCompareExchange(&g_pyBusy, 1, 0) != 0) return;
     if (g_hStatus) { g_statusForce = true; SetWindowTextW(g_hStatus, L"正在检测 Python…"); }
-    CreateThread(NULL, 0, PythonDetectThread, NULL, 0, NULL);
+    if (!RunDetached(PythonDetectThread, NULL)) InterlockedExchange(&g_pyBusy, 0);
 }
 
 // ---------------- 运行 ----------------
 static DWORD WINAPI ReaderThread(LPVOID param) {
     HANDLE hRead = (HANDLE)param;
+    if (!hRead) return 0;
     char buf[4096];
     DWORD got = 0;
     std::string acc;
@@ -3237,18 +3453,24 @@ static DWORD WINAPI ReaderThread(LPVOID param) {
         }
     }
     flush();
+    CloseHandle(hRead);   // 读端归读线程自己关，主线程不再跨线程强关正在 ReadFile 的句柄
     return 0;
 }
 
+struct RunWaitArg { HANDLE hProc; DWORD seq; };
 static DWORD WINAPI WaiterThread(LPVOID param) {
-    HANDLE hProc = (HANDLE)param;
+    RunWaitArg* wa = (RunWaitArg*)param;
+    if (!wa || !wa->hProc) { delete wa; return 0; }
+    HANDLE hProc = wa->hProc;
+    DWORD seq = wa->seq;
+    delete wa;
     WaitForSingleObject(hProc, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(hProc, &code);
-    // 进程退出时管道里往往还剩最后一截（最后几行 print），给读线程一点时间读干净再报完成，
-    // 否则主线程一收到 DONE 就关管道，尾部输出会被截掉
-    Sleep(150);
-    PostMessageW(g_hMain, WM_APP_DONE, (WPARAM)code, 0);
+    // 进程退出时管道里往往还剩最后一截（最后几行 print），给读线程一点时间读干净再报完成
+    Sleep(180);
+    PostMessageW(g_hMain, WM_APP_DONE, (WPARAM)code, (LPARAM)seq);
+    CloseHandle(hProc);
     return 0;
 }
 
@@ -3441,20 +3663,24 @@ static void RunScript() {
             DWORD ec = 0;
             if (GetExitCodeProcess(g_pi.hProcess, &ec)) alive = (ec == STILL_ACTIVE);
         }
-        if (alive) {
-            StopRun(false);          // 真在跑：先停，停完接着重跑这一份
-            for (int i = 0; i < 80 && g_running; i++) { PumpUI(); Sleep(40); }
+        if (!alive) {
+            // 进程其实已退出、只是 WM_APP_DONE 还在路上：先把旧收尾跑完，别直接改 UI 状态留一手烂句柄
+            for (int i = 0; i < 50 && g_running; i++) { PumpUI(); Sleep(30); }
+            if (g_running) StopRun(false);
         } else {
-            SetRunningUI(false);
+            StopRun(false);          // 真在跑：先停，停完接着重跑这一份
         }
+        for (int i = 0; i < 80 && g_running; i++) { PumpUI(); Sleep(40); }
         if (g_running) {
             AppendOutput(L"\n[正在运行中，请先停止]\n");
             return;
         }
     }
+    // 复用一份全文副本：以前这里查一次空白、下面判 GUI 库再取一次、写临时文件又取一次
+    const std::wstring codeAll = GetEditText();
     // 一个字都没有：不进解释器，但也切到运行视图，明明白白告诉用户“没代码可跑”
     {
-        std::wstring code = GetEditText();
+        const std::wstring& code = codeAll;
         bool blank = true;
         for (size_t i = 0; i < code.size(); i++) {
             wchar_t c = code[i];
@@ -3502,7 +3728,7 @@ static void RunScript() {
             // 多个窗口都叫“未命名1.py”时会互相覆盖对方的临时脚本，
             // 带上进程号，各跑各的
             runPath = dir + L"\\" + std::to_wstring(GetCurrentProcessId()) + L"_" + nm;
-            std::string utf8 = WideToUtf8(GetEditText());
+            std::string utf8 = WideToUtf8(codeAll);
             if (!WriteWholeFile(runPath, utf8)) {
                 AppendOutput(L"\n[临时文件写入失败，无法运行]\n");
                 return;
@@ -3546,8 +3772,7 @@ static void RunScript() {
     // 代码里用了界面库：套 wrapper 跑，保证 print / 异常照样进日志
     std::wstring cmd;
     {
-        std::wstring code = GetEditText();
-        if (CodeUsesGui(code)) {
+        if (CodeUsesGui(codeAll)) {
             std::wstring wrapPath = TempDirPath() + L"\\_runwrap_" +
                                     std::to_wstring(GetCurrentProcessId()) + L".py";
             if (WriteWholeFile(wrapPath, std::string(kGuiWrap))) {
@@ -3564,24 +3789,30 @@ static void RunScript() {
     int slash = (int)workDir.find_last_of(L'\\');
     if (slash > 0) workDir = workDir.substr(0, (size_t)slash);
 
+    // 先把上一轮可能残留的全局句柄收干净（正常已由 WM_APP_DONE 清掉）
+    if (g_inWrite) { CloseHandle(g_inWrite); g_inWrite = NULL; }
+    if (g_pi.hProcess) { CloseHandle(g_pi.hProcess); g_pi.hProcess = NULL; }
+    if (g_pi.hThread) { CloseHandle(g_pi.hThread); g_pi.hThread = NULL; }
     ZeroMemory(&g_pi, sizeof(g_pi));
+    DWORD seq = ++g_runSeq;
     BOOL ok = CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE,
                              CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                              NULL, workDir.c_str(), &si, &g_pi);
+    DWORD createErr = GetLastError();   // 必须在 CloseHandle 之前取错误码，否则被覆盖成 0
     CloseHandle(hW);
     if (hInR) CloseHandle(hInR);
     if (!ok) {
         CloseHandle(hR);
         if (hInW) { CloseHandle(hInW); hInW = NULL; }
         wchar_t err[300];
-        swprintf_s(err, L"[启动 Python 失败，错误码 %lu]\n", GetLastError());
+        swprintf_s(err, L"[启动 Python 失败，错误码 %lu]\n", createErr);
         AppendOutput(err);
         return;
     }
     g_inWrite = hInW;
     if (caughtGui) AppendOutput(L"[检测到界面库：已开启日志转发，界面和日志会同时出现]\n\n");
 
-    g_hReadPipe = hR;
+    g_hReadPipe = hR;   // 所有权在 ReaderThread（读完它自己 CloseHandle）
     SetRunningUI(true);
     g_outFollowHold = 0;                      // 新一轮运行，恢复“跟着日志往下滚”
     SetTimer(g_hMain, IDT_RUNFOLLOW, 800, NULL);
@@ -3593,10 +3824,27 @@ static void RunScript() {
     }
     EnterRunFull();
 
-    HANDLE hT1 = CreateThread(NULL, 0, ReaderThread, hR, 0, NULL);
-    HANDLE hT2 = CreateThread(NULL, 0, WaiterThread, g_pi.hProcess, 0, NULL);
-    if (hT1) CloseHandle(hT1);
-    if (hT2) CloseHandle(hT2);
+    if (!RunDetached(ReaderThread, (LPVOID)hR)) {
+        AppendOutput(L"[读输出线程启动失败，请停止后重试]\n");
+    }
+    // 给监视线程一份自己复制的进程句柄：主线程将来关掉 g_pi.hProcess 也不会碰坏它的句柄
+    HANDLE hProcDup = NULL;
+    RunWaitArg* wa = new RunWaitArg{NULL, seq};
+    if (DuplicateHandle(GetCurrentProcess(), g_pi.hProcess, GetCurrentProcess(), &hProcDup,
+                        0, FALSE, DUPLICATE_SAME_ACCESS))
+        wa->hProc = hProcDup;
+    else
+        wa->hProc = NULL;
+    if (wa->hProc) {
+        if (!RunDetached(WaiterThread, wa)) {
+            CloseHandle(wa->hProc);
+            delete wa;
+            AppendOutput(L"[进程监视线程启动失败，请手动点停止]\n");
+        }
+    } else {
+        delete wa;
+        AppendOutput(L"[无法监视 Python 进程]\n");
+    }
 }
 
 // ---------------- 打开文件（按默认方式决定“编辑”还是“直接运行”） ----------------
@@ -4361,8 +4609,10 @@ static void RefreshSetInfo() {
 
 // ---- 库列表 / 安装（后台线程跑 pip） ----
 static void LibPostText(const std::wstring& s) {
-    if (!g_hMain) return;
-    PostMessageW(g_hMain, WM_APP_LIBTEXT, 0, (LPARAM)new std::wstring(s));
+    HWND m = g_hMain;
+    if (!m || !IsWindow(m)) return;
+    std::wstring* heap = new std::wstring(s);
+    if (!PostMessageW(m, WM_APP_LIBTEXT, 0, (LPARAM)heap)) delete heap;
 }
 
 static DWORD WINAPI LibThreadProc(LPVOID) {
@@ -4377,7 +4627,10 @@ static DWORD WINAPI LibThreadProc(LPVOID) {
             cmd = L"\"" + g_pythonPath + L"\" -m pip list --disable-pip-version-check";
         }
         std::wstring res;
-        if (!CaptureCmd(cmd, res)) res = L"（命令执行失败，请检查 Python 与 pip 是否可用）\r\n";
+        // pip install 以前用的是 3 秒超时的探测命令函数，跑 3 秒就被强杀，大库永远装不上！
+        DWORD limitMs = (g_libMore == 2) ? (15u * 60u * 1000u) : (3u * 60u * 1000u);
+        if (!CaptureCmd(cmd, res, limitMs))
+            res += L"\r\n（命令未正常跑完，可能超时或被中止。请检查 Python 与 pip）\r\n";
         LibPostText(res);
     }
     PostMessageW(g_hMain, WM_APP_LIBDONE, (WPARAM)((g_libMore == 2) ? 1 : 0), 0);
@@ -4390,7 +4643,7 @@ static void RefreshLibList() {
     g_libMore = 1;
     g_libPending.clear();
     SetWindowTextW(g_hLibList, L"正在读取已安装的库…\r\n");
-    CreateThread(NULL, 0, LibThreadProc, NULL, 0, NULL);
+    if (!RunDetached(LibThreadProc, NULL)) InterlockedExchange(&g_libBusy, 0);
 }
 
 static void LibInstallNow() {
@@ -4424,7 +4677,7 @@ static void LibInstallNow() {
     std::wstring note = L"\r\n> pip install " + s + L"\r\n";
     std::wstring all = GetWindowTextStr(g_hLibList) + note;
     SetWindowTextW(g_hLibList, all.c_str());
-    CreateThread(NULL, 0, LibThreadProc, NULL, 0, NULL);
+    if (!RunDetached(LibThreadProc, NULL)) InterlockedExchange(&g_libBusy, 0);
 }
 
 // 取控件文本的小工具
@@ -4514,10 +4767,10 @@ static void FillBlkHost(BlkHostDll& h) {
 
 static bool LoadBlocksDll() {
     if (pBlkCreate) return true;
+    std::wstring p = BlkExeDir() + L"\\components\\blocks\\blocks.dll";
+    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return false;   // 文件还没来：下次监视定时器继续试，别永久判死刑
     if (g_blkDllTried) return false;
     g_blkDllTried = true;
-    std::wstring p = BlkExeDir() + L"\\components\\blocks\\blocks.dll";
-    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     g_blkDll = LoadLibraryW(p.c_str());
     if (!g_blkDll) {
         Log(L"[blocks] LoadLibrary failed err=%lu", GetLastError());
@@ -4557,12 +4810,27 @@ static void WINAPI BlkCommitCb(int what, const wchar_t* text, int len, void* ctx
         if (t[i] == L'\n') out += L"\r\n";
         else out += t[i];
     }
-    SetWindowTextW(g_hEdit, out.c_str());
+    // 用选区替换代替 WM_SETTEXT：保留撤销栈（积木改错了能 Ctrl+Z 退回来），也不再弹回文件第一行
+    POINTL sp;
+    ZeroMemory(&sp, sizeof(sp));
+    SendMessageW(g_hEdit, EM_GETSCROLLPOS, 0, (LPARAM)&sp);
+    g_loading = true;
+    SendMessageW(g_hEdit, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_hEdit, EM_SETSEL, 0, (LPARAM)-1);
+    SendMessageW(g_hEdit, EM_REPLACESEL, FALSE, (LPARAM)out.c_str());
+    SendMessageW(g_hEdit, EM_SETSEL, 0, 0);
+    SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&sp);
+    SendMessageW(g_hEdit, WM_SETREDRAW, TRUE, 0);
+    SendMessageW(g_hEdit, EM_SETMODIFY, TRUE, 0);
+    g_loading = false;
+    g_modified = true;
     if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) {
         g_docs[g_curDoc].text = out;
         g_docs[g_curDoc].modified = true;
         TabInvalidate();
     }
+    UpdateStatus();
+    RedrawWindow(g_hEdit, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
     Highlight();
 }
 
@@ -4598,6 +4866,7 @@ static void BlocksEnsureWnd(HWND parent) {
 // 切文件 / 进代码块页：把当前文件重新喂一遍
 static void BlocksActivate() {
     if (!g_hBlocks) return;
+    if (pBlkInit) { BlkHostDll h; FillBlkHost(h); pBlkInit(&h); }   // 主题/圆角变了同步给 DLL（内部会删旧画刷/字体再建）
     if (!pBlkLoad) return;
     std::wstring code = EditorTextForBlocks();
     pBlkLoad(g_hBlocks, code.c_str(), (int)code.size());
@@ -4607,7 +4876,7 @@ static void BlocksActivate() {
 static void SyncBlocksNav() {
     if (!g_hMain) return;
     bool want = BlocksCompEnabled();
-    bool have = (g_hNav[3] != NULL);
+    bool have = (g_hNav[3] && IsWindow(g_hNav[3]) && g_hBlocks && IsWindow(g_hBlocks));
     if (want == have) return;
     if (want) {
         BlocksEnsureWnd(g_hMain);
@@ -4834,11 +5103,14 @@ static void ApplyEditTheme(HWND hEdit, bool output) {
     cf.cbSize = sizeof(cf);
     cf.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR;
     wcsncpy_s(cf.szFaceName, L"Consolas", _TRUNCATE);
-    cf.yHeight = output ? (LONG)(9 * 20) : (LONG)(g_fontPt * 20);
+    cf.yHeight = output ? (LONG)(g_fontPt * 20) : (LONG)(g_fontPt * 20);
     cf.crTextColor = output ? C_OUT_TEXT : C_TEXT;
     SendMessageW(hEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
     // 输出区也必须压默认格式：否则后续 EM_REPLACESEL 追加的日志会回到黑字
     if (output) {
+        // 日志区只读，每次追加/裁剪都进撤销栈会白攒几百 MB 文本副本
+        SendMessageW(hEdit, EM_SETUNDOLIMIT, 0, 0);
+        SendMessageW(hEdit, EM_EMPTYUNDOBUFFER, 0, 0);
         CHARRANGE zero;
         zero.cpMin = 0;
         zero.cpMax = 0;
@@ -6171,7 +6443,6 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             SetForegroundWindow(hWnd);
         } else if (wParam == IDT_SESS) {
             // 每 20 秒瞄一眼：内容有变才写盘。安装器强杀/更新重装都不丢进度
-            if (g_hEdit) SyncCurrentTab();
             SaveSession(false);
         } else if (wParam == 4 && g_hAnnounce) {
             // 公告不再倒计时自动关：没看完就被关掉太坑，只认 ✕ 和 Esc
@@ -6284,14 +6555,20 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     }
 
     case WM_APP_DONE: {
+        if ((DWORD)lParam != g_runSeq) return 0;   // 上一轮迟到的完成消息，绝不能关掉这一轮的资源
         DrainOutput();
+        if (!g_outU8Tail.empty()) {
+            // 脚本最后半截多字节字符后面不会再来字节了，按 ANSI 尽量解出来，别直接吞掉
+            TermWrite(ACPToWide(g_outU8Tail, CP_ACP));
+            g_outU8Tail.clear();
+        }
         KillTimer(hWnd, IDT_RUNFOLLOW);
         SetRunningUI(false);
         if (g_inWrite) { CloseHandle(g_inWrite); g_inWrite = NULL; }
-        CloseHandle(g_pi.hProcess);
-        CloseHandle(g_pi.hThread);
+        if (g_pi.hProcess) { CloseHandle(g_pi.hProcess); g_pi.hProcess = NULL; }
+        if (g_pi.hThread) { CloseHandle(g_pi.hThread); g_pi.hThread = NULL; }
         ZeroMemory(&g_pi, sizeof(g_pi));
-        if (g_hReadPipe) { CloseHandle(g_hReadPipe); g_hReadPipe = NULL; }
+        g_hReadPipe = NULL;
         // 正常退出不打印“进程结束/返回码”，只有 Traceback 才显示错误段
         g_lastRunHadError = MarkRuntimeErrors();
         if (g_hBtns[8]) {
@@ -6380,8 +6657,11 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     }
 
     case WM_DESTROY:
+        ++g_runSeq;
+        if (g_tom) { g_tom->Release(); g_tom = NULL; }
         if (g_logFile != INVALID_HANDLE_VALUE) {
             LogText(L"========== 退出 ==========");
+            FlushLogPending(true);
             CloseHandle(g_logFile);
             g_logFile = INVALID_HANDLE_VALUE;
         }
@@ -6567,7 +6847,8 @@ static HWND g_hTaskCloseBtn = NULL;
 static int  g_taskAutoSec = -1;
 #define TASK_TIMER_ID 77
 static volatile LONG g_taskStop = 0;
-static bool g_taskRunning = false;
+static volatile LONG g_taskRunning = 0;
+static DWORD g_taskSeq = 0;
 static std::wstring g_taskLogPath;
 static std::wstring g_taskCmds[4];
 static std::wstring g_taskCwd;
@@ -6604,9 +6885,10 @@ static void TaskMatchProgress(const std::wstring& s) {
 }
 
 static void TaskPostLog(const std::wstring& s) {
-    if (!g_hTask) return;
+    HWND t = g_hTask;
+    if (!t || !IsWindow(t)) return;
     std::wstring* p = new std::wstring(s);
-    if (!PostMessageW(g_hTask, WM_TASK_LOG, 0, (LPARAM)p)) delete p;
+    if (!PostMessageW(t, WM_TASK_LOG, 0, (LPARAM)p)) delete p;
 }
 
 static void TaskAppendLog(const std::wstring& s) {
@@ -6648,6 +6930,8 @@ static int RunOneCmd(const std::wstring& cmd, const std::wstring& cwd) {
     HANDLE hR = NULL, hW = NULL;
     if (!CreatePipe(&hR, &hW, &sa, 0)) return -1;
     SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+    HANDLE hNul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
@@ -6655,51 +6939,107 @@ static int RunOneCmd(const std::wstring& cmd, const std::wstring& cwd) {
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = hW;
     si.hStdError = hW;
-    si.hStdInput = NULL;
+    si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : NULL;
 
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
     std::wstring c = cmd;
+    // 先挂起创建再塞进 Job Object：停止任务时连它拉起来的孙进程一起杀，不留后台孤儿进程
     BOOL ok = CreateProcessW(NULL, &c[0], NULL, NULL, TRUE,
-                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                              NULL, cwd.empty() ? NULL : cwd.c_str(), &si, &pi);
     CloseHandle(hW);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
     if (!ok) {
         CloseHandle(hR);
         TaskPostLog(L"[启动失败] " + cmd + L"\n");
         return -1;
     }
-    {
-        char buf[4096];
-        DWORD got = 0;
-        std::string acc;
-        while (ReadFile(hR, buf, sizeof(buf) - 1, &got, NULL) && got > 0) {
-            buf[got] = 0;
-            acc.append(buf, got);
-            // 按行切分，逐行输出
-            size_t pos = 0, nl;
-            std::wstring chunk;
-            while ((nl = acc.find('\n', pos)) != std::string::npos) {
-                chunk = BytesToWideUtf8(acc.substr(pos, nl - pos).c_str(), (int)(nl - pos));
-                if (!chunk.empty() && chunk.back() == L'\r') chunk.pop_back();
-                TaskPostLog(chunk + L"\n");
-                pos = nl + 1;
-            }
-            if (pos > 0) acc.erase(0, pos);
-            if (g_taskStop) break;
-        }
-        if (!acc.empty()) TaskPostLog(BytesToWideUtf8(acc.c_str(), (int)acc.size()));
+
+    HANDLE hJob = CreateJobObjectW(NULL, NULL);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli;
+        ZeroMemory(&jli, sizeof(jli));
+        jli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jli, sizeof(jli));
+        AssignProcessToJobObject(hJob, pi.hProcess);
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    ResumeThread(pi.hThread);
+
+    char buf[8192];
+    std::string acc;
+    bool stopped = false;
+    auto drainLine = [&](bool flushTail) {
+        size_t pos = 0, nl;
+        while ((nl = acc.find('\n', pos)) != std::string::npos) {
+            std::wstring chunk = DecodeToolBytes(acc.data() + pos, nl - pos);
+            if (!chunk.empty() && chunk.back() == L'\r') chunk.pop_back();
+            TaskPostLog(chunk + L"\n");
+            pos = nl + 1;
+        }
+        if (pos > 0) acc.erase(0, pos);
+        if (flushTail && !acc.empty()) {
+            TaskPostLog(DecodeToolBytes(acc.data(), acc.size()) + L"\n");
+            acc.clear();
+        }
+    };
+    auto pumpPipe = [&]() {
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(hR, NULL, 0, NULL, &avail, NULL) || !avail) break;
+            DWORD want = avail > sizeof(buf) ? sizeof(buf) : avail;
+            DWORD got = 0;
+            if (!ReadFile(hR, buf, want, &got, NULL) || got == 0) break;
+            acc.append(buf, got);
+            // 单行超过 64KB 也切出来显示，防一行超长进度条把内存撑大
+            if (acc.size() > 65536 && acc.find('\n') == std::string::npos) {
+                TaskPostLog(DecodeToolBytes(acc.data(), acc.size()));
+                acc.clear();
+            } else {
+                drainLine(false);
+            }
+        }
+    };
+
+    for (;;) {
+        pumpPipe();
+        if (g_taskStop) {
+            stopped = true;
+            TerminateProcess(pi.hProcess, 1);
+            if (hJob) CloseHandle(hJob);   // KILL_ON_JOB_CLOSE 把整棵子进程树带走
+            hJob = NULL;
+            break;
+        }
+        if (WaitForSingleObject(pi.hProcess, 30) == WAIT_OBJECT_0) {
+            DWORD until = GetTickCount() + 300;
+            while (GetTickCount() < until) {
+                size_t before = acc.size();
+                pumpPipe();
+                if (acc.size() == before) break;
+            }
+            pumpPipe();
+            drainLine(true);
+            break;
+        }
+    }
+    if (stopped) {
+        WaitForSingleObject(pi.hProcess, 2000);
+        drainLine(true);
+        TaskPostLog(L"\n[任务已手动停止]\n");
+    } else {
+        WaitForSingleObject(pi.hProcess, 1000);
+    }
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
+    if (hJob) CloseHandle(hJob);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(hR);
-    return (int)code;
+    return stopped ? (int)-2 : (int)code;
 }
 
-static DWORD WINAPI TaskThread(LPVOID) {
+static DWORD WINAPI TaskThread(LPVOID param) {
+    DWORD seq = (DWORD)(UINT_PTR)param;
     for (int i = 0; i < g_taskCmdCount; i++) {
         if (g_taskStop) break;
         TaskPostLog(L"\n>> " + g_taskCmds[i] + L"\n");
@@ -6709,17 +7049,20 @@ static DWORD WINAPI TaskThread(LPVOID) {
         TaskPostLog(t);
         if (g_taskStop) break;
     }
-    if (g_taskReloadPython) {
+    if (g_taskReloadPython && !g_taskStop) {
         Sleep(500);
         DetectPython(false);
     }
-    PostMessageW(g_hTask, WM_TASK_DONE, 0, 0);
+    // 状态在投递前自己收掉：就算用户把任务窗关了，下一次任务也不会永久打不开
+    if (seq == g_taskSeq) InterlockedExchange(&g_taskRunning, 0);
+    HWND t = g_hTask;
+    if (t) PostMessageW(t, WM_TASK_DONE, 0, (LPARAM)seq);
     return 0;
 }
 
 static void TaskStart() {
-    if (!g_hTask || g_taskRunning) return;
-    g_taskRunning = true;
+    if (!g_hTask || InterlockedCompareExchange(&g_taskRunning, 1, 0) != 0) return;
+    DWORD seq = ++g_taskSeq;
     g_taskStop = 0;
     g_taskAutoSec = -1;
     KillTimer(g_hTask, TASK_TIMER_ID);
@@ -6732,7 +7075,11 @@ static void TaskStart() {
     SendMessageW(g_hTaskBar, PBM_SETMARQUEE, FALSE, 0);
     SendMessageW(g_hTaskBar, PBM_SETRANGE32, 0, 100);
     SendMessageW(g_hTaskBar, PBM_SETPOS, 0, 0);
-    CreateThread(NULL, 0, TaskThread, NULL, 0, NULL);
+    if (!RunDetached(TaskThread, (LPVOID)(UINT_PTR)seq)) {
+        InterlockedExchange(&g_taskRunning, 0);
+        EnableWindow(g_hTaskCloseBtn, TRUE);
+        TaskAppendLog(L"\n[任务线程启动失败，请重试]\n");
+    }
 }
 
 static void DrawTaskButton(DRAWITEMSTRUCT* di) {
@@ -6847,13 +7194,20 @@ static LRESULT CALLBACK TaskWinProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_TASK_DONE: {
-        g_taskRunning = false;
-        TaskSetPct(100);
+        if ((DWORD)lParam != g_taskSeq) return 0;
+        InterlockedExchange(&g_taskRunning, 0);
         EnableWindow(g_hTaskStopBtn, FALSE);
         ShowWindow(g_hTaskStopBtn, SW_HIDE);
         EnableWindow(g_hTaskCloseBtn, TRUE);
         ShowWindow(g_hTaskCloseBtn, SW_SHOW);
         SetWindowTextW(g_hTaskCloseBtn, L"确定");
+        if (g_taskStop) {
+            TaskSetPct(0);
+            TaskAppendLog(L"\n=== 已停止，点“确定”关闭 ===\n");
+            if (g_hTaskHead) SetWindowTextW(g_hTaskHead, L"任务已停止");
+            return 0;
+        }
+        TaskSetPct(100);
         TaskAppendLog(L"\n=== 已完成，点“确定”关闭 ===\n");
         if (g_hTaskHead) SetWindowTextW(g_hTaskHead, L"任务已完成");
         g_taskAutoSec = 60;
@@ -9030,7 +9384,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     CleanOldTemp();
     // hosts 加速：后台 ping 候选 IP 挑延迟最低的写进系统 hosts（要管理员权限），
     // 之后每 30~50 分钟自己再复查一次，IP 变了才更新
-    CreateThread(NULL, 0, HostsLoopProc, NULL, 0, NULL);
+    RunDetached(HostsLoopProc, NULL);
     EnsureVersionFile();      // version.json 不在就补一份，版本号跟主程序对齐
     MigrateLegacySession();
     g_sessSlot = ClaimSessionSlot();

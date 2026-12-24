@@ -61,6 +61,7 @@ enum BlkKind { BK_RAW = 0, BK_PRINT, BK_ASSIGN, BK_IF, BK_ELIF, BK_ELSE,
 static const int BK_NKIND = 13;
 
 struct BlkRow {
+    int blanks = 0;       // 这一块前面的空行数（编辑回写时不把用户排版的空行全吞掉）
     int depth;            // 缩进层级（4 空格 / 1 Tab 各一层）
     std::wstring code;    // 这一行的内容，不带前导缩进
     bool head;            // def/if/for/... 这种带子块的
@@ -68,6 +69,9 @@ struct BlkRow {
 };
 
 static std::vector<BlkRow> g_blkRows;
+static bool g_blkTruncated = false;
+static bool g_blkTruncWarned = false;
+static int  g_blkTailBlanks = 0;
 static HFONT g_fontBlk = NULL;
 static int   g_blkScroll = 0;
 static int   g_blkDrag = -1;
@@ -186,32 +190,45 @@ static const BlkTpl g_tpls[] = {
 };
 static const int BLK_NTPL = 12;
 
-// 把一段 Python 正文摊成块；空行直接丢掉，积木里塞空格子没意义
+// 把一段 Python 正文摊成块；空行记在每块前面的 blanks 上，回写时原样放回去
 static bool BlocksLoadText(const wchar_t* src, int len) {
-    if (!src) return false;
+    g_blkTruncated = false;
+    g_blkTruncWarned = false;
+    g_blkTailBlanks = 0;
+    if (!src) { g_blkRows.clear(); return false; }
     std::wstring w(src, (size_t)(len < 0 ? 0 : len));
     g_blkRows.clear();
+    g_blkRows.reserve(512);
     size_t p = 0;
-    while (p <= w.size()) {
+    int pendBlank = 0;
+    while (p < w.size()) {
         size_t e = w.find(L'\n', p);
-        std::wstring line = w.substr(p, (e == std::wstring::npos ? w.size() : e) - p);
+        size_t endPos = (e == std::wstring::npos) ? w.size() : e;
+        std::wstring line = w.substr(p, endPos - p);
         if (!line.empty() && line.back() == L'\r') line.pop_back();
-        bool done = (e == std::wstring::npos);
-        p = done ? w.size() + 1 : e + 1;
+        p = (e == std::wstring::npos) ? w.size() : e + 1;
         size_t b = line.find_first_not_of(L" \t");
-        if (b == std::wstring::npos) { if (done) break; continue; }
+        if (b == std::wstring::npos) { pendBlank++; continue; }
+        if (g_blkRows.size() >= 20000) {
+            // 超大文件超出积木展示上限：宁可提示只读预览，也绝不截掉第 20001 行之后的代码
+            g_blkTruncated = true;
+            break;
+        }
         BlkRow r;
+        r.blanks = pendBlank; pendBlank = 0;
         r.depth = BlkIndent(line) / 4;
         r.code = line.substr(b);
         r.head = BlkIsHead(r.code);
         r.kind = BlkKindOf(r.code);
         if (r.depth < 0) r.depth = 0;
         if (g_blkRows.empty()) r.depth = 0;
-        else if (r.depth > g_blkRows.back().depth + 1)
+        else if (!g_blkRows.empty() && r.depth > g_blkRows.back().depth + 1)
             r.depth = g_blkRows.back().depth + 1;
         g_blkRows.push_back(r);
-        if (g_blkRows.size() > 4000) break;
-        if (done) break;
+    }
+    if (!g_blkTruncated) {
+        // 文件末尾剩下的空行（包含纯空白文件时的所有空行）
+        g_blkTailBlanks = pendBlank;
     }
     return true;
 }
@@ -219,10 +236,13 @@ static bool BlocksLoadText(const wchar_t* src, int len) {
 static std::wstring BlocksDump() {
     std::wstring o;
     for (size_t i = 0; i < g_blkRows.size(); i++) {
+        for (int b = 0; b < g_blkRows[i].blanks; b++) o += L"\r\n";
         o.append((size_t)g_blkRows[i].depth * 4, L' ');
         o += g_blkRows[i].code;
         o += L"\r\n";
     }
+    if (!g_blkRows.empty())
+        for (int b = 0; b < g_blkTailBlanks; b++) o += L"\r\n";
     return o;
 }
 
@@ -234,6 +254,15 @@ static int BlkSpan(int i) {
 }
 
 static void BlocksCommit() {
+    if (g_blkTruncated) {
+        if (!g_blkTruncWarned) {
+            g_blkTruncWarned = true;
+            MessageBoxW(g_view, L"这个文件超过 2 万行，画布只摊开了前面一部分。\n\n"
+                                L"为了不把后半部分代码截掉，这次画布上的改动不会写回文件。请回编辑器里改。",
+                        L"代码块画布", MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
     std::wstring txt = BlocksDump();
     if (g_cb) g_cb(0, txt.c_str(), (int)txt.size(), g_ctx);
 }

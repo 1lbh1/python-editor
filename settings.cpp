@@ -32,6 +32,14 @@
 #endif
 
 // 主程序/安装程序拉起来时会带 /ver 1.2.0：用它核对“我是不是那一版”
+// 后台线程句柄立刻释放：句柄不关，退出的线程对象就一直留在内核里
+static bool RunDetachedThread(LPTHREAD_START_ROUTINE fn, LPVOID arg) {
+    HANDLE h = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    if (!h) return false;
+    CloseHandle(h);
+    return true;
+}
+
 static std::wstring g_verArg;
 
 #include "theme.h"
@@ -1187,7 +1195,7 @@ static DWORD WINAPI DetectProc(LPVOID) {
 static void DoDetect() {
     if (InterlockedExchange(&g_busy, 1) != 0) return;
     SetWindowTextW(g_info, L"正在检测 Python…");
-    CreateThread(NULL, 0, DetectProc, NULL, 0, NULL);
+    if (!RunDetachedThread(DetectProc, NULL)) InterlockedExchange(&g_busy, 0);
 }
 
 static void OpenPath(const std::wstring& p) {

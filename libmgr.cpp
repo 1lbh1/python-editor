@@ -108,6 +108,14 @@ static HBRUSH g_brBg = NULL, g_brEdit = NULL;
 static HFONT g_fontUI = NULL, g_fontTitle = NULL, g_fontMono = NULL;
 static std::wstring g_python;
 static volatile LONG g_busy = 0;
+
+// 后台线程句柄立刻释放；启动失败时把忙标志解开，免得按钮永远按不动
+static bool RunLibThread(LPTHREAD_START_ROUTINE fn, LPVOID arg) {
+    HANDLE h = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    if (!h) { InterlockedExchange(&g_busy, 0); return false; }
+    CloseHandle(h);
+    return true;
+}
 static std::wstring g_cwd;
 static HWND g_hovBtn = NULL;
 static HWND g_search = NULL;      // 搜索框
@@ -556,7 +564,10 @@ static LRESULT CALLBACK ListSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
 
 // ---------------- 后台任务 ----------------
 static void PostText(const std::wstring& s) {
-    PostMessageW(g_main, WM_APP_TEXT, 0, (LPARAM)new std::wstring(s));
+    HWND m = g_main;
+    if (!m || !IsWindow(m)) return;
+    std::wstring* heap = new std::wstring(s);
+    if (!PostMessageW(m, WM_APP_TEXT, 0, (LPARAM)heap)) delete heap;
 }
 
 static DWORD WINAPI WorkerProc(LPVOID param) {
@@ -598,7 +609,7 @@ static DWORD WINAPI InstallProc(LPVOID) {
 static void DoRefresh() {
     if (InterlockedExchange(&g_busy, 1) != 0) return;
     SetWindowTextW(g_list, L"正在读取已安装的库…\r\n");
-    CreateThread(NULL, 0, WorkerProc, (LPVOID)(INT_PTR)1, 0, NULL);
+    if (!RunLibThread(WorkerProc, (LPVOID)(INT_PTR)1)) SetWindowTextW(g_list, L"任务线程启动失败，请再点一次刷新。");
 }
 
 static void DoInstall() {
@@ -629,7 +640,7 @@ static void DoInstall() {
     if (InterlockedExchange(&g_busy, 1) != 0) return;
     g_pendingPkg = s;
     BeginOverlay(s);
-    CreateThread(NULL, 0, InstallProc, NULL, 0, NULL);
+    RunLibThread(InstallProc, NULL);
 }
 
 
@@ -1010,7 +1021,10 @@ static void RebuildMissingList() {
 }
 
 static void PostLog(const std::wstring& s) {
-    PostMessageW(g_main, WM_APP_TEXT, 0, (LPARAM)new std::wstring(s));
+    HWND m = g_main;
+    if (!m || !IsWindow(m)) return;
+    std::wstring* heap = new std::wstring(s);
+    if (!PostMessageW(m, WM_APP_TEXT, 0, (LPARAM)heap)) delete heap;
 }
 
 static DWORD WINAPI CatLoadProc(LPVOID) {
@@ -1120,7 +1134,7 @@ static void DoInstallSelected() {
     wchar_t ovb[256];
     swprintf_s(ovb, L"%ls %ls", g_cat[catIdx].name.c_str(), g_cat[catIdx].ver.c_str());
     BeginOverlay(ovb);
-    CreateThread(NULL, 0, CatInstallProc, (LPVOID)(INT_PTR)catIdx, 0, NULL);
+    RunLibThread(CatInstallProc, (LPVOID)(INT_PTR)catIdx);
 }
 
 // 主题是别的进程（设置页 / 主程序）写的，这里只有轮询才跟得上
@@ -1338,11 +1352,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (InterlockedExchange(&g_busy, 1) == 0) {
                     g_pendingPkg = pkg;
                     BeginOverlay(pkg);
-                    CreateThread(NULL, 0, InstallProc, NULL, 0, NULL);
+                    RunLibThread(InstallProc, NULL);
                 }
             } else if (InterlockedExchange(&g_busy, 1) == 0) {
                 SetWindowTextW(g_hint, L"正在更新列表…");
-                CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
+                RunLibThread(CatLoadProc, NULL);
             }
             return 0;
         }
@@ -1371,7 +1385,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 InterlockedExchange(&g_catForce, 1);
                 DeleteFileW(InstalledCachePath().c_str());
                 DeleteFileW(CatCachePath().c_str());
-                CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
+                RunLibThread(CatLoadProc, NULL);
             }
         }
         return 0;
@@ -1390,7 +1404,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             SetWindowTextW(g_input, L"");
             DeleteFileW(InstalledCachePath().c_str());   // 刚装完，缓存不能再用
             SetWindowTextW(g_hint, L"刷新中…");
-            CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
+            RunLibThread(CatLoadProc, NULL);
         }
         return 0;
     }
@@ -1456,7 +1470,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     }
     ShowWindow(g_main, SW_SHOWNORMAL);
     UpdateWindow(g_main);
-    CreateThread(NULL, 0, CatLoadProc, NULL, 0, NULL);
+    RunLibThread(CatLoadProc, NULL);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

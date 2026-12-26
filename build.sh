@@ -55,7 +55,7 @@ $CXX -mwindows src/libmgr.cpp dist/libmgr_res.o -o dist/PyLibMgr.exe \
   -lcomctl32 -lshlwapi -lcomdlg32 -lshell32 -ladvapi32 -lgdi32 -luser32 -lurlmon -lole32 -lwinhttp
 
 $CXX -mwindows src/launcher.cpp dist/launcher_res.o -o dist/PyEditLaunch.exe \
-  -lshlwapi -luser32 -lshell32
+  -lshlwapi -luser32 -lshell32 -ladvapi32
 
 echo "[5/6] 编译安装包（需要 runtime.zip）"
 if [ -f runtime.zip ]; then

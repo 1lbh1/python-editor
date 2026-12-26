@@ -105,6 +105,7 @@ static void ApplyThemeColors() {
 #define ID_BTN_TIMEDUPD 1122   // 定时检查：交给 Windows 任务计划按点拉起 Updater.exe
 #define ID_BTN_OFFLINE  1125   // 离线模式：开了就完全不联网查更新
 #define ID_BTN_COMP     1127   // 装/卸「代码块」组件
+#define ID_BTN_PYBC     1128   // 字节码工坊（点版本号两次后出现的入口）
 #define ID_BTN_KEEPSTATE 1126  // 更新完保持当前状态（标签、会话原样恢复）
 #define ID_BTN_FUP      1123   // 程序（编辑器）字号 +
 #define ID_BTN_FDN      1124   // 程序（编辑器）字号 -
@@ -192,6 +193,9 @@ static int g_fontPt = 11;      // 编辑器字号（只显示，不在这里改�
 static int g_uiPt = 10;        // 设置界面自己的字号，上限放到 72，只管这个窗口
 static int BtnPt() { return g_uiPt > 10 ? 10 : g_uiPt; }   // 按钮/分组标题的固定小字
 static bool g_modeRun = false;
+static int g_modeKind = 0;
+static bool g_pybcUnlock = false;
+static HWND g_hPybcBtn = NULL;
 static volatile LONG g_busy = 0;
 static std::wstring g_cwd;
 
@@ -284,6 +288,7 @@ static int LoadUiPt() {
 
 static void LoadPrefs() {
     g_modeRun = false;
+    g_modeKind = 0;
     g_fontPt = 11;
     std::string raw;
     if (ReadWholeFile(PrefsPath(), raw) && !raw.empty()) {
@@ -295,7 +300,12 @@ static void LoadPrefs() {
             if (!line.empty() && line.back() == L'\r') line.pop_back();
             size_t b = line.find_first_not_of(L" \t");
             if (b != std::wstring::npos && b > 0) line = line.substr(b);
-            if (line.rfind(L"openmode=", 0) == 0) g_modeRun = (line.substr(9) == L"run");
+            if (line.rfind(L"openmode=", 0) == 0) {
+                g_modeKind = (line.substr(9) == L"pyrun") ? 2 : ((line.substr(9) == L"run") ? 1 : 0);
+                g_modeRun = (g_modeKind == 1);
+            } else if (line.rfind(L"pybcunlock=", 0) == 0) {
+                g_pybcUnlock = (line.substr(10) == L"1");
+            }
             if (e == std::wstring::npos) break;
             pos = e + 1;
         }
@@ -308,7 +318,8 @@ static void LoadPrefs() {
 }
 
 static void SavePrefs() {
-    std::wstring s = std::wstring(L"openmode=") + (g_modeRun ? L"run" : L"edit") + L"\r\n";
+    const wchar_t* omStr = (g_modeKind == 2) ? L"pyrun" : ((g_modeKind == 1) ? L"run" : L"edit");
+    std::wstring s = std::wstring(L"openmode=") + omStr + L"\r\n";
     s += L"fontsize=" + std::to_wstring(g_fontPt) + L"\r\n";
     s += std::wstring(L"complete=") + (CompleteEnabled() ? L"on" : L"off") + L"\r\n";
     // 保留主题设置，别被覆盖掉
@@ -468,7 +479,8 @@ static bool WritePrefBool(const char* key, bool on) {
 
 // 切换主题：写 prefs → 重算颜色 → 重建背景刷 → 重绘
 static void SaveTheme(const wchar_t* mode, COLORREF custColor) {
-    std::wstring s = std::wstring(L"openmode=") + (g_modeRun ? L"run" : L"edit") + L"\r\n";
+    const wchar_t* omStr = (g_modeKind == 2) ? L"pyrun" : ((g_modeKind == 1) ? L"run" : L"edit");
+    std::wstring s = std::wstring(L"openmode=") + omStr + L"\r\n";
     s += L"fontsize=" + std::to_wstring(g_fontPt) + L"\r\n";
     s += std::wstring(L"complete=") + (CompleteEnabled() ? L"on" : L"off") + L"\r\n";
     s += L"theme=" + std::wstring(mode) + L"\r\n";
@@ -1141,7 +1153,11 @@ static void RefreshInfo() {
     else if (!PathFileExistsW((AppDirPath() + L"\\Updater.exe").c_str()))
         s += L"\r\n⚠ 安装目录缺 Updater.exe，自动更新不可用";
     SetWindowTextW(g_info, s.c_str());
-    if (g_btns[6]) SetWindowTextW(g_btns[6], g_modeRun ? L"默认打开方式：运行" : L"默认打开方式：编辑");
+    if (g_btns[6]) {
+        const wchar_t* mt = (g_modeKind == 2) ? L"默认打开方式：Python 直跑（不经启动器）"
+                                             : ((g_modeKind == 1) ? L"默认打开方式：运行" : L"默认打开方式：编辑");
+        SetWindowTextW(g_btns[6], mt);
+    }
     if (g_btns[21]) SetWindowTextW(g_btns[21], OfflineMode() ? L"离线模式：开" : L"离线模式：关");
     if (g_btns[22]) SetWindowTextW(g_btns[22], KeepStateEnabled() ? L"更新后保持状态：开" : L"更新后保持状态：关");
     if (g_btns[7]) {
@@ -2050,7 +2066,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                   0, 0, 10, 10, hWnd, (HMENU)ID_TITLE, g_inst, NULL);
         SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
 
-        g_info = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        g_info = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOTIFY,
                                  0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
         SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
@@ -2085,6 +2101,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
         }
+
+        g_hPybcBtn = CreateWindowExW(0, L"BUTTON", L"字节码工坊（转换 .py 模式）",
+                                     WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                                     0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)ID_BTN_PYBC, g_inst, NULL);
+        SendMessageW(g_hPybcBtn, WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
 
         // 分组小标题：16 颗按钮平铺在一起本来像一堵墙，加上标题才知道哪几颗是一类
         {
@@ -2253,6 +2274,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_btns[21], pad, y, halfW, rowH, TRUE);
         MoveWindow(g_btns[22], pad + halfW + gap, y, halfW, rowH, TRUE); y += rowH + gap;
         MoveWindow(g_btns[23], pad, y, fullW, rowH, TRUE); y += rowH + gap;
+        if (g_pybcUnlock && g_hPybcBtn) {
+            ShowWindow(g_hPybcBtn, SW_SHOW);
+            MoveWindow(g_hPybcBtn, pad, y, fullW, rowH, TRUE);
+            y += rowH + gap;
+        } else if (g_hPybcBtn) {
+            ShowWindow(g_hPybcBtn, SW_HIDE);
+        }
 
         if (g_btnGhost) MoveWindow(g_btnGhost, W - 3, H - 3, 2, 2, TRUE);
         // 字号调大就把窗口撑高；调回去也要能缩回来，否则窗口会一直卡在最大那个高度
@@ -2385,6 +2413,41 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(wParam);
+        if (id == ID_INFO && HIWORD(wParam) == STN_CLICKED) {
+            static DWORD lastClickTick = 0;
+            DWORD now = GetTickCount();
+            if (now - lastClickTick < 900) {
+                lastClickTick = 0;
+                theme::SetPrefKey("pybcunlock", "1");
+                bool wasOn = g_pybcUnlock;
+                g_pybcUnlock = true;
+                if (g_hPybcBtn) ShowWindow(g_hPybcBtn, SW_SHOW);
+                SendMessageW(hWnd, WM_SIZE, 0, 0);
+                InvalidateRect(hWnd, NULL, TRUE);
+                if (!wasOn)
+                    MessageBoxW(hWnd, L"已开启隐藏模式：字节码工坊。\n\n"
+                                      L"下方多出了一颗「字节码工坊」按钮；主程序顶部工具栏和「运行」菜单里也会自动多出对应入口（不用重启）。",
+                                L"字节码工坊", MB_OK | MB_ICONINFORMATION);
+            } else {
+                lastClickTick = now;
+            }
+            return 0;
+        }
+        if (id == ID_BTN_PYBC) {
+            HWND hEd = FindWindowW(L"PyEditorMain", NULL);
+            if (hEd) {
+                ShowWindow(hEd, SW_RESTORE);
+                SetForegroundWindow(hEd);
+                PostMessageW(hEd, (WM_APP + 77), 0, 0);
+            } else {
+                std::wstring pyExe = AppDirPath() + L"\\PyEditor.exe";
+                std::wstring dir = AppDirPath();
+                HINSTANCE r = ShellExecuteW(NULL, L"open", pyExe.c_str(), L"--pybc", dir.c_str(), SW_SHOWNORMAL);
+                if ((INT_PTR)r <= 32)
+                    MessageBoxW(hWnd, L"没找到安装目录里的 PyEditor.exe，请确认主程序已安装。", L"字节码工坊", MB_ICONWARNING);
+            }
+            return 0;
+        }
         switch (id) {
         case ID_BTN_DET: DoDetect(); break;
         case ID_BTN_PY:
@@ -2542,6 +2605,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
             for (int i = 0; i < 23; i++)
                 if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
+            if (g_hPybcBtn) SendMessageW(g_hPybcBtn, WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
             for (int i = 0; i < 4; i++)
                 if (g_sec[i]) SendMessageW(g_sec[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
             RefreshInfo();
@@ -2549,7 +2613,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         }
         case ID_BTN_MODE:
-            g_modeRun = !g_modeRun;
+            g_modeKind = (g_modeKind + 1) % 3;
+            g_modeRun = (g_modeKind == 1);
             SavePrefs();
             RefreshInfo();
             break;

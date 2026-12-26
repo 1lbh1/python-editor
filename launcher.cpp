@@ -36,13 +36,13 @@ static std::wstring SelfDir() {
     return (k == std::wstring::npos) ? std::wstring(L".") : s.substr(0, k);
 }
 
-static bool ReadOpenModeRun() {
+static int ReadOpenModeKind() {
     wchar_t lad[MAX_PATH * 2] = L"";
     GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
     std::wstring p = std::wstring(lad) + L"\\PyEditor\\prefs.ini";
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) return 0;
     DWORD sz = GetFileSize(h, NULL);
     if (sz == 0 || sz > 256 * 1024) { CloseHandle(h); return false; }
     std::string raw;
@@ -52,12 +52,12 @@ static bool ReadOpenModeRun() {
     raw.resize(got);
     CloseHandle(h);
     int need = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), NULL, 0);
-    if (need <= 0) return false;
+    if (need <= 0) return 0;
     std::wstring w;
     w.resize(need);
     MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &w[0], need);
     // 按行解析，最后一行为准（和主程序一致）
-    bool run = false;
+    int kind = 0;
     size_t pos = 0;
     while (pos < w.size()) {
         size_t e = w.find(L'\n', pos);
@@ -65,11 +65,11 @@ static bool ReadOpenModeRun() {
         if (!line.empty() && line.back() == L'\r') line.pop_back();
         size_t b = line.find_first_not_of(L" \t");
         if (b != std::wstring::npos && b > 0) line = line.substr(b);
-        if (line.rfind(L"openmode=", 0) == 0) run = (line.substr(9) == L"run");
+        if (line.rfind(L"openmode=", 0) == 0) kind = (line.substr(9) == L"pyrun") ? 2 : ((line.substr(9) == L"run") ? 1 : 0);
         if (e == std::wstring::npos) break;
         pos = e + 1;
     }
-    return run;
+    return kind;
 }
 
 
@@ -251,6 +251,98 @@ static int RunTray(HINSTANCE hInst) {
     return 0;
 }
 
+// 给「默认打开方式：Python 直跑」找本机解释器：注册表 → PATH（跳过商店占位）→ py.exe 启动器 → 安装目录内置
+static std::wstring FindPythonForLaunch(const std::wstring& appDir, bool& usePyLauncher) {
+    usePyLauncher = false;
+    const wchar_t* roots[] = { L"SOFTWARE\\Python\\PythonCore", L"SOFTWARE\\WOW6432Node\\Python\\PythonCore" };
+    HKEY bases[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+    for (int b = 0; b < 2; b++) {
+        for (int r = 0; r < 2; r++) {
+            HKEY hk = NULL;
+            if (RegOpenKeyExW(bases[b], roots[r], 0, KEY_READ, &hk) != ERROR_SUCCESS) continue;
+            std::wstring best;
+            wchar_t name[128];
+            DWORD idx = 0;
+            for (;;) {
+                DWORD len = 128;
+                if (RegEnumKeyExW(hk, idx++, name, &len, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+                if (name[0] >= L'3' && (best.empty() || wcscmp(name, best.c_str()) > 0)) best = name;
+            }
+            RegCloseKey(hk);
+            if (best.empty()) continue;
+            std::wstring key = std::wstring(roots[r]) + L"\\" + best + L"\\InstallPath";
+            HKEY hk2 = NULL;
+            if (RegOpenKeyExW(bases[b], key.c_str(), 0, KEY_READ, &hk2) != ERROR_SUCCESS) continue;
+            wchar_t val[MAX_PATH * 2] = L"";
+            DWORD sz = sizeof(val), type = 0;
+            LONG rr = RegQueryValueExW(hk2, NULL, NULL, &type, (LPBYTE)val, &sz);
+            RegCloseKey(hk2);
+            if (rr == ERROR_SUCCESS && val[0]) {
+                std::wstring dir = val;
+                if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L"\\";
+                std::wstring exe = dir + L"python.exe";
+                if (PathFileExistsW(exe.c_str())) return exe;
+            }
+        }
+    }
+    wchar_t buf[MAX_PATH * 2] = L"";
+    if (SearchPathW(NULL, L"python.exe", NULL, MAX_PATH * 2, buf, NULL) > 0) {
+        std::wstring p = buf;
+        if (p.find(L"\\WindowsApps\\") == std::wstring::npos && PathFileExistsW(p.c_str())) return p;
+    }
+    if (SearchPathW(NULL, L"py.exe", NULL, MAX_PATH * 2, buf, NULL) > 0 && PathFileExistsW(buf)) {
+        usePyLauncher = true;
+        return std::wstring(buf);
+    }
+    std::wstring bundled = appDir + L"\\python\\python.exe";
+    if (PathFileExistsW(bundled.c_str())) return bundled;
+    return std::wstring();
+}
+
+static bool IsPybcHeader(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char b[4] = {0};
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, b, 4, &rd, NULL);
+    CloseHandle(h);
+    return ok && rd == 4 && memcmp(b, "PYB2", 4) == 0;
+}
+
+// 不经编辑器：直接拉起系统 Python 跑这个 .py；如果是字节码二进制 .py，用一小段引导装载字节码执行
+static bool LaunchPythonDirect(const std::wstring& target, const std::wstring& appDir) {
+    bool usePy = false;
+    std::wstring py = FindPythonForLaunch(appDir, usePy);
+    if (py.empty()) return false;
+
+    std::wstring cmd = L"\"" + py + L"\" ";
+    if (usePy) cmd += L"-3 ";
+    cmd += L"-X utf8 -u ";
+    if (IsPybcHeader(target)) {
+        const char* bcBoot = "import sys,marshal,importlib.util;d=open(sys.argv[1],'rb').read();n=int.from_bytes(d[8:12],'little');p=sys.argv[1];sys.argv=[p];g={'__name__':'__main__','__file__':p};c=marshal.loads(d[12:12+n]) if d[4:8]==importlib.util.MAGIC_NUMBER else compile(d[16+n:].decode('utf-8-sig'),p,'exec');exec(c,g)";
+        std::wstring bw;
+        for (const char* c = bcBoot; *c; c++) bw.push_back((wchar_t)(unsigned char)*c);
+        cmd += L"-c \"" + bw + L"\" \"" + target + L"\"";
+    } else {
+        cmd += L"\"" + target + L"\"";
+    }
+
+    std::wstring wd = target;
+    size_t slash = wd.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) wd = wd.substr(0, slash); else wd = appDir;
+
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(L'\0');
+    // 不加 CREATE_NO_WINDOW：控制台脚本会弹真正的 Python 黑窗，能正常 print / input()
+    if (!CreateProcessW(NULL, buf.data(), NULL, NULL, FALSE,
+                        CREATE_UNICODE_ENVIRONMENT, NULL, wd.c_str(), &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
     (void)hPrev; (void)nShow;
     {
@@ -291,9 +383,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         if (PathFileExistsW(args[k].c_str()) && !PathIsDirectoryW(args[k].c_str())) { target = args[k]; break; }
     }
 
+    int openKind = ReadOpenModeKind();
+    if (!target.empty() && openKind == 2 && LaunchPythonDirect(target, dir)) {
+        // Python 已经直接拉起来了，启动器任务完成，立刻退出不驻留
+        return 0;
+    }
+
     std::wstring cmd = L"\"" + exe + L"\"";
     if (!target.empty()) {
-        if (ReadOpenModeRun()) cmd += L" --run";
+        if (openKind == 1) cmd += L" --run";
         cmd += L" \"" + target + L"\"";
     } else {
         // 没带文件：把原参数原样转过去（比如 --shot），都没有就是普通启动
@@ -304,7 +402,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         FILE* f = _wfopen(L"C:\\PyEditLaunch.log", L"a");
         if (f) { fwprintf(f, L"cl=%ls\nargs=%zu target=%ls\ncmd=%ls\nrun=%d\n\n",
                           cl.c_str(), args.size(), target.c_str(), cmd.c_str(),
-                          ReadOpenModeRun() ? 1 : 0); fclose(f); }
+                          openKind); fclose(f); }
     }
 #endif
 

@@ -207,8 +207,9 @@ static void ApplyThemeColors() {
 #define ID_BTN_COPYERR 2022
 #define ID_ANNOUNCE    2030
 #define ID_BTN_ENC     2020
+#define ID_BTN_PYBC    2023
 #define ID_BTN_FIRST   2001
-#define ID_BTN_LAST    2022
+#define ID_BTN_LAST    2023
 
 #define IDM_NEW        3001
 #define IDM_OPEN       3002
@@ -240,6 +241,9 @@ static void ApplyThemeColors() {
 #define IDM_FIND       3028
 #define IDM_REPLACE    3029
 #define IDM_GOTO       3030
+#define IDM_PYBC       3040
+#define IDM_RUN_DIRECT 3041
+#define WM_APP_PYBCOPEN (WM_APP + 77)
 #define WM_APP_TAB     (WM_APP + 12)
 #define WM_APP_HILITE  (WM_APP + 13)
 #define WM_APP_CLEANMOD (WM_APP + 14)
@@ -371,6 +375,7 @@ struct Doc {
     bool  modified;
     bool  encrypted;        // 这个标签对应的文件是否加密保存
     std::wstring password;  // 加密文件的密码（只在内存里）
+    int pybcFmt = 0;         // 0=普通 .py，1=带标记源码（原生可读），2=字节码二进制（原生不可读）
     LONG  selStart;
     LONG  selEnd;
     POINTL scroll;
@@ -390,6 +395,9 @@ static RECT g_tabAddRect = {0, 0, 0, 0};
 static bool g_tabAddHover = false;
 
 static std::wstring g_pythonPath;
+static std::wstring FindPython();
+static void DetectPython(bool verbose);
+static bool BuildPybcFromSource(const std::string& srcUtf8, std::string& outRaw, std::wstring& errMsg);
 static std::wstring g_pythonVer;
 
 static int g_dpi = 96;
@@ -401,6 +409,11 @@ static int g_btnHover = 0;
 static int   g_page = 0;              // 0=编辑器 1=首页 2=库 3=设置
 static bool  g_runView = false;       // 运行视图：上半日志 / 下半输入
 static bool  g_openModeRun = false;   // 默认打开方式：true=直接运行 false=编辑
+static int   g_openModeKind = 0;      // 0=编辑，1=编辑器内运行，2=直连 Python 运行（不经启动器包装）
+static bool  g_pybcUnlock = false;    // 隐藏开关：设置里版本号连点两次解锁「字节码工坊」
+static bool  g_runDirectMode = false; // 运行菜单里可切：直连 python.exe 管道喂代码运行（不套临时包装脚本）
+static bool  g_openPybcOnStart = false;
+static bool  g_pybcWndOpen = false;
 static HWND  g_hNav[4] = {0};
 static HWND  g_hPgHome = NULL;
 static HWND  g_hPgLib = NULL;
@@ -1565,7 +1578,9 @@ static void UpdateStatus() {
     else if (!g_filePath.empty()) name = PathFindFileNameW(g_filePath.c_str());
     bool curEnc = (g_curDoc >= 0 && g_curDoc < (int)g_docs.size() && g_docs[g_curDoc].encrypted);
     swprintf_s(title, L"%s%s%s  —  Python 编辑器 %s",
-               name.c_str(), g_modified ? L" *" : L"", curEnc ? L"  [已加密]" : L"", APP_VERSION_LABEL);
+               name.c_str(), g_modified ? L" *" : L"",
+               curEnc ? L"  [已加密]" : ((g_curDoc >= 0 && g_curDoc < (int)g_docs.size() && g_docs[g_curDoc].pybcFmt == 2) ? L"  [字节码]" : ((g_curDoc >= 0 && g_curDoc < (int)g_docs.size() && g_docs[g_curDoc].pybcFmt == 1) ? L"  [已标记]" : L"")),
+               APP_VERSION_LABEL);
     if (lastTitle != title) {
         lastTitle = title;
         SetWindowTextW(g_hMain, title);
@@ -1698,6 +1713,12 @@ static int AddDoc(const std::wstring& path, const std::wstring& text, bool modif
 
 
 // ---------------- 保存 / 重命名 小窗 ----------------
+#define IDPYBC_MODE1  4201
+#define IDPYBC_MODE2  4202
+#define IDPYBC_FMT1   4203
+#define IDPYBC_FMT2   4204
+#define IDPYBC_OK     4205
+#define IDPYBC_CANCEL 4206
 #define IDP_NAME    4001
 #define IDP_BROWSE  4002
 #define IDP_OK      4003
@@ -2100,6 +2121,52 @@ static bool AskPassword(const wchar_t* title, std::wstring& out) {
     return false;
 }
 
+static const wchar_t* kNativeTagLine = L"# PyEdit-Native-Mode: 1";
+
+static bool IsPybcBytes(const std::string& raw) {
+    return raw.size() >= 24 && raw.compare(0, 4, "PYB2", 4) == 0;
+}
+
+static bool ExtractPybc(const std::string& raw, std::wstring& outSrcW, std::string& outBc) {
+    if (!IsPybcBytes(raw)) return false;
+    auto rd32 = [&](size_t off) -> unsigned {
+        const unsigned char* p = (const unsigned char*)raw.data() + off;
+        return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+    };
+    unsigned bcLen = rd32(8);
+    if (bcLen == 0 || 12ull + bcLen + 4ull > raw.size()) return false;
+    unsigned srcLen = rd32(12 + bcLen);
+    if (12ull + bcLen + 4ull + srcLen > raw.size()) return false;
+    outBc.assign(raw.data() + 12, bcLen);
+    std::wstring w = BytesToWideUtf8(raw.data() + 16 + bcLen, (int)srcLen);
+    std::wstring c; c.reserve(w.size() + 16);
+    for (size_t k = 0; k < w.size(); k++) {
+        if (w[k] == L'\r') { if (k + 1 < w.size() && w[k + 1] == L'\n') continue; c += L"\r\n"; }
+        else if (w[k] == L'\n') c += L"\r\n";
+        else c.push_back(w[k]);
+    }
+    outSrcW.swap(c);
+    return true;
+}
+
+static bool IsTaggedNative(const std::wstring& text) {
+    std::wstring head = text.substr(0, text.size() > 300 ? 300 : text.size());
+    return head.find(kNativeTagLine) != std::wstring::npos;
+}
+
+static std::wstring TagNativeSource(const std::wstring& src) {
+    if (IsTaggedNative(src)) return src;
+    std::wstring norm;
+    norm.reserve(src.size() + 64);
+    for (size_t k = 0; k < src.size(); k++) {
+        if (src[k] == L'\r') { if (k + 1 < src.size() && src[k + 1] == L'\n') continue; norm += L"\r\n"; }
+        else if (src[k] == L'\n') norm += L"\r\n";
+        else norm.push_back(src[k]);
+    }
+    return std::wstring(L"# -*- coding: utf-8 -*-\r\n") + kNativeTagLine + L"\r\n" + norm;
+}
+
+
 static bool SaveDoc(int idx, bool saveAs) {    if (idx < 0 || idx >= (int)g_docs.size()) return false;
     if (idx == g_curDoc) SyncCurrentTab();
     Doc& d = g_docs[idx];
@@ -2112,9 +2179,22 @@ static bool SaveDoc(int idx, bool saveAs) {    if (idx < 0 || idx >= (int)g_docs
         target = out;
     }
 
-    std::string utf8 = WideToUtf8(d.text);
+    if (d.pybcFmt == 2 && d.encrypted) {
+        MessageBoxW(g_hMain, L"这个文件同时设了加密密码和字节码格式，先取消加密再存成字节码。",
+                    L"保存", MB_ICONWARNING);
+        return false;
+    }
+    std::wstring saveText = (d.pybcFmt == 1 && !d.encrypted) ? TagNativeSource(d.text) : d.text;
+    std::string utf8 = WideToUtf8(saveText);
     std::string outData;
-    if (d.encrypted) {
+    if (d.pybcFmt == 2 && !d.encrypted) {
+        std::wstring err;
+        if (!BuildPybcFromSource(utf8, outData, err)) {
+            MessageBoxW(g_hMain, (L"字节码编译失败，原文件未改动：\n\n" + err).c_str(),
+                        L"保存失败", MB_ICONERROR);
+            return false;
+        }
+    } else if (d.encrypted) {
         if (d.password.empty()) {
             std::wstring pw;
             if (!AskPassword(L"输入加密密码", pw)) return false;
@@ -2133,6 +2213,7 @@ static bool SaveDoc(int idx, bool saveAs) {    if (idx < 0 || idx >= (int)g_docs
     }
     d.path = target;
     d.name = PathFindFileNameW(target.c_str());
+    d.text = saveText;
     d.modified = false;
     if (idx == g_curDoc) {
         g_filePath = target;
@@ -2575,9 +2656,9 @@ static void SaveSession(bool force = false) {
         }
         out += "path=" + std::to_string((int)p8.size()) + "\n" + p8 + "\n";
         out += "name=" + std::to_string((int)n8.size()) + "\n" + n8 + "\n";
-        sprintf(buf, "dirty=%d\nsel=%d,%d\nflags=%d,%d\ntextlen=%d\n",
+        sprintf(buf, "dirty=%d\nsel=%d,%d\nflags=%d,%d,%d\ntextlen=%d\n",
                 (d.modified && !omitText) ? 1 : 0, (int)d.selStart, (int)d.selEnd,
-                d.encrypted ? 1 : 0, trunc, (int)t8.size());
+                d.encrypted ? 1 : 0, trunc, d.pybcFmt, (int)t8.size());
         out += buf;
         out += t8;
         out += "\n";
@@ -2687,8 +2768,9 @@ static bool RestoreSession() {
         if (l.rfind("sel=", 0) == 0) sscanf_s(l.c_str() + 4, "%d,%d", &ss, &se);
         // 新版在 sel 后多一行 flags=enc,trunc；旧版直接是 textlen，这里兼容两种
         if (!line(l)) { bad = true; break; }
+        int pfmt = 0;
         if (l.rfind("flags=", 0) == 0) {
-            sscanf_s(l.c_str() + 6, "%d,%d", &enc, &trunc);
+            sscanf_s(l.c_str() + 6, "%d,%d,%d", &enc, &trunc, &pfmt);
             if (!line(l)) { bad = true; break; }
         }
         tlen = SessInt(l, "textlen", -1);
@@ -2701,6 +2783,7 @@ static bool RestoreSession() {
         if (d.name.empty()) d.name = L"未命名.py";
         d.modified = (dirty != 0);
         d.encrypted = (enc != 0);
+        d.pybcFmt = (pfmt >= 0 && pfmt <= 2) ? pfmt : 0;
         d.selStart = ss; d.selEnd = se;
         d.scroll.x = 0; d.scroll.y = 0;
 
@@ -2712,7 +2795,15 @@ static bool RestoreSession() {
         } else if (!d.path.empty()) {
             std::string disk;
             if (ReadWholeFile(d.path, disk)) {
-                if (IsEncryptedBytes(disk) || LooksBinary(disk)) {
+                if (IsPybcBytes(disk)) {
+                    std::wstring srcW;
+                    std::string bcT;
+                    if (ExtractPybc(disk, srcW, bcT)) {
+                        d.text = srcW;
+                        d.pybcFmt = 2;
+                        haveText = true;
+                    }
+                } else if (IsEncryptedBytes(disk) || LooksBinary(disk)) {
                     d.encrypted = true;
                     std::wstring pw;
                     std::string plain;
@@ -2843,9 +2934,23 @@ static bool LoadFileFromPath(const std::wstring& path) {
         MessageBoxW(g_hMain, L"无法读取这个文件。", L"打开失败", MB_ICONERROR);
         return false;
     }
-    bool wasEncrypted = IsEncryptedBytes(raw);
+    int detectedFmt = 0;
+    bool isPybcDisk = IsPybcBytes(raw);
+    if (isPybcDisk) {
+        std::wstring srcW;
+        std::string bcTmp;
+        if (!ExtractPybc(raw, srcW, bcTmp)) {
+            MessageBoxW(g_hMain, L"字节码 .py 文件头损坏或格式不完整，无法安全读取。",
+                        L"打开失败", MB_ICONERROR);
+            return false;
+        }
+        raw = WideToUtf8(srcW);
+        detectedFmt = 2;
+    }
+    bool wasEncrypted = !isPybcDisk && IsEncryptedBytes(raw);
     // 没有文件头但看着就是密文（旧版本加密的文件）：也走解密，绝不把乱码当源码打开
-    bool legacyEncrypted = !wasEncrypted && LooksBinary(raw);
+    // （字节码二进制 .py 已在上面专门识别还原，不进密码询问）
+    bool legacyEncrypted = !wasEncrypted && !isPybcDisk && LooksBinary(raw);
     std::wstring filePassword;
     if (wasEncrypted || legacyEncrypted) {
         std::wstring pw;
@@ -2921,7 +3026,9 @@ static bool LoadFileFromPath(const std::wstring& path) {
     }
 
     // 一律新开标签，原来那个标签（哪怕还是空的）原样保留
-    AddDoc(path, conv, false);
+    if (detectedFmt == 0 && IsTaggedNative(conv)) detectedFmt = 1;
+    int newIdx = AddDoc(path, conv, false);
+    if (newIdx >= 0 && newIdx < (int)g_docs.size()) g_docs[newIdx].pybcFmt = detectedFmt;
     if (wasEncrypted && g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) {
         g_docs[g_curDoc].encrypted = true;
         g_docs[g_curDoc].password = filePassword;
@@ -2978,6 +3085,319 @@ static void ToggleEncryptDoc() {
     }
 }
 
+// ---------------- 字节码工坊（隐藏功能：设置里版本号连点两次解锁） ----------------
+static HWND g_hPybcWnd = NULL;
+static bool g_pybcDone = false, g_pybcAccepted = false;
+static int g_pybcChoiceMode = 2;   // 1=直接改动原文件，2=新生成一个文件（默认新文件更安全）
+static int g_pybcChoiceFmt = 2;    // 1=标记源码（原生可读），2=字节码二进制（原生读不了）
+static HWND g_pybcFmtTip = NULL;
+static HBRUSH g_brPybcBg = NULL;
+
+static void PybcRefreshButtons(HWND hWnd) {
+    struct { int id; bool sel; } items[4] = {
+        { IDPYBC_MODE1, g_pybcChoiceMode == 1 },
+        { IDPYBC_MODE2, g_pybcChoiceMode == 2 },
+        { IDPYBC_FMT1,  g_pybcChoiceFmt == 1 },
+        { IDPYBC_FMT2,  g_pybcChoiceFmt == 2 }
+    };
+    for (int i = 0; i < 4; i++) {
+        HWND b = GetDlgItem(hWnd, items[i].id);
+        if (!b) continue;
+        const wchar_t* base = L"";
+        switch (items[i].id) {
+        case IDPYBC_MODE1: base = L"直接改动那个文件"; break;
+        case IDPYBC_MODE2: base = L"新生成一个文件"; break;
+        case IDPYBC_FMT1:  base = L"标记源码（原生能读）"; break;
+        case IDPYBC_FMT2:  base = L"字节码二进制（原生读不了）"; break;
+        }
+        std::wstring t = items[i].sel ? (std::wstring(L"✔ ") + base) : (std::wstring(L"　") + base);
+        SetWindowTextW(b, t.c_str());
+        InvalidateRect(b, NULL, TRUE);
+    }
+    if (g_pybcFmtTip) {
+        if (g_pybcChoiceFmt == 1)
+            SetWindowTextW(g_pybcFmtTip, L"标记源码：开头加两行标记注释，内容是正常源码，系统 Python 双击直接能跑。");
+        else
+            SetWindowTextW(g_pybcFmtTip, L"字节码二进制：后缀仍叫 .py，内容已是编译好的二进制，原生 Python 读不了，本编辑器能开能跑。");
+    }
+}
+
+static void PybcDrawBtn(DRAWITEMSTRUCT* dis, HWND hWnd) {
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    int id = (int)dis->CtlID;
+    bool sel = false;
+    if (id == IDPYBC_MODE1) sel = (g_pybcChoiceMode == 1);
+    if (id == IDPYBC_MODE2) sel = (g_pybcChoiceMode == 2);
+    if (id == IDPYBC_FMT1) sel = (g_pybcChoiceFmt == 1);
+    if (id == IDPYBC_FMT2) sel = (g_pybcChoiceFmt == 2);
+    bool isOk = (id == IDPYBC_OK);
+    bool accent = sel || isOk;
+
+    HBRUSH fill = CreateSolidBrush(accent ? C_ACCENT : C_PANEL);
+    HPEN pen = CreatePen(PS_SOLID, 1, accent ? C_ACCENT : C_BORDER);
+    HGDIOBJ ob = SelectObject(dc, fill);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, S(8), S(8));
+    SelectObject(dc, ob); DeleteObject(fill);
+    SelectObject(dc, op); DeleteObject(pen);
+
+    wchar_t txt[160] = L"";
+    GetWindowTextW(GetDlgItem(hWnd, id), txt, 160);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, accent ? RGB(255, 255, 255) : C_TEXT);
+    HFONT f = g_fontUI ? g_fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HGDIOBJ of = SelectObject(dc, f);
+    DrawTextW(dc, txt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+
+static LRESULT CALLBACK PybcWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_CREATE: {
+        g_brPybcBg = CreateSolidBrush(C_PANEL);
+        HFONT f = g_fontUI ? g_fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        struct { const wchar_t* t; int x, y, w, h; bool lbl; int id; } defs[] = {
+            { L"把当前这个 Python 文件转换成下面两种模式之一（文件名后缀仍然保持 .py）：", 18, 14, 500, 22, true, 0 },
+            { L"① 保存方式：", 18, 46, 200, 20, true, 0 },
+            { L"", 18, 70, 240, 36, false, IDPYBC_MODE1 },
+            { L"", 270, 70, 240, 36, false, IDPYBC_MODE2 },
+            { L"② 文件格式：", 18, 118, 200, 20, true, 0 },
+            { L"", 18, 142, 240, 36, false, IDPYBC_FMT1 },
+            { L"", 270, 142, 240, 36, false, IDPYBC_FMT2 }
+        };
+        for (int i = 0; i < 7; i++) {
+            HWND c = CreateWindowExW(0, defs[i].lbl ? L"STATIC" : L"BUTTON", defs[i].t,
+                defs[i].lbl ? (WS_CHILD | WS_VISIBLE | SS_LEFT) : (WS_CHILD | WS_VISIBLE | BS_OWNERDRAW),
+                S(defs[i].x), S(defs[i].y), S(defs[i].w), S(defs[i].h), hWnd,
+                (HMENU)(INT_PTR)defs[i].id, g_hInst, NULL);
+            SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+        }
+        g_pybcFmtTip = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            S(18), S(190), S(500), S(40), hWnd, NULL, g_hInst, NULL);
+        SendMessageW(g_pybcFmtTip, WM_SETFONT, (WPARAM)f, TRUE);
+        PybcRefreshButtons(hWnd);
+
+        HWND okB = CreateWindowExW(0, L"BUTTON", L"开始转换", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            S(308), S(236), S(100), S(34), hWnd, (HMENU)(INT_PTR)IDPYBC_OK, g_hInst, NULL);
+        HWND cB = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            S(418), S(236), S(90), S(34), hWnd, (HMENU)(INT_PTR)IDPYBC_CANCEL, g_hInst, NULL);
+        SendMessageW(okB, WM_SETFONT, (WPARAM)f, TRUE);
+        SendMessageW(cB, WM_SETFONT, (WPARAM)f, TRUE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc; GetClientRect(hWnd, &rc);
+        if (!g_brPybcBg) g_brPybcBg = CreateSolidBrush(C_PANEL);
+        FillRect(dc, &rc, g_brPybcBg);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, (HWND)lParam == g_pybcFmtTip ? C_DIM : C_TEXT);
+        if (!g_brPybcBg) g_brPybcBg = CreateSolidBrush(C_PANEL);
+        return (LRESULT)g_brPybcBg;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
+        if (dis && dis->CtlType == ODT_BUTTON) { PybcDrawBtn(dis, hWnd); return TRUE; }
+        return FALSE;
+    }
+    case WM_COMMAND: {
+        switch (LOWORD(wParam)) {
+        case IDPYBC_MODE1: g_pybcChoiceMode = 1; PybcRefreshButtons(hWnd); return 0;
+        case IDPYBC_MODE2: g_pybcChoiceMode = 2; PybcRefreshButtons(hWnd); return 0;
+        case IDPYBC_FMT1:  g_pybcChoiceFmt = 1;  PybcRefreshButtons(hWnd); return 0;
+        case IDPYBC_FMT2:  g_pybcChoiceFmt = 2;  PybcRefreshButtons(hWnd); return 0;
+        case IDPYBC_OK:    g_pybcAccepted = true; g_pybcDone = true; return 0;
+        case IDPYBC_CANCEL: g_pybcAccepted = false; g_pybcDone = true; return 0;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        g_pybcAccepted = false;
+        g_pybcDone = true;
+        return 0;
+    case WM_DESTROY:
+        if (g_brPybcBg) { DeleteObject(g_brPybcBg); g_brPybcBg = NULL; }
+        g_pybcWndOpen = false;
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void ApplyPybcWorkshop(int mode, int fmt) {
+    if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
+    SyncCurrentTab();
+    Doc dCopy = g_docs[g_curDoc];   // 先拷一份，后面 AddDoc 会改 g_curDoc 和 vector 地址
+    std::wstring srcW = (g_curDoc >= 0) ? GetEditText() : dCopy.text;
+    if (srcW.find_first_not_of(L" \t\r\n") == std::wstring::npos) {
+        MessageBoxW(g_hMain, L"当前编辑器里没有代码，转换出来也是空的，已取消。", L"字节码工坊", MB_ICONINFORMATION);
+        return;
+    }
+
+    int idx = -1;
+    for (int i = 0; i < (int)g_docs.size(); i++) if (g_docs[i].path == dCopy.path && i == g_curDoc) idx = i;
+    if (g_curDoc >= 0 && g_curDoc < (int)g_docs.size()) idx = g_curDoc;
+
+    if (fmt == 2) {
+        if (g_pythonPath.empty()) { std::wstring py = FindPython(); if (!py.empty()) g_pythonPath = py; }
+        if (g_pythonPath.empty()) {
+            DetectPython(false);
+            if (g_pythonPath.empty()) {
+                MessageBoxW(g_hMain, L"没找到本机 Python 解释器，无法编译字节码。\n可以改用「标记源码」格式，它不需要预编译。",
+                            L"字节码工坊", MB_ICONWARNING);
+                return;
+            }
+        }
+    }
+
+    bool toNewFile = (mode == 2) || dCopy.path.empty();
+    std::wstring target = dCopy.path;
+    if (toNewFile) {
+        std::wstring base = dCopy.name.empty() ? L"脚本.py" : dCopy.name;
+        size_t dot = base.find_last_of(L'.');
+        if (dot != std::wstring::npos) base = base.substr(0, dot);
+        base += (fmt == 2) ? L"_bytecode.py" : L"_tagged.py";
+        std::wstring dir = dCopy.path.empty() ? DefaultSaveDir() : DirNameOf(dCopy.path);
+        if (!ShowSavePrompt(base, dir, target, L"字节码工坊：新生成文件保存到哪", false)) return;
+        if (target.size() < 3 || _wcsicmp(target.c_str() + target.size() - 3, L".py") != 0) target += L".py";
+    }
+
+    std::string outData;
+    std::wstring memText = srcW;
+    if (fmt == 1) {
+        memText = TagNativeSource(srcW);
+        outData = WideToUtf8(memText);
+    } else {
+        std::wstring err;
+        if (!BuildPybcFromSource(WideToUtf8(srcW), outData, err)) {
+            MessageBoxW(g_hMain, (L"编译字节码失败，文件没有改动：\n\n" + err).c_str(), L"字节码工坊", MB_ICONERROR);
+            return;
+        }
+    }
+
+    std::wstring bakPath;
+    if (!toNewFile) {
+        // 直接改动原文件前，先原样复制一份 .bak 备份在旁，随时能反悔
+        bakPath = target + L".bak";
+        if (!CopyFileW(target.c_str(), bakPath.c_str(), FALSE)) bakPath.clear();
+    }
+    if (!WriteWholeFile(target, outData)) {
+        MessageBoxW(g_hMain, L"写入目标文件失败，请检查是否被占用或无写入权限。", L"字节码工坊", MB_ICONERROR);
+        return;
+    }
+
+    if (toNewFile) {
+        int ni = AddDoc(target, memText, false);
+        if (ni >= 0 && ni < (int)g_docs.size()) {
+            g_docs[ni].pybcFmt = fmt;
+            g_docs[ni].modified = false;
+            if (ni == g_curDoc) { g_modified = false; SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0); }
+        }
+        UpdateStatus();
+        TabInvalidate();
+    } else if (idx >= 0 && idx < (int)g_docs.size()) {
+        g_docs[idx].pybcFmt = fmt;
+        g_docs[idx].text = memText;
+        g_docs[idx].modified = false;
+        g_docs[idx].path = target;
+        g_docs[idx].name = PathFindFileNameW(target.c_str());
+        if (idx == g_curDoc) {
+            g_filePath = target;
+            g_modified = false;
+            g_loading = true;
+            ResetHighlightCache();
+            SendMessageW(g_hEdit, WM_SETTEXT, 0, (LPARAM)memText.c_str());
+            SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
+            g_loading = false;
+            Highlight();
+            UpdateStatus();
+        }
+        TabInvalidate();
+    }
+
+    std::wstring msg = toNewFile ? (L"已生成新文件（原文件没动）：\n" + target)
+                                : (L"已直接改写原文件：\n" + target + (bakPath.empty() ? L"" : (L"\n原内容已备份到：\n" + bakPath)));
+    msg += L"\n\n";
+    msg += (fmt == 1) ? L"这是「标记源码」：原生 Python 能直接读、能直接跑；本编辑器也已给它打上标记。"
+                      : L"这是「字节码二进制」：后缀是 .py，但里面已是二进制，原生 Python 直接读会报错；"
+                        L"本编辑器打开看到的是正常源码、Ctrl+S 仍存成字节码、F5 直接跑字节码。";
+    MessageBoxW(g_hMain, msg.c_str(), L"字节码工坊", MB_OK | MB_ICONINFORMATION);
+}
+
+static void OpenPybcWorkshop() {
+    if (!g_hMain || g_pybcWndOpen) return;
+    SyncCurrentTab();
+    if (g_curDoc < 0 || g_curDoc >= (int)g_docs.size()) return;
+    if (g_docs[g_curDoc].encrypted) {
+        MessageBoxW(g_hMain, L"当前文档设了加密密码。先用「文件 → 加密文档 / 解密文档」改回普通文件，再进字节码工坊。",
+                    L"字节码工坊", MB_ICONINFORMATION);
+        return;
+    }
+
+    static bool clsReg = false;
+    if (!clsReg) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = PybcWndProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"PyPybcWorkshop";
+        RegisterClassExW(&wc);
+        clsReg = true;
+    }
+    if (g_hPybcWnd) { SetForegroundWindow(g_hPybcWnd); return; }
+
+    g_pybcWndOpen = true;
+    g_pybcDone = false;
+    g_pybcAccepted = false;
+    g_pybcFmtTip = NULL;
+
+    RECT adj = {0, 0, S(530), S(284)};
+    AdjustWindowRectEx(&adj, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    int w = adj.right - adj.left, h = adj.bottom - adj.top;
+    RECT pr = {0, 0, 0, 0};
+    if (g_hMain) GetWindowRect(g_hMain, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+
+    std::wstring title = L"字节码工坊 — " + g_docs[g_curDoc].name;
+    g_hPybcWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PyPybcWorkshop", title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, NULL, NULL, g_hInst, NULL);
+    if (!g_hPybcWnd) { g_pybcWndOpen = false; return; }
+
+    EnableWindow(g_hMain, FALSE);
+    ShowWindow(g_hPybcWnd, SW_SHOW);
+    SetForegroundWindow(g_hPybcWnd);
+
+    MSG msg;
+    while (!g_pybcDone) {
+        if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { PostQuitMessage((int)msg.wParam); break; }
+            if (msg.hwnd == g_hPybcWnd && IsDialogMessageW(g_hPybcWnd, &msg)) continue;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        } else {
+            Sleep(12);
+        }
+    }
+    if (g_hPybcWnd) DestroyWindow(g_hPybcWnd);
+    g_hPybcWnd = NULL;
+    g_pybcWndOpen = false;
+    EnableWindow(g_hMain, TRUE);
+    SetForegroundWindow(g_hMain);
+    if (g_pybcAccepted) ApplyPybcWorkshop(g_pybcChoiceMode, g_pybcChoiceFmt);
+}
+
 static bool ConfirmDiscard() {
     SyncCurrentTab();
     for (int i = 0; i < (int)g_docs.size(); i++) {
@@ -3029,8 +3449,16 @@ static std::wstring PrefsPath() {
     return dir + L"\\prefs.ini";
 }
 
+static std::wstring TempDirPath();
+static void DetectPython(bool verbose);
+static std::wstring FindPython();
+static bool BuildPybcFromSource(const std::string& srcUtf8, std::string& outRaw, std::wstring& errMsg);
+
+// —— 字节码二进制 .py 私有格式：PYB2 + magic(4) + bcLen(4) + marshal字节码 + srcLen(4) + UTF8源码 ——
+// 后缀仍是 .py，原生 Python 当源码读会直接报错；本编辑器能解出源码查看编辑，也能直接跑字节码。
 static void LoadPrefs() {
     g_openModeRun = false;
+    g_openModeKind = 0;
     g_cmpEnabled = true;
     std::string raw;
     bool have = ReadWholeFile(PrefsPath(), raw);
@@ -3055,7 +3483,12 @@ static void LoadPrefs() {
             size_t b = line.find_first_not_of(L" \t");
             if (b != std::wstring::npos && b > 0) line = line.substr(b);
             if (line.rfind(L"openmode=", 0) == 0) {
-                g_openModeRun = (line.substr(9) == L"run");
+                g_openModeKind = (line.substr(9) == L"pyrun") ? 2 : ((line.substr(9) == L"run") ? 1 : 0);
+                g_openModeRun = (g_openModeKind == 1);
+            } else if (line.rfind(L"pybcunlock=", 0) == 0) {
+                g_pybcUnlock = (line.substr(10) == L"1");
+            } else if (line.rfind(L"rundirect=", 0) == 0) {
+                g_runDirectMode = (line.substr(10) == L"1");
             } else if (line.rfind(L"complete=", 0) == 0) {
                 g_cmpEnabled = (line.substr(9) != L"off");
             } else if (line.rfind(L"fontsize=", 0) == 0) {
@@ -3071,7 +3504,8 @@ static void LoadPrefs() {
 }
 
 static void SavePrefs() {
-    std::wstring s = std::wstring(L"openmode=") + (g_openModeRun ? L"run" : L"edit") + L"\r\n";
+    const wchar_t* omStr = (g_openModeKind == 2) ? L"pyrun" : ((g_openModeKind == 1) ? L"run" : L"edit");
+    std::wstring s = std::wstring(L"openmode=") + omStr + L"\r\n";
     s += std::wstring(L"fontsize=") + std::to_wstring(g_fontPt) + L"\r\n";
     s += std::wstring(L"complete=") + (g_cmpEnabled ? L"on" : L"off") + L"\r\n";
     // 主题键必须原样保留，否则改字号/改打开方式会把主题设置冲掉
@@ -3216,6 +3650,133 @@ static bool CaptureCmd(const std::wstring& cmd, std::wstring& outText, DWORD tim
     outText = DecodeToolBytes(acc.data(), acc.size());
     if (timedOut) outText += L"\r\n[命令超时未结束，已强制中止]\r\n";
     return !timedOut;
+}
+
+// 同步调本机 Python 把 UTF-8 源码编译成 marshal 字节码（带回解释器 magic），失败给出具体错误
+static bool BuildPybcFromSource(const std::string& srcUtf8, std::string& outRaw, std::wstring& errMsg) {
+    std::wstring py = g_pythonPath;
+    if (py.empty()) py = FindPython();
+    if (py.empty()) { errMsg = L"没找到本机 Python 解释器，无法编译字节码。"; return false; }
+
+    std::wstring errFile = TempDirPath() + L"\\_pybc_err_" + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    DeleteFileW(errFile.c_str());
+
+    SECURITY_ATTRIBUTES sa; sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;
+    HANDLE hInR = NULL, hInW = NULL, hOutR = NULL, hOutW = NULL;
+    if (!CreatePipe(&hInR, &hInW, &sa, 0)) return false;
+    SetHandleInformation(hInW, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&hOutR, &hOutW, &sa, 0)) { CloseHandle(hInR); CloseHandle(hInW); return false; }
+    SetHandleInformation(hOutR, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE hErr = CreateFileW(errFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    const char* boot =
+        "import sys,marshal,importlib.util\n"
+        "src=sys.stdin.buffer.read()\n"
+        "code=compile(src,'<pyedit>','exec')\n"
+        "m=marshal.dumps(code)\n"
+        "sys.stdout.buffer.write(importlib.util.MAGIC_NUMBER+len(m).to_bytes(4,'little')+m)\n";
+    std::wstring wb;
+    for (const char* c = boot; *c; c++) wb.push_back((wchar_t)(unsigned char)*c);
+    std::wstring cmd = L"\"" + py + L"\" -I -X utf8 -c \"" + wb + L"\"";
+
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = hInR;
+    si.hStdOutput = hOutW;
+    si.hStdError = (hErr != INVALID_HANDLE_VALUE) ? hErr : GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+
+    BOOL ok = CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             NULL, NULL, &si, &pi);
+    CloseHandle(hInR); hInR = NULL;
+    CloseHandle(hOutW); hOutW = NULL;
+    if (hErr != INVALID_HANDLE_VALUE) CloseHandle(hErr);
+
+    if (!ok) {
+        CloseHandle(hInW); CloseHandle(hOutR);
+        errMsg = L"无法启动 Python 解释器。";
+        DeleteFileW(errFile.c_str());
+        return false;
+    }
+
+    std::string outBuf;
+    auto pumpOut = [&]() {
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(hOutR, NULL, 0, NULL, &avail, NULL) || !avail) break;
+            char tmp[8192];
+            DWORD want = avail > sizeof(tmp) ? sizeof(tmp) : avail, got = 0;
+            if (!ReadFile(hOutR, tmp, want, &got, NULL) || !got) break;
+            outBuf.append(tmp, got);
+            if (outBuf.size() > 64u * 1024u * 1024u) break;
+        }
+    };
+
+    size_t wpos = 0;
+    DWORD t0 = GetTickCount();
+    bool timeout = false;
+    for (;;) {
+        pumpOut();
+        if (wpos < srcUtf8.size()) {
+            DWORD written = 0;
+            size_t chunk = srcUtf8.size() - wpos;
+            if (chunk > 16384) chunk = 16384;
+            if (!WriteFile(hInW, srcUtf8.data() + wpos, (DWORD)chunk, &written, NULL) || written == 0) {
+                CloseHandle(hInW); hInW = NULL;
+            } else {
+                wpos += written;
+            }
+        } else if (hInW) {
+            CloseHandle(hInW); hInW = NULL;
+        }
+        if (WaitForSingleObject(pi.hProcess, 10) == WAIT_OBJECT_0) {
+            pumpOut();
+            // 管道里可能还有刚到的数据，多排两次拿干净
+            Sleep(20); pumpOut();
+            break;
+        }
+        if (GetTickCount() - t0 > 20000) { timeout = true; break; }
+    }
+    if (hInW) { CloseHandle(hInW); hInW = NULL; }
+    if (timeout) TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 3000);
+    pumpOut();
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hOutR);
+
+    std::string errRaw;
+    ReadWholeFile(errFile, errRaw);
+    DeleteFileW(errFile.c_str());
+
+    if (timeout) { errMsg = L"编译超时（20 秒未完成）。"; return false; }
+    if (exitCode != 0 || outBuf.size() < 8) {
+        errMsg = DecodeToolBytes(errRaw.data(), errRaw.size());
+        if (errMsg.empty()) errMsg = L"Python 返回错误（代码语法有错误，未能编译）。";
+        return false;
+    }
+    const unsigned char* q = (const unsigned char*)outBuf.data();
+    unsigned mLen = (unsigned)q[4] | ((unsigned)q[5] << 8) | ((unsigned)q[6] << 16) | ((unsigned)q[7] << 24);
+    if (8ull + mLen != outBuf.size() || mLen == 0) { errMsg = L"编译输出长度异常。"; return false; }
+
+    auto append32 = [&](unsigned v, std::string& dst) {
+        char b[4] = { (char)(v & 0xFF), (char)((v >> 8) & 0xFF), (char)((v >> 16) & 0xFF), (char)((v >> 24) & 0xFF) };
+        dst.append(b, 4);
+    };
+    outRaw.clear();
+    outRaw.reserve(24 + mLen + srcUtf8.size());
+    outRaw.append("PYB2", 4);
+    outRaw.append(outBuf.data(), 4);
+    append32(mLen, outRaw);
+    outRaw.append(outBuf.data() + 8, mLen);
+    append32((unsigned)srcUtf8.size(), outRaw);
+    outRaw.append(srcUtf8);
+    return true;
 }
 
 static std::wstring TrimStr(std::wstring s) {
@@ -3654,6 +4215,177 @@ static const char* kGuiWrap =
     "except BaseException:\n"
     "    traceback.print_exc()\n";
 
+// 直连 Python 模式：不经 PyEditLaunch 启动器、不写包装脚本文件，直接拉起 python.exe，
+// 通过一条专用匿名管道把源码（或字节码）喂给解释器执行。stdin 管道完整留给脚本 input() 使用。
+struct CodeFeedArg { HANDLE hWrite; std::string data; };
+static DWORD WINAPI CodeFeedThread(LPVOID param) {
+    CodeFeedArg* a = (CodeFeedArg*)param;
+    if (a) {
+        size_t pos = 0;
+        while (pos < a->data.size()) {
+            size_t chunk = a->data.size() - pos;
+            if (chunk > 16384) chunk = 16384;
+            DWORD wr = 0;
+            if (!WriteFile(a->hWrite, a->data.data() + pos, (DWORD)chunk, &wr, NULL) || wr == 0) break;
+            pos += wr;
+        }
+        CloseHandle(a->hWrite);
+        delete a;
+    }
+    return 0;
+}
+
+static void RunScriptDirectPipe(const std::wstring& codeAll, const std::wstring& origPath, bool tryBytecode) {
+    std::string payload;
+    bool isBc = false;
+    if (tryBytecode && !origPath.empty()) {
+        std::string disk;
+        if (ReadWholeFile(origPath, disk) && IsPybcBytes(disk)) {
+            std::wstring srcW;
+            std::string bc;
+            if (ExtractPybc(disk, srcW, bc)) {
+                // 打包成 magic(4) + bcLen(4) + bc + 源码UTF8：解释器版本 magic 不匹配时自动退回源码执行
+                const unsigned char* mp = (const unsigned char*)disk.data() + 4;
+                unsigned bcLen = (unsigned)bc.size();
+                auto w32 = [&](unsigned v) {
+                    char b[4] = { (char)(v & 255), (char)((v >> 8) & 255), (char)((v >> 16) & 255), (char)((v >> 24) & 255) };
+                    payload.append(b, 4);
+                };
+                payload.append((const char*)mp, 4);
+                w32(bcLen);
+                payload.append(bc);
+                std::string src8 = WideToUtf8(srcW);
+                payload.append(src8);
+                isBc = true;
+            }
+        }
+    }
+    if (payload.empty()) payload = WideToUtf8(codeAll);
+    if (payload.empty()) { AppendOutput(L"[没有代码，未执行]\n"); return; }
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hR = NULL, hW = NULL;
+    if (!CreatePipe(&hR, &hW, &sa, 0)) { AppendOutput(L"[创建输出管道失败]\n"); return; }
+    SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE hInR = NULL, hInW = NULL;
+    if (!CreatePipe(&hInR, &hInW, &sa, 0)) { hInR = NULL; hInW = NULL; }
+    else SetHandleInformation(hInW, HANDLE_FLAG_INHERIT, 0);
+
+    // 代码专用管道：只有读端 hCodeR 给子进程，写端 hCodeW 禁止子进程继承，否则子进程自己握着写端永远读不到 EOF
+    HANDLE hCodeR = NULL, hCodeW = NULL;
+    if (!CreatePipe(&hCodeR, &hCodeW, &sa, 0)) {
+        CloseHandle(hR); CloseHandle(hW);
+        if (hInR) CloseHandle(hInR);
+        if (hInW) CloseHandle(hInW);
+        AppendOutput(L"[创建代码管道失败]\n");
+        return;
+    }
+    SetHandleInformation(hCodeW, HANDLE_FLAG_INHERIT, 0);
+
+    const char* boot =
+        "import sys,os,marshal,msvcrt,importlib.util\n"
+        "h=int(sys.argv[1]);m=sys.argv[2];p=sys.argv[3]\n"
+        "f=os.fdopen(msvcrt.open_osfhandle(h,os.O_RDONLY|getattr(os,'O_BINARY',0)),'rb')\n"
+        "d=f.read();f.close()\n"
+        "sys.argv=[p]\n"
+        "g={'__name__':'__main__','__file__':p,'__package__':None}\n"
+        "if m!='1' and len(d)>=8 and d[:4]==importlib.util.MAGIC_NUMBER:\n"
+        " n=int.from_bytes(d[4:8],'little');exec(marshal.loads(d[8:8+n]),g)\n"
+        "else:\n"
+        " s=d[8+int.from_bytes(d[4:8],'little'):].decode('utf-8-sig') if m!='1' else d.decode('utf-8-sig')\n"
+        " exec(compile(s,p,'exec'),g)\n";
+    std::wstring wb;
+    for (const char* c = boot; *c; c++) wb.push_back((wchar_t)(unsigned char)*c);
+
+    std::wstring shownFile = origPath.empty() ? (L"<pyedit>/" + std::to_wstring(GetCurrentProcessId()) + L".py") : origPath;
+    std::wstring cmd = L"\"" + g_pythonPath + L"\" -X utf8 -u -c \"" + wb + L"\" " +
+                       std::to_wstring((unsigned)(UINT_PTR)hCodeR) + (isBc ? L" 2 \"" : L" 1 \"") + shownFile + L"\"";
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hW;
+    si.hStdError = hW;
+    si.hStdInput = hInR;
+
+    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+    SetEnvironmentVariableW(L"PYTHONUNBUFFERED", L"1");
+
+    std::wstring workDir = DirNameOf(origPath);
+
+    if (g_inWrite) { CloseHandle(g_inWrite); g_inWrite = NULL; }
+    if (g_pi.hProcess) { CloseHandle(g_pi.hProcess); g_pi.hProcess = NULL; }
+    if (g_pi.hThread) { CloseHandle(g_pi.hThread); g_pi.hThread = NULL; }
+    ZeroMemory(&g_pi, sizeof(g_pi));
+    DWORD seq = ++g_runSeq;
+    BOOL ok = CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             NULL, workDir.c_str(), &si, &g_pi);
+    DWORD createErr = GetLastError();
+    CloseHandle(hW);
+    if (hInR) CloseHandle(hInR);
+    CloseHandle(hCodeR);
+    if (!ok) {
+        CloseHandle(hR);
+        if (hInW) CloseHandle(hInW);
+        CloseHandle(hCodeW);
+        wchar_t err[300];
+        swprintf_s(err, L"[直连模式启动 Python 失败，错误码 %lu]\n", createErr);
+        AppendOutput(err);
+        return;
+    }
+    g_inWrite = hInW;
+
+    SetWindowTextW(g_hOut, L"");
+    g_outAll.clear();
+    g_outU8Tail.clear();
+    g_lastRunHadError = false;
+    g_outputLimitShown = false;
+    AppendOutput(isBc ? L"[直连 Python：直接装载文件内字节码执行（未写包装脚本）]\n\n"
+                      : L"[直连 Python：代码已由管道直接交给解释器（未写包装脚本）]\n\n");
+
+    g_hReadPipe = hR;
+    SetRunningUI(true);
+    g_outFollowHold = 0;
+    SetTimer(g_hMain, IDT_RUNFOLLOW, 800, NULL);
+    if (!g_runView) { g_runView = true; ShowPage(0); LayoutAll(); }
+    EnterRunFull();
+
+    if (!RunDetached(ReaderThread, (LPVOID)hR))
+        AppendOutput(L"[读输出线程启动失败，请停止后重试]\n");
+
+    CodeFeedArg* cfa = new CodeFeedArg{hCodeW, std::move(payload)};
+    if (!RunDetached(CodeFeedThread, cfa)) {
+        CloseHandle(hCodeW);
+        delete cfa;
+        AppendOutput(L"[代码投喂线程启动失败]\n");
+    }
+
+    HANDLE hProcDup = NULL;
+    RunWaitArg* wa = new RunWaitArg{NULL, seq};
+    if (DuplicateHandle(GetCurrentProcess(), g_pi.hProcess, GetCurrentProcess(), &hProcDup,
+                        0, FALSE, DUPLICATE_SAME_ACCESS))
+        wa->hProc = hProcDup;
+    else
+        wa->hProc = NULL;
+    if (wa->hProc) {
+        if (!RunDetached(WaiterThread, wa)) {
+            CloseHandle(wa->hProc);
+            delete wa;
+            AppendOutput(L"[进程监视线程启动失败，请手动点停止]\n");
+        }
+    } else {
+        delete wa;
+        AppendOutput(L"[无法监视 Python 进程]\n");
+    }
+}
+
 static void RunScript() {
     if (g_running) {
         // 上次跑完/停掉之后状态没复位的情况：进程其实早没了，这里直接放行重新跑，
@@ -3705,6 +4437,12 @@ static void RunScript() {
             if (r == IDYES) ShellExecuteW(g_hMain, L"open", L"https://www.python.org/downloads/", NULL, NULL, SW_SHOWNORMAL);
             return;
         }
+    }
+    bool pybcDoc = (g_curDoc >= 0 && g_curDoc < (int)g_docs.size() && g_docs[g_curDoc].pybcFmt == 2 && !g_docs[g_curDoc].encrypted);
+    if (g_runDirectMode || pybcDoc) {
+        bool tryBc = pybcDoc && !g_modified && !g_filePath.empty();
+        RunScriptDirectPipe(codeAll, g_filePath, tryBc);
+        return;
     }
     std::wstring runPath = g_filePath;
     if (g_modified || runPath.empty()) {
@@ -3857,12 +4595,13 @@ static void OpenSmart(const std::wstring& path) {
     if (!LoadFileFromPath(path)) return;
 
     // 0 字节文件没有代码可执行，永远进编辑模式
-    if (g_openModeRun && !emptyFile) {
+    if ((g_openModeRun || g_openModeKind == 2) && !emptyFile) {
         if (g_running) StopRun(false);
         g_runView = true;
         ShowPage(0);
         LayoutAll();
-        RunScript();
+        if (g_openModeKind == 2) RunScriptDirectPipe(GetEditText(), path, false);
+        else RunScript();
     } else {
         g_runView = false;
         ShowPage(0);
@@ -4191,12 +4930,13 @@ static void LayoutAll() {
     int bh = S(32);
     int by = menuH + (S(52) - bh) / 2;
     int bx = S(12);
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 10; i++) {
         if (!g_hBtns[i]) continue;
         // 运行视图只留“运行/停止”“切换回编辑”“复制日志”“复制错误日志”
         if (g_runView && i != 2 && i != 5 && i != 7 && i != 8) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
         // 编辑视图里不显示「切换回编辑 / 复制日志 / 复制错误日志」，只有运行视图才用得上
         if (!g_runView && (i == 5 || i == 7 || i == 8)) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
+        if (i == 9 && (!g_pybcUnlock || g_runView)) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
         // 代码块页里没有补全这回事，别的按钮照旧
         if (g_page == 4 && i == 6) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
         if (!IsWindowVisible(g_hBtns[i])) ShowWindow(g_hBtns[i], SW_SHOW);
@@ -4210,6 +4950,7 @@ static void LayoutAll() {
         else if (i == 6) bw = S(76);
         else if (i == 7) bw = S(88);
         else if (i == 8) bw = S(104);
+        else if (i == 9) bw = S(98);
         MoveWindow(g_hBtns[i], bx, by, bw, bh, TRUE);
         bx += bw + S(8);
     }
@@ -4602,9 +5343,9 @@ static void RefreshSetInfo() {
     s += L"安装目录：" + AppDirPath() + L"\r\n";
     s += L"日志目录：" + LogFolderPath() + L"\r\n";
     s += L"当前字号：" + std::to_wstring(g_fontPt) + L" pt\r\n";
-    s += L"默认打开方式：" + std::wstring(g_openModeRun ? L"直接运行（上半日志 / 下半输入）" : L"编辑代码");
+    s += L"默认打开方式：" + std::wstring(g_openModeKind == 2 ? L"Python 直跑（不经启动器包装）" : (g_openModeKind == 1 ? L"直接运行（上半日志 / 下半输入）" : L"编辑代码"));
     SetWindowTextW(g_hSetInfo, s.c_str());
-    if (g_hSetBtns[6]) SetWindowTextW(g_hSetBtns[6], g_openModeRun ? L"默认打开方式：运行" : L"默认打开方式：编辑");
+    if (g_hSetBtns[6]) SetWindowTextW(g_hSetBtns[6], g_openModeKind == 2 ? L"默认打开方式：Python 直跑" : (g_openModeRun ? L"默认打开方式：运行" : L"默认打开方式：编辑"));
 }
 
 // ---- 库列表 / 安装（后台线程跑 pip） ----
@@ -5208,9 +5949,20 @@ static bool SameStamp(const FILETIME& a, const FILETIME& b) {
 // 按新的 prefs 重算配色并重画整个窗口（画刷、画笔、RichEdit 背景都要重建）
 static void ApplyMenuTheme(HMENU root);
 
+static void RebuildMainMenu();
 static void ReloadPrefsAndTheme() {
     int oldFontPt = g_fontPt;
+    bool oldUnlock = g_pybcUnlock;
     LoadPrefs();
+    if (oldUnlock != g_pybcUnlock) {
+        RebuildMainMenu();
+        if (g_pybcUnlock && g_hBtns[9] && !g_runView) {
+            ShowWindow(g_hBtns[9], SW_SHOW);
+            LayoutAll();
+        } else if (!g_pybcUnlock && g_hBtns[9]) {
+            ShowWindow(g_hBtns[9], SW_HIDE);
+        }
+    }
     ApplyThemeColors();
 
     HBRUSH nb = CreateSolidBrush(C_BG);
@@ -5345,10 +6097,13 @@ static HMENU BuildMenu() {
 
     HMENU hRun = CreatePopupMenu();
     AddMenuStr(hRun, IDM_RUN, L"运行代码\tF5");
+    if (g_runDirectMode) AddMenuStr(hRun, IDM_RUN_DIRECT, L"✓ 直连 Python 运行（已开）");
+    else AddMenuStr(hRun, IDM_RUN_DIRECT, L"直连 Python 运行（不经包装脚本）");
     AddMenuStr(hRun, IDM_STOP, L"停止运行\tShift+F5");
     AddMenuStr(hRun, IDM_CLEAROUT, L"清空输出");
     AddMenuSep(hRun);
     AddMenuStr(hRun, IDM_PACK, L"打包为 EXE...");
+    if (g_pybcUnlock) AddMenuStr(hRun, IDM_PYBC, L"字节码工坊…（生成原生可读 / 字节码 .py）");
     AppendMenuW(hMain, MF_POPUP, (UINT_PTR)hRun, L"运行");
 
     HMENU hView = CreatePopupMenu();
@@ -5367,6 +6122,20 @@ static HMENU BuildMenu() {
 
     ApplyMenuTheme(hMain);
     return hMain;
+}
+
+static void RebuildMainMenu();
+// 解锁隐藏按钮 / 切换直连运行后重建菜单：旧菜单销毁后再释放旧字符串池，不漏也不悬空
+static void RebuildMainMenu() {
+    if (!g_hMain) return;
+    HMENU oldMenu = g_hMenu;
+    size_t oldCount = g_menuPool.size();
+    g_hMenu = BuildMenu();
+    if (oldMenu) DestroyMenu(oldMenu);
+    size_t nOld = oldCount < g_menuPool.size() ? oldCount : g_menuPool.size();
+    for (size_t i = 0; i < nOld; i++) delete g_menuPool[i];
+    if (nOld > 0) g_menuPool.erase(g_menuPool.begin(), g_menuPool.begin() + nOld);
+    InvalidateRect(g_hMain, NULL, TRUE);
 }
 
 static HACCEL BuildAccel() {
@@ -5699,6 +6468,16 @@ static void HandleCommand(int id) {
         if (g_cmpOpen) CmpSetOpen(false);   // F5 走加速键，不经过 WM_KEYDOWN，这里也要收面板
         RunScript();
         break;
+    case IDM_RUN_DIRECT:
+        g_runDirectMode = !g_runDirectMode;
+        theme::SetPrefKey("rundirect", g_runDirectMode ? "1" : "0");
+        RebuildMainMenu();
+        AppendOutput(g_runDirectMode ? L"[已开启「直连 Python 运行」：按 F5 直接管道喂给解释器跑。]\n"
+                                     : L"[已切回默认运行方式。]\n");
+        break;
+    case IDM_PYBC:
+        OpenPybcWorkshop();
+        break;
     case IDM_STOP: StopRun(true); break;
     case IDM_CLEAROUT: SetWindowTextW(g_hOut, L""); g_outAll.clear(); break;
     case IDM_PYTHON: StartPythonDetect(true); break;
@@ -5755,6 +6534,7 @@ static void HandleCommand(int id) {
             case ID_BTN_PACK: StartPackTask(); break;
             case ID_BTN_CMP: CmpSetOpen(!g_cmpOpen); break;
             case ID_BTN_ENC: ToggleEncryptDoc(); break;
+            case ID_BTN_PYBC: OpenPybcWorkshop(); break;
             case ID_BTN_TOEDIT: {
                 // 先停掉脚本再回去：否则人已经回编辑页了，后台还在狂刷输出
                 if (g_running) StopRun(false);
@@ -5796,7 +6576,8 @@ static void HandlePageCommand(int id) {
         if (g_fontPt < 32) { g_fontPt += 1; RefreshEditorFont(); Highlight(); UpdateStatus(); SavePrefs(); RefreshSetInfo(); }
         return;
     case ID_SET_MODE:
-        g_openModeRun = !g_openModeRun;
+        g_openModeKind = (g_openModeKind + 1) % 3;
+        g_openModeRun = (g_openModeKind == 1);
         SavePrefs();
         RefreshSetInfo();
         return;
@@ -6490,6 +7271,9 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
 
+    case WM_APP_PYBCOPEN:
+        OpenPybcWorkshop();
+        return 0;
     case WM_APP_CLEANMOD: {
         int cidx = (int)wParam;
         if (cidx >= 0 && cidx < (int)g_docs.size() && cidx == g_curDoc) {
@@ -8049,6 +8833,10 @@ static void CreateControls(HWND hWnd) {
         SendMessageW(g_hBtns[i], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SetWindowSubclass(g_hBtns[i], BtnSubProc, (UINT_PTR)i, 0);
     }
+    g_hBtns[9] = CreateWindowExW(0, L"BUTTON", L"字节码工坊",
+        WS_CHILD | BS_OWNERDRAW, 0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)ID_BTN_PYBC, g_hInst, NULL);
+    SendMessageW(g_hBtns[9], WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    SetWindowSubclass(g_hBtns[9], BtnSubProc, 9, 0);
 
     g_hTabs = CreateWindowExW(0, L"PyTabs", L"", WS_CHILD | WS_VISIBLE,
                               0, 0, 10, 10, hWnd, (HMENU)ID_TABS, g_hInst, NULL);
@@ -9568,8 +10356,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         if (!cur.empty()) args.push_back(cur);
         for (size_t k = 0; k < args.size(); k++) {
             if (args[k] == L"--shot" && k + 1 < args.size()) g_shotPath = args[k + 1];
-            else if (args[k] == L"--run") g_openModeRun = true;
-            else if (args[k] == L"--edit") g_openModeRun = false;
+            else if (args[k] == L"--run") { g_openModeRun = true; if (g_openModeKind != 2) g_openModeKind = 1; }
+            else if (args[k] == L"--edit") { g_openModeRun = false; g_openModeKind = 0; }
+            else if (args[k] == L"--pybc") { g_openPybcOnStart = true; }
             else if (openPath.empty() && PathFileExistsW(args[k].c_str()) &&
                      !PathIsDirectoryW(args[k].c_str())) openPath = args[k];
         }
@@ -9597,6 +10386,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     logjanitor::Start(ResolveLogDir());
     LogText(L"========== 启动 Python 编辑器 ==========");
     StartPythonDetect(false);
+    if (g_openPybcOnStart) {
+        g_openPybcOnStart = false;
+        theme::SetPrefKey("pybcunlock", "1");
+        if (!g_pybcUnlock) { g_pybcUnlock = true; RebuildMainMenu(); LayoutAll(); }
+        PumpUI();
+        OpenPybcWorkshop();
+    }
     AppendOutput(L"  Python 编辑器已就绪。F5 运行当前脚本，代码会先保存。\n");
     if (!g_logPath.empty()) {
         AppendOutput(L"  本次日志写入：" + g_logPath + L"\n");

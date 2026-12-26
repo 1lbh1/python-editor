@@ -4,6 +4,6 @@
 #define VERSION_H
 #define VER_MAJOR 2
 #define VER_MINOR 0
-#define VER_PATCH 3   // 第三段：功能版本
+#define VER_PATCH 4   // 第三段：功能版本
 #define VER_REV   0   // 第四段：极小更新（只改颜色/文案那种）。0 = 不显示这一段
 #endif

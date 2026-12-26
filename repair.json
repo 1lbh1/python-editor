@@ -96,5 +96,10 @@
     "url": "https://aka.doubaocdn.com/s/j3VOVIMwSe",
     "sha256": "c7ce5456d61d4e6aec6c5de448615ab747aa69379c881e63f083d8292dc42424",
     "size": 15051776
+  },
+  "2.0.5": {
+    "url": "https://aka.doubaocdn.com/s/OBSu8UOnsn",
+    "sha256": "8c5c1498114078535ac3bfb1a5133f61a0e99d4abca7140916945bbb1857407f",
+    "size": 15277568
   }
 }

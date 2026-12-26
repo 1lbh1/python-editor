@@ -71,6 +71,7 @@ static const COLORREF C_YELLOW   = RGB(255, 212, 59);
 #define RES_SHELL   111   // 命令行入口 PyEditShell.exe，双击直接进 Python
 #define RES_RESCUE  112   // 应急修复程序 PyEditRescue.exe：装完打不开时双击它，自动重装或回退
 #define RES_CHECK   113   // 完整性校验程序 PyEditCheck.exe：只负责算哈希、写一个比特
+#define RES_GUARD   115   // 崩溃检测器 PyEditGuard.exe：常驻后台盯主程序闪退/窗口缩后台
 #define RES_BLOCKS  114   // 「代码块」组件的积木视图（blocks.dll），装到 components\blocks
 #define RES_CORE    109   // 自带核心动态库 pyedit_core.dll   // 独立卸载程序（垃圾桶图标，装的时候释放成 Uninstall.exe）
 #define RES_PYRT    200   // 内置 Python 运行时（runtime.zip，11 MB）
@@ -468,7 +469,7 @@ static void RequestEditorQuit(int waitMs) {
 // 那几个文件就会被占用，安装器只能重试，重试完还是失败。
 static const wchar_t* kOurProcs[] = {
     L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe",
-    L"PyEditShell.exe", L"Updater.exe", L"PyEditLaunch.exe"
+    L"PyEditShell.exe", L"Updater.exe", L"PyEditLaunch.exe", L"PyEditGuard.exe"
 };
 static const int kOurProcCount = (int)(sizeof(kOurProcs) / sizeof(kOurProcs[0]));
 
@@ -1060,6 +1061,8 @@ static bool DoInstall(const std::wstring& dir) {
     // 应急修复程序：装完打不开的时候，双击它就能自动重装 / 回退
     ExtractResRetry(g_hInst, RES_RESCUE, dir + L"\\PyEditRescue.exe");
     ExtractResRetry(g_hInst, RES_CHECK,  dir + L"\\PyEditCheck.exe");
+    // 崩溃检测器：常驻后台组件，装完由主程序自动拉起
+    ExtractResRetry(g_hInst, RES_GUARD,  dir + L"\\PyEditGuard.exe");
     // 内置 Python 运行时（首次安装解压一份，更新时已存在就跳过）
     if (!ExtractPythonRuntime(dir)) g_pyBad = true;   // 解不出来要告诉用户，别装完才发现“运行”用不了
     SetProgress(g_hProg, 84);
@@ -1198,7 +1201,7 @@ static void WriteIntegrityManifest(const std::wstring& dir) {
         // 修复程序自己不进清单：它本来就是「文件烂了才用」的那颗救星，
         // 而且它由云端单独下发，版本可能比本体新，用它的存在性单算一个比特
         L"PyEditShell.exe", L"PyEditCheck.exe", L"Updater.exe",
-        L"Uninstall.exe", L"pyedit_core.dll",
+        L"Uninstall.exe", L"pyedit_core.dll", L"PyEditGuard.exe",
     };
     std::string out;
     out += "# PyEdit 文件完整性清单（安装器生成，别手改）\r\n";
@@ -1419,10 +1422,10 @@ static void PartialRemoveFiles(const std::wstring& dir, const std::wstring& keep
     const wchar_t* names[] = {
         L"PyEditor.exe", L"PySettings.exe", L"PyLibMgr.exe", L"PyEditLaunch.exe",
         L"PyEditShell.exe", L"pyfile.ico", L"Uninstall.exe", L"pyedit_core.dll",
-        L"PyEditRescue.exe",
+        L"PyEditRescue.exe", L"PyEditGuard.exe",
         L"libstdc++-6.dll", L"libgcc_s_seh-1.dll", L"libwinpthread-1.dll"
     };
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < (int)(sizeof(names)/sizeof(names[0])); i++) {
         std::wstring name = names[i];
         if (KeepListHas(keepLower, name)) continue;
         std::wstring p = dir + L"\\" + name;
@@ -1436,6 +1439,13 @@ static void PartialRemoveFiles(const std::wstring& dir, const std::wstring& keep
 
 // 卸载时清掉安装期写过的“打开方式”注册表项（老版本也会写 PyEditor.py / OpenWithProgids，这里一并清）
 static void RemovePyAssociation() {
+    {
+        HKEY hkRun = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hkRun) == ERROR_SUCCESS) {
+            RegDeleteValueW(hkRun, L"PyEditGuard");
+            RegCloseKey(hkRun);
+        }
+    }
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\PyEditor.py");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\PyEditor.exe");
     // 现在的“打开方式”登记在引导程序名下，卸载时一并清掉，不留死链
@@ -1509,7 +1519,7 @@ static void PurgeLeftovers(const std::wstring& dir) {
 static void DoRemove(const std::wstring& dir) {
     // 先关掉可能还在运行的程序
     {
-        std::wstring cmd = L"taskkill /IM PyEditor.exe /F & taskkill /IM PySettings.exe /F & taskkill /IM PyLibMgr.exe /F";
+        std::wstring cmd = L"taskkill /IM PyEditor.exe /F & taskkill /IM PySettings.exe /F & taskkill /IM PyLibMgr.exe /F & taskkill /IM PyEditGuard.exe /F";
         STARTUPINFOW si;
         ZeroMemory(&si, sizeof(si));
         si.cb = sizeof(si);

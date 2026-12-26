@@ -195,9 +195,16 @@ static bool BlocksLoadText(const wchar_t* src, int len) {
     g_blkTruncated = false;
     g_blkTruncWarned = false;
     g_blkTailBlanks = 0;
-    if (!src) { g_blkRows.clear(); return false; }
+    g_blkDrag = -1;
+    g_blkDrop = -1;
+    g_blkHover = -1;
+    g_blkSel = -1;
+    g_blkEditIdx = -1;
+    if (g_hBlkEdit) ShowWindow(g_hBlkEdit, SW_HIDE);
+    if (!src) { g_blkRows.clear(); g_blkCards.clear(); return false; }
     std::wstring w(src, (size_t)(len < 0 ? 0 : len));
     g_blkRows.clear();
+    g_blkCards.clear();
     g_blkRows.reserve(512);
     size_t p = 0;
     int pendBlank = 0;
@@ -519,9 +526,13 @@ static void BlocksAddTpl(int t) {
         d = g_blkRows.back().head ? g_blkRows.back().depth + 1 : g_blkRows.back().depth;
     }
     r.depth = d;
+    if (at < 0 || at > (int)g_blkRows.size()) at = (int)g_blkRows.size();
     g_blkRows.insert(g_blkRows.begin() + at, r);
     g_blkSel = at;
     BlocksCommit();
+    if (at >= (int)g_blkRows.size()) at = (int)g_blkRows.size() - 1;
+    if (at < 0) { if (g_view) InvalidateRect(g_view, NULL, TRUE); return; }
+    if (!g_blkCards.size() && g_view) { InvalidateRect(g_view, NULL, TRUE); UpdateWindow(g_view); }
     if (g_view) { InvalidateRect(g_view, NULL, TRUE); UpdateWindow(g_view); }
     BlocksBeginEdit(at);
 }
@@ -617,25 +628,33 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP: {
         ReleaseCapture();
         if (g_blkDrag >= 0 && g_blkDrop >= 0) {
-            int from = g_blkDrag, span = BlkSpan(from);
-            if (!(g_blkDrop >= from && g_blkDrop <= from + span)) {
-                std::vector<BlkRow> moved(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
-                g_blkRows.erase(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
-                int to = g_blkDrop > from ? g_blkDrop - span : g_blkDrop;
-                if (to < 0) to = 0;
-                if (to > (int)g_blkRows.size()) to = (int)g_blkRows.size();
-                int oldD = moved[0].depth;
-                int newD = 0;
-                if (to > 0 && to < (int)g_blkRows.size())
-                    newD = g_blkRows[to - 1].head ? g_blkRows[to - 1].depth + 1 : g_blkRows[to - 1].depth;
-                else if (to >= (int)g_blkRows.size() && !g_blkRows.empty())
-                    newD = g_blkRows.back().head ? g_blkRows.back().depth + 1 : g_blkRows.back().depth;
-                int delta = newD - oldD;
-                for (size_t k = 0; k < moved.size(); k++)
-                    if (moved[k].depth >= oldD) moved[k].depth += delta;
-                g_blkRows.insert(g_blkRows.begin() + to, moved.begin(), moved.end());
-                g_blkSel = to;
-                BlocksCommit();
+            int nRows = (int)g_blkRows.size();
+            int from = g_blkDrag;
+            int span = BlkSpan(from);
+            if (from < nRows && span > 0 && from + span <= nRows) {
+                if (!(g_blkDrop >= from && g_blkDrop <= from + span)) {
+                    std::vector<BlkRow> moved(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
+                    g_blkRows.erase(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
+                    int to = g_blkDrop > from ? g_blkDrop - span : g_blkDrop;
+                    if (to < 0) to = 0;
+                    if (to > (int)g_blkRows.size()) to = (int)g_blkRows.size();
+                    int oldD = moved[0].depth;
+                    int newD = 0;
+                    if (to > 0 && to < (int)g_blkRows.size())
+                        newD = g_blkRows[to - 1].head ? g_blkRows[to - 1].depth + 1 : g_blkRows[to - 1].depth;
+                    else if (to >= (int)g_blkRows.size() && !g_blkRows.empty())
+                        newD = g_blkRows.back().head ? g_blkRows.back().depth + 1 : g_blkRows.back().depth;
+                    int delta = newD - oldD;
+                    for (size_t k = 0; k < moved.size(); k++) {
+                        int nd = moved[k].depth + delta;
+                        if (nd < 0) nd = 0;
+                        moved[k].depth = nd;
+                    }
+                    g_blkRows.insert(g_blkRows.begin() + to, moved.begin(), moved.end());
+                    if (!g_blkRows.empty()) g_blkRows[0].depth = 0;
+                    if (to >= 0 && to < (int)g_blkRows.size()) g_blkSel = to;
+                    BlocksCommit();
+                }
             }
         }
         g_blkDrag = -1;
@@ -657,29 +676,37 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_KEYDOWN: {
         // 键盘：Delete 删块，Tab 让块缩进去，Shift+Tab 退出来
+        if (g_hBlkEdit && IsWindowVisible(g_hBlkEdit)) break;   // 正在输入框里打字，别把 Tab/Delete 当画布快捷键
         if (g_blkSel < 0 || g_blkSel >= (int)g_blkRows.size()) break;
         if (wp == VK_DELETE) {
             int span = BlkSpan(g_blkSel);
-            g_blkRows.erase(g_blkRows.begin() + g_blkSel, g_blkRows.begin() + g_blkSel + span);
-            if (g_blkSel >= (int)g_blkRows.size()) g_blkSel = (int)g_blkRows.size() - 1;
-            BlocksCommit();
-            InvalidateRect(h, NULL, TRUE);
+            if (span > 0 && g_blkSel + span <= (int)g_blkRows.size()) {
+                g_blkRows.erase(g_blkRows.begin() + g_blkSel, g_blkRows.begin() + g_blkSel + span);
+                if (g_blkSel >= (int)g_blkRows.size()) g_blkSel = (int)g_blkRows.size() - 1;
+                if (!g_blkRows.empty()) g_blkRows[0].depth = 0;
+                BlocksCommit();
+                InvalidateRect(h, NULL, TRUE);
+            }
             return 0;
         }
         if (wp == VK_TAB) {
             bool back = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             int span = BlkSpan(g_blkSel);
             int d0 = g_blkRows[g_blkSel].depth;
-            if (!back && d0 > 0) {
-                // 只能缩进到「上一块的下一层」，别一步钻太深
-                int lim = g_blkRows[g_blkSel - 1].depth + (g_blkRows[g_blkSel - 1].head ? 1 : 0);
-                if (d0 < lim) return 0;
+            if (!back) {
+                // 往里缩一层：不能超过「上一块的合法子层级」（第一块本身不能缩进）
+                int maxD = (g_blkSel <= 0) ? 0
+                           : (g_blkRows[g_blkSel - 1].depth + (g_blkRows[g_blkSel - 1].head ? 1 : 0));
+                if (d0 >= maxD) return 0;
+            } else {
+                if (d0 <= 0) return 0;
             }
-            for (int k = 0; k < span; k++) {
+            for (int k = 0; k < span && (g_blkSel + k) < (int)g_blkRows.size(); k++) {
                 int& d = g_blkRows[g_blkSel + k].depth;
                 d += back ? -1 : 1;
                 if (d < 0) d = 0;
             }
+            if (!g_blkRows.empty()) g_blkRows[0].depth = 0;
             BlocksCommit();
             InvalidateRect(h, NULL, TRUE);
             return 0;
@@ -687,7 +714,8 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_SIZE:
-        if (g_hBlkEdit) { ShowWindow(g_hBlkEdit, SW_HIDE); g_blkEditIdx = -1; }
+        if (g_hBlkEdit && g_blkEditIdx >= 0) BlkEditCommit(true);
+        else if (g_hBlkEdit) ShowWindow(g_hBlkEdit, SW_HIDE);
         InvalidateRect(h, NULL, TRUE);
         return 0;
     }

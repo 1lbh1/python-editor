@@ -832,12 +832,86 @@ static std::wstring ResolveLogDir() {
     return d2;
 }
 
+static std::wstring LocalPyEditDir() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    std::wstring base = std::wstring(lad) + L"\\PyEditor";
+    CreateDirectoryW(base.c_str(), NULL);
+    return base;
+}
+
+static void AppendPlainLogLine(const wchar_t* fileName, const std::wstring& msg) {
+    std::wstring dir = LocalPyEditDir() + L"\\logs";
+    CreateDirectoryW(dir.c_str(), NULL);
+    std::wstring path = dir + L"\\" + fileName;
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t head[64];
+    swprintf_s(head, L"[%04d-%02d-%02d %02d:%02d:%02d] ", st.wYear, st.wMonth, st.wDay,
+               st.wHour, st.wMinute, st.wSecond);
+    std::wstring line = std::wstring(head) + msg + L"\r\n";
+    int n = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), NULL, 0, NULL, NULL);
+    if (n > 0) {
+        std::string u8(n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), &u8[0], n, NULL, NULL);
+        DWORD w = 0; WriteFile(h, u8.data(), (DWORD)u8.size(), &w, NULL);
+    }
+    CloseHandle(h);
+}
+
+static void MarkCleanExit() {
+    DWORD pid = GetCurrentProcessId();
+    std::wstring p = LocalPyEditDir() + L"\\last_exit.txt";
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        char b[128];
+        int n = sprintf_s(b, "pid=%lu clean=1\r\n", (unsigned long)pid);
+        DWORD w = 0; WriteFile(h, b, (DWORD)n, &w, NULL);
+        CloseHandle(h);
+    }
+    wchar_t m[128];
+    swprintf_s(m, L"正常退出 pid=%lu（本次日志已压缩归档 .gz）", (unsigned long)pid);
+    AppendPlainLogLine(L"guard_exit.log", m);
+}
+
+// 未处理异常兜底：崩溃退出前先往 crash.log 留一行异常码和地址，不再无声秒退
+static LONG WINAPI CrashLogFilter(EXCEPTION_POINTERS* ep) {
+    wchar_t msg[256] = L"";
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    ULONG_PTR addr = (ep && ep->ExceptionRecord) ? (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress : 0;
+    swprintf_s(msg, L"主程序发生未处理异常崩溃！pid=%lu 异常码=0x%08lX 地址=0x%llX",
+               (unsigned long)GetCurrentProcessId(), (unsigned long)code, (unsigned long long)addr);
+    AppendPlainLogLine(L"crash.log", msg);
+    AppendPlainLogLine(L"guard_exit.log", msg);
+    if (g_logFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_logFile);
+        g_logFile = INVALID_HANDLE_VALUE;
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void LaunchCrashGuard() {
+    wchar_t self[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    std::wstring dir = self;
+    size_t k = dir.find_last_of(L'\\');
+    if (k != std::wstring::npos) dir = dir.substr(0, k);
+    std::wstring g = dir + L"\\PyEditGuard.exe";
+    if (GetFileAttributesW(g.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    ShellExecuteW(NULL, L"open", g.c_str(), NULL, dir.c_str(), SW_HIDE);
+}
+
 static void InitLog() {
     std::wstring d = ResolveLogDir();
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wchar_t name[96];
-    swprintf_s(name, L"PyEdit-%04d-%02d-%02d.log", st.wYear, st.wMonth, st.wDay);
+    wchar_t name[128];
+    // 每次启动独立日志文件（带时分秒和 PID）：旧实例残留不会再往同一文件里接着写
+    swprintf_s(name, L"PyEdit-%04d-%02d-%02d_%02d%02d%02d-p%lu.log",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+               (unsigned long)GetCurrentProcessId());
     g_logPath = d + L"\\" + name;
     g_logFile = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -5510,10 +5584,16 @@ static bool LoadBlocksDll() {
     if (pBlkCreate) return true;
     std::wstring p = BlkExeDir() + L"\\components\\blocks\\blocks.dll";
     if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return false;   // 文件还没来：下次监视定时器继续试，别永久判死刑
-    if (g_blkDllTried) return false;
+    static ULONGLONG s_failTick = 0;
+    if (g_blkDllTried) {
+        // 之前失败过：等 5 秒允许重试（热装组件/刚杀软解锁后能自己恢复，不用重启编辑器）
+        if (GetTickCount64() - s_failTick < 5000) return false;
+        g_blkDllTried = false;
+    }
     g_blkDllTried = true;
     g_blkDll = LoadLibraryW(p.c_str());
     if (!g_blkDll) {
+        s_failTick = GetTickCount64();
         Log(L"[blocks] LoadLibrary failed err=%lu", GetLastError());
         return false;
     }
@@ -5521,11 +5601,12 @@ static bool LoadBlocksDll() {
     pBlkCreate = (PFN_BLK_CREATE)GetProcAddress(g_blkDll, "BlkCreate");
     pBlkLoad = (PFN_BLK_LOAD)GetProcAddress(g_blkDll, "BlkLoad");
     pBlkDestroy = (PFN_BLK_DESTROY)GetProcAddress(g_blkDll, "BlkDestroy");
-    if (!pBlkInit || !pBlkCreate) {
+    if (!pBlkInit || !pBlkCreate || !pBlkLoad || !pBlkDestroy) {
         Log(L"[blocks] export missing");
         FreeLibrary(g_blkDll);
         g_blkDll = NULL;
-        pBlkInit = NULL; pBlkCreate = NULL; pBlkLoad = NULL;
+        pBlkInit = NULL; pBlkCreate = NULL; pBlkLoad = NULL; pBlkDestroy = NULL;
+        s_failTick = GetTickCount64();
         return false;
     }
     BlkHostDll h;
@@ -5536,6 +5617,9 @@ static bool LoadBlocksDll() {
 
 // DLL 里改完内容 → 回写编辑区（跟以前 BlocksCommit 干的事一样）
 static void WINAPI BlkCommitCb(int what, const wchar_t* text, int len, void* ctx) {
+    static bool s_busy = false;
+    if (s_busy) return;   // 回写过程中禁止重入提交
+    struct BusyGuard { bool& r; explicit BusyGuard(bool& b) : r(b) { r = true; } ~BusyGuard() { r = false; } } bg(s_busy);
     (void)ctx;
     if (what == 1) {                 // 「一键转成代码」：回到编辑器页面
         PostMessageW(g_hMain, WM_COMMAND, (WPARAM)ID_NAV_EDIT, 0);
@@ -5555,11 +5639,18 @@ static void WINAPI BlkCommitCb(int what, const wchar_t* text, int len, void* ctx
     POINTL sp;
     ZeroMemory(&sp, sizeof(sp));
     SendMessageW(g_hEdit, EM_GETSCROLLPOS, 0, (LPARAM)&sp);
+    CHARRANGE cr0;
+    ZeroMemory(&cr0, sizeof(cr0));
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&cr0);
     g_loading = true;
     SendMessageW(g_hEdit, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_hEdit, EM_SETSEL, 0, (LPARAM)-1);
     SendMessageW(g_hEdit, EM_REPLACESEL, FALSE, (LPARAM)out.c_str());
-    SendMessageW(g_hEdit, EM_SETSEL, 0, 0);
+    LONG newLen = (LONG)SendMessageW(g_hEdit, WM_GETTEXTLENGTH, 0, 0);
+    LONG pos = cr0.cpMin;
+    if (pos > newLen) pos = newLen;
+    if (pos < 0) pos = 0;
+    SendMessageW(g_hEdit, EM_SETSEL, pos, pos);
     SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&sp);
     SendMessageW(g_hEdit, WM_SETREDRAW, TRUE, 0);
     SendMessageW(g_hEdit, EM_SETMODIFY, TRUE, 0);
@@ -5576,15 +5667,19 @@ static void WINAPI BlkCommitCb(int what, const wchar_t* text, int len, void* ctx
 }
 
 static std::wstring EditorTextForBlocks() {
-    if (!g_hEdit) return std::wstring();
-    int n = (int)SendMessageW(g_hEdit, WM_GETTEXTLENGTH, 0, 0);
-    std::wstring w((size_t)n + 1, L'\0');
-    GetWindowTextW(g_hEdit, &w[0], n + 1);
-    w.resize((size_t)n);
-    return w;
+    if (!g_hEdit || !IsWindow(g_hEdit)) return std::wstring();
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int n = GetWindowTextLengthW(g_hEdit);
+        if (n < 0) n = 0;
+        std::vector<wchar_t> buf((size_t)n + 2, L'\0');
+        int got = GetWindowTextW(g_hEdit, buf.data(), n + 2);
+        if (got <= n) return std::wstring(buf.data(), (size_t)(got < 0 ? 0 : got));
+    }
+    return GetEditText();
 }
 
 static void BlocksEnsureWnd(HWND parent) {
+    if (g_hBlocks && !IsWindow(g_hBlocks)) g_hBlocks = NULL;   // 窗口已被销毁但指针没清：允许重建
     if (g_hBlocks) return;
     if (!LoadBlocksDll()) {
         // 清单在、DLL 不在：组件是半截的，得说清楚，别让人点按钮没反应
@@ -7443,9 +7538,17 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_DESTROY:
         ++g_runSeq;
         if (g_tom) { g_tom->Release(); g_tom = NULL; }
-        if (g_logFile != INVALID_HANDLE_VALUE) {
-            LogText(L"========== 退出 ==========");
-            FlushLogPending(true);
+        if (!g_selftest) {
+            if (g_logFile != INVALID_HANDLE_VALUE) {
+                LogText(L"========== 退出 ==========");
+                FlushLogPending(true);
+                CloseHandle(g_logFile);
+                g_logFile = INVALID_HANDLE_VALUE;
+            }
+            // 退出即把本次日志压成 .gz（不等后台管家），并写正常退出标记给崩溃检测器
+            logjanitor::ArchiveOneLog(g_logPath);
+            MarkCleanExit();
+        } else if (g_logFile != INVALID_HANDLE_VALUE) {
             CloseHandle(g_logFile);
             g_logFile = INVALID_HANDLE_VALUE;
         }
@@ -10102,8 +10205,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
 
     // 第一件事：文件校验。组件缺了 / DLL 少一个 / 版本对不上 → 弹窗退出，
     // 这时候还没初始化日志，所以残掉的副本连日志都不会留。
-    if (!StartupIntegrityGate()) return 9;                       // 先看那一个比特
-    if (!startupcheck::Verify(APP_VER_ASCII)) return 9;          // 老规矩再兜一层
+    if (!StartupIntegrityGate()) {                              // 先看那一个比特
+        AppendPlainLogLine(L"guard_exit.log", L"启动完整性门禁未通过，主程序退出（退出码 9，未进界面）");
+        return 9;
+    }
+    if (!startupcheck::Verify(APP_VER_ASCII)) {                  // 老规矩再兜一层
+        AppendPlainLogLine(L"guard_exit.log", L"核心库校验未通过，主程序退出（退出码 9，未进界面）");
+        return 9;
+    }
+    SetUnhandledExceptionFilter(CrashLogFilter);
 
     // 关闭“已停止工作”的弹窗，失败也继续
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
@@ -10436,6 +10546,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         FILETIME st;
         if (ReadPrefsStamp(st)) { g_prefsStamp = st; g_prefsStampValid = true; }
         SetTimer(g_hMain, IDT_PREFS, 1200, NULL);
+    if (!g_selftest) LaunchCrashGuard();   // 拉起常驻后台的崩溃检测器（已在跑会自动退出）
     }
     SetTimer(g_hMain, IDT_SESS, 20000, NULL);   // 会话自动落盘
     if (!g_selftest) SetTimer(g_hMain, IDT_UPDATE, 4000, NULL);   // 主程序正常起来了才去查更新

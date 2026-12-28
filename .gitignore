@@ -1,0 +1,6 @@
+build_local.sh
+*.exe
+*.dll
+*.o
+runtime.zip
+*.zip

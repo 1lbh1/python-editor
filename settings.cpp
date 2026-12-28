@@ -215,6 +215,13 @@ static LRESULT CALLBACK BtnHoverProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_P
         if (p) return SendMessageW(p, WM_MOUSEWHEEL, w, l);
         break;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) {
+            // 可交互按钮悬停变手型（食指伸出），禁用按钮变禁止圆圈斜杠
+            SetCursor(LoadCursorW(NULL, IsWindowEnabled(h) ? IDC_HAND : IDC_NO));
+            return TRUE;
+        }
+        break;
     case WM_NCDESTROY:
         if (g_hovBtn == h) g_hovBtn = NULL;
         break;
@@ -424,18 +431,34 @@ static void RefreshInfo();
 // 一眼就知道「现在为什么点不了」。
 static void ApplyGates() {
     bool off = OfflineMode();
-    struct Gate { int idx; } gates[] = { {19}, {17}, {18}, {22}, {20} };
-    for (int i = 0; i < 5; i++) {
-        HWND b = g_btns[gates[i].idx];
+    // 注意：「离线模式」(g_btns[19]) 自己绝不能被禁用，否则一开就永远关不回来！
+    // 「更新后保持状态」(g_btns[20]) 是纯本地设置，离线也能改，保持可点。
+    // 离线时只禁用真正联网的自动检查(17)与定时检查(18)。
+    HWND keepAlways[] = { g_btns[19], g_btns[20], g_btns[15], g_btns[24] };
+    for (int i = 0; i < 4; i++) {
+        HWND b = keepAlways[i];
+        if (b && !IsWindowEnabled(b)) { EnableWindow(b, TRUE); InvalidateRect(b, NULL, TRUE); }
+    }
+    HWND netBtns[] = { g_btns[17], g_btns[18] };
+    for (int i = 0; i < 2; i++) {
+        HWND b = netBtns[i];
         if (!b) continue;
-        if (IsWindowEnabled(b) == (BOOL)!off) continue;
-        EnableWindow(b, !off);
-        InvalidateRect(b, NULL, TRUE);
+        BOOL wantEn = !off;
+        if (IsWindowEnabled(b) != wantEn) { EnableWindow(b, wantEn); InvalidateRect(b, NULL, TRUE); }
     }
     if (off) {
-        // 离线时这两颗照旧显示「关」，别写着「开」却什么也不干
-        if (g_btns[17]) SetWindowTextW(g_btns[17], L"自动检查更新：关");
-        if (g_btns[18]) SetWindowTextW(g_btns[18], L"定时检查：关");
+        // 离线时提示这两项「暂停」，并明确离线模式本身仍然写着「开」可点关闭
+        if (g_btns[17]) SetWindowTextW(g_btns[17], L"自动检查更新：暂停");
+        if (g_btns[18]) SetWindowTextW(g_btns[18], L"定时检查：暂停");
+        if (g_btns[19]) SetWindowTextW(g_btns[19], L"离线模式：开（点我关闭）");
+        InvalidateRect(g_btns[17], NULL, TRUE);
+        InvalidateRect(g_btns[18], NULL, TRUE);
+        InvalidateRect(g_btns[19], NULL, TRUE);
+    } else {
+        // 17/18 的文字已由 RefreshInfo 按真实偏好写好，这里只恢复离线按钮自身文字
+        if (g_btns[19]) SetWindowTextW(g_btns[19], L"离线模式：关");
+        if (g_btns[17]) InvalidateRect(g_btns[17], NULL, TRUE);
+        if (g_btns[18]) InvalidateRect(g_btns[18], NULL, TRUE);
     }
     // 代码块：装过就永远能点（卸掉不用网）；没装又断网，那就只能等联网再说
     if (g_btns[23]) {
@@ -1426,6 +1449,14 @@ static bool g_paramOk = false;
 static std::wstring g_paramInput;
 static HWND g_paramEdit = NULL;
 
+static LRESULT CALLBACK HandStdBtnProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_PTR idSub) {
+    if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
+        SetCursor(LoadCursorW(NULL, IsWindowEnabled(h) ? IDC_HAND : IDC_NO));
+        return TRUE;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 static LRESULT CALLBACK ParamDlgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
@@ -1444,6 +1475,8 @@ static LRESULT CALLBACK ParamDlgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                    364, 86, 88, 30, h, (HMENU)5003, g_inst, NULL);
         SendMessageW(okB, WM_SETFONT, (WPARAM)f, TRUE);
         SendMessageW(noB, WM_SETFONT, (WPARAM)f, TRUE);
+        SetWindowSubclass(okB, (SUBCLASSPROC)HandStdBtnProc, 501, 0);
+        SetWindowSubclass(noB, (SUBCLASSPROC)HandStdBtnProc, 502, 0);
         return 0;
     }
     case WM_COMMAND: {
@@ -2455,6 +2488,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                      WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
                                      0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)ID_BTN_PYBC, g_inst, NULL);
         SendMessageW(g_hPybcBtn, WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
+        SetWindowSubclass(g_hPybcBtn, (SUBCLASSPROC)BtnHoverProc, 300, 0);
 
         // 分组小标题：16 颗按钮平铺在一起本来像一堵墙，加上标题才知道哪几颗是一类
         {
@@ -2671,6 +2705,40 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             SliderCommit(which);
         }
         return 0;
+    case WM_SETCURSOR: {
+        if (LOWORD(lParam) == HTCLIENT) {
+            POINT sp; GetCursorPos(&sp);
+            POINT cp = sp; ScreenToClient(hWnd, &cp);
+            auto hitHwnd = [&](HWND b) -> bool {
+                if (!b || !IsWindowVisible(b)) return false;
+                RECT r; GetWindowRect(b, &r);
+                return PtInRect(&r, sp) != 0;
+            };
+            for (int i = 0; i < 25; i++) {
+                if (i == 4 || i == 5 || i == 21 || i == 22) continue;
+                if (hitHwnd(g_btns[i])) {
+                    SetCursor(LoadCursorW(NULL, IsWindowEnabled(g_btns[i]) ? IDC_HAND : IDC_NO));
+                    return TRUE;
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                if (hitHwnd(g_hTabs[i])) { SetCursor(LoadCursorW(NULL, IDC_HAND)); return TRUE; }
+            }
+            if (hitHwnd(g_hPybcBtn)) {
+                SetCursor(LoadCursorW(NULL, IsWindowEnabled(g_hPybcBtn) ? IDC_HAND : IDC_NO)); return TRUE;
+            }
+            if (hitHwnd(g_info)) { SetCursor(LoadCursorW(NULL, IDC_HAND)); return TRUE; }
+            if (g_curTab == 0) {
+                for (int i = 0; i < 2; i++) {
+                    if (!IsRectEmpty(&g_sldRc[i]) && PtInRect(&g_sldRc[i], cp)) {
+                        SetCursor(LoadCursorW(NULL, IDC_HAND)); return TRUE;
+                    }
+                }
+            }
+        }
+        SetCursor(LoadCursorW(NULL, IDC_ARROW));
+        return TRUE;
+    }
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (g_maxScroll > 0 && delta != 0) {

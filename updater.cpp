@@ -1207,8 +1207,19 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_hover) { g_hover = 0; InvalidateRect(h, NULL, FALSE); }
         return 0;
 
-    case WM_SETCURSOR:
-        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(NULL, IDC_ARROW)); return TRUE; }
+    case WM_SETCURSOR: {
+        if (LOWORD(l) == HTCLIENT) {
+            POINT sp; GetCursorPos(&sp);
+            ScreenToClient(h, &sp);
+            int hv = HitTest(sp);
+            // 主按钮在检查中不可点，悬停不显示手型
+            bool mainOk = !IsRectEmpty(&L.btnMain);
+            if (hv == 1) { SetCursor(LoadCursorW(NULL, mainOk ? IDC_HAND : IDC_ARROW)); return TRUE; }
+            if (hv == 2 || hv == 3) { SetCursor(LoadCursorW(NULL, IDC_HAND)); return TRUE; }
+        }
+        SetCursor(LoadCursorW(NULL, IDC_ARROW));
+        return TRUE;
+    }
         break;
 
     case WM_NCHITTEST: {
@@ -1380,6 +1391,19 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSELEAVE:
         if (g_cfgHover) { g_cfgHover = 0; InvalidateRect(h, NULL, FALSE); }
         return 0;
+    case WM_SETCURSOR: {
+        if (LOWORD(l) == HTCLIENT) {
+            POINT pt; GetCursorPos(&pt); ScreenToClient(h, &pt);
+            bool lic = HasBetaLicense() || g_cfgKey1Ok;
+            bool onBtn = PtInRect(&g_cfgRcBtn1, pt) ||
+                         (lic && PtInRect(&g_cfgRcBtn2, pt)) ||
+                         (g_cfgKey2Ok && PtInRect(&g_cfgRcBtn3, pt)) ||
+                         PtInRect(&g_cfgRcBtnV, pt);
+            SetCursor(LoadCursorW(NULL, onBtn ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);

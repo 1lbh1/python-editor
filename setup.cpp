@@ -642,7 +642,11 @@ static std::wstring ReadInstalledVersion(const std::wstring& dir) {
 // 安装包自己的版本号（= version.h）
 static std::wstring PackVersionText() {
     wchar_t b[64];
+#if VER_REV > 0
+    swprintf_s(b, L"%d.%d.%d.%d", (int)VER_MAJOR, (int)VER_MINOR, (int)VER_PATCH, (int)VER_REV);
+#else
     swprintf_s(b, L"%d.%d.%d", (int)VER_MAJOR, (int)VER_MINOR, (int)VER_PATCH);
+#endif
     return b;
 }
 

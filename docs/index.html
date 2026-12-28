@@ -275,14 +275,14 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
         <span class="tag">原生 C++17 · Win32 自绘</span>
         <span class="tag gold">MIT 开源</span>
         <span class="tag">支持 Windows 10 / 11 x64</span>
-        <span class="tag" style="border-color:rgba(63,185,80,.4);color:#3fb950;background:rgba(63,185,80,.1);">正式版 v2.0.7</span>
+        <span class="tag" style="border-color:rgba(63,185,80,.4);color:#3fb950;background:rgba(63,185,80,.1);">正式版 v2.0.7.1</span>
       </div>
       <h1>轻快纯粹的<br><span class="accent">Python 编辑器</span></h1>
       <p class="hero-desc">
         PyEdit 是一款用 C++17 与原生 Win32 编写的轻量级 Python 编辑器，不靠浏览器套壳。内置代码块积木画布、字节码工坊、三种运行模式、后台崩溃检测与云端自动更新修复体系。
       </p>
       <div class="cta-row">
-        <a id="heroDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/AdWnUPWbhY" target="_blank" rel="noopener">
+        <a id="heroDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/lHW3n8fy1B" target="_blank" rel="noopener">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           下载最新版安装包
         </a>
@@ -290,7 +290,7 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
         <a class="btn-secondary" href="https://github.com/1lbh1/python-editor" target="_blank" rel="noopener">查看源代码</a>
       </div>
       <div class="dl-meta">
-        <span>当前最新：<b id="heroVer">v2.0.7</b></span>
+        <span>当前最新：<b id="heroVer">v2.0.7.1</b></span>
         <span>体积：<b id="heroSize">约 14.6 MB</b></span>
         <span>内置更新，自动检查新版本</span>
       </div>
@@ -389,14 +389,14 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
     <div class="dl-grid">
       <div class="dl-card">
         <div class="dl-ver"><span id="dlVerText">v2.0.7</span><span class="badge">正式版</span></div>
-        <div class="kv"><span>安装包大小</span><span id="dlSizeText">15,327,232 字节（约 14.6 MB）</span></div>
+        <div class="kv"><span>安装包大小</span><span id="dlSizeText">15,329,280 字节（约 14.6 MB）</span></div>
         <div class="kv">
           <span>SHA-256 校验</span>
-          <span><code id="dlShaText">4bd04009e8ca5f955196df7084eb85582348610b7ed8c5458f0294af4a7fdda1</code><button class="copy-btn" id="copyShaBtn" type="button">复制</button></span>
+          <span><code id="dlShaText">72a0b2a50cde0274d9b6fc5dc1851f15ff45c503a356846c62ad47a55ab0c436</code><button class="copy-btn" id="copyShaBtn" type="button">复制</button></span>
         </div>
         <div class="kv"><span>支持系统</span><span>Windows 10 / 11（64 位）</span></div>
         <div style="margin-top:22px;display:flex;gap:12px;flex-wrap:wrap;">
-          <a id="cardDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/AdWnUPWbhY" target="_blank" rel="noopener">立即下载安装包</a>
+          <a id="cardDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/lHW3n8fy1B" target="_blank" rel="noopener">立即下载安装包</a>
           <a class="btn-secondary" href="https://github.com/1lbh1/python-editor/blob/main/%E5%85%AC%E5%91%8A.md" target="_blank" rel="noopener">查看完整更新公告</a>
         </div>
       </div>
@@ -476,6 +476,13 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
       <div class="sec-kicker">CHANGELOG</div>
       <h2>更新公告</h2>
       <p class="sec-sub">完整公告同步维护在仓库 <a href="https://github.com/1lbh1/python-editor/blob/main/%E5%85%AC%E5%91%8A.md" style="color:#79b8ff;">公告.md</a>。</p>
+    </div>
+    <div class="log-item">
+      <h3>2.0.7.1 正式版</h3>
+      <ul>
+        <li>修复了部分高危 bug：离线模式开启后离线模式按钮自身被禁用导致无法关闭（同时误禁用「更新后保持状态」）；现在离线时只暂停联网自动/定时检查，离线开关随时可一键关闭。</li>
+        <li>按钮光标规范上线：可交互按钮悬停变手型（食指手），禁用按钮变禁止符号（圆圈斜杠）且无法点击。</li>
+      </ul>
     </div>
     <div class="log-item">
       <h3>2.0.7 正式版</h3>

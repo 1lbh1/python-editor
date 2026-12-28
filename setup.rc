@@ -3,7 +3,11 @@
 #include "version.h"
 #define S2(x) #x
 #define S1(x) S2(x)
-#define VER_NUM_STR S1(VER_MAJOR) "." S1(VER_MINOR) "." S1(VER_PATCH)
+#if VER_REV > 0
+#define VER_NUM_STR S1(VER_MAJOR) "." S1(VER_MINOR) "." S1(VER_PATCH) "." S1(VER_REV)
+#else
+#define VER_NUM_STR S1(VER_MAJOR) "." S1(VER_MINOR) "." S1(VER_PATCH) ".0"
+#endif
 #if VER_MAJOR == 0
 #define VER_DISPLAY VER_NUM_STR " 测试版"
 #else
@@ -40,11 +44,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "PyEdit"
       VALUE "FileDescription", "Python 编辑器 " VER_DISPLAY " 安装程序"
-      VALUE "FileVersion", VER_NUM_STR ".0"
+      VALUE "FileVersion", VER_NUM_STR
       VALUE "InternalName", "PyEditSetup"
       VALUE "OriginalFilename", "Setup.exe"
       VALUE "ProductName", "Python 编辑器"
-      VALUE "ProductVersion", VER_NUM_STR ".0"
+      VALUE "ProductVersion", VER_NUM_STR
     END
   END
   BLOCK "VarFileInfo"

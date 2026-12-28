@@ -1,0 +1,5 @@
+ver=2.0.8-beta0.01
+setup=https://aka.doubaocdn.com/s/nAveSyjICY
+sha256=ef8af128ff4b09df1659030353801308c9cbeb023abc719a06fdeab8df85bbc2
+size=15344640
+note=公开 Beta 测试版 2.0.8-beta0.01：含设置分类标签、彩色积木跟手拖动与整理缩进、三更新源切换。Beta 测试版可能有较多 bug，甚至影响 .py 文件，需用密钥 1 安装票安装。

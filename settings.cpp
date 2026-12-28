@@ -160,8 +160,8 @@ static std::string ReadChanFromPrefs() {
 
 static std::wstring CurrentChanLabel() {
     std::string c = ReadChanFromPrefs();
-    if (c == "beta") return L"当前更新源：Beta 测试版";
-    if (c == "beta_internal") return L"当前更新源：内测版（实时）";
+    if (c == "beta") return L"当前更新源：Beta 版（普通）";
+    if (c == "beta_internal") return L"当前更新源：抢先体验版（实时）";
     return L"当前更新源：正式版";
 }
 
@@ -559,11 +559,14 @@ static void SaveTheme(const wchar_t* mode, COLORREF custColor) {
     s += L"theme=" + std::wstring(mode) + L"\r\n";
     if (_wcsicmp(mode, L"custom") == 0) {
         wchar_t buf[32];
-        swprintf_s(buf, L"themecolor=%02X%02X%02X\r\n", GetRValue(custColor), GetGValue(custColor), GetBValue(custColor));
-        s += buf;
+        swprintf_s(buf, L"themecolor=%02X%02X%02X", GetRValue(custColor), GetGValue(custColor), GetBValue(custColor));
+        theme::SetPrefKey("themecolor", WideToUtf8(buf));
     }
-    theme::AppendExtraKeys(s);
-    WriteWholeFile(PrefsPath(), WideToUtf8(s));
+    // 只逐键写主题相关项，绝不整文件重写冲掉 updatechan / offline / autoupd / keepstate 等其它设置
+    theme::SetPrefKey("openmode", WideToUtf8(omStr));
+    theme::SetPrefKey("fontsize", std::to_string(g_fontPt));
+    theme::SetPrefKey("complete", CompleteEnabled() ? "on" : "off");
+    theme::SetPrefKey("theme", WideToUtf8(mode));
 
     ApplyThemeColors();
     if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
@@ -2729,7 +2732,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_MOUSELEAVE:
         TipShow(false);
         return 0;
-    case WM_ACTIVATE: {
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) != WA_INACTIVE) InvalidateRect(hWnd, NULL, FALSE); {
         // 切走再切回来时清掉悬停按钮，不然它会用悬停色一直亮着
         if (g_hovBtn) {
             HWND old = g_hovBtn;
@@ -2819,6 +2823,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         case ID_BTN_FEEDBACK: OpenFeedback(hWnd); break;
         case ID_BTN_UPDCHAN:
             PromptAndOpenUpdChanCfg(hWnd);
+            InvalidateRect(hWnd, NULL, FALSE);
             break;
         case ID_BTN_TIMEDUPD: {
             if (InterlockedExchange(&g_timerBusy, 1)) break;   // 正在处理，别叠着点

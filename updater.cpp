@@ -47,9 +47,9 @@ static const wchar_t* kPage = L"https://github.com/1lbh1/python-editor";
 
 // 公开 Beta 专属更新源：独立 TXT 清单 beta_latest.txt（jsDelivr 允许一点缓存延迟）
 static const wchar_t* kBetaJ[] = {
-    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/beta_latest.txt",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_latest.txt",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_latest.txt",
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/beta_latest.txt",
 };
 // 内测专属实时更新源：beta_internal_latest.txt，直拉 raw / gh-proxy 实时内容，不走 jsDelivr 缓存
 static const wchar_t* kBetaIntJ[] = {
@@ -58,7 +58,7 @@ static const wchar_t* kBetaIntJ[] = {
 };
 // 两个 Beta 密钥的 SHA-256（密钥 1 公开 Beta；密钥 2 内测实时源）
 static const char* kKeyHash1 = "48c49c4090deb780a3c276aa2f7b4426f0d3bab27d2ba0f86fc211f5a5dd9b0c";
-static const char* kKeyHash2 = "80e7adfa8361a3a4997b26bfd3b6095131502394fdef33e2b58f5d48ff38ed57";
+static const char* kKeyHash2 = "71696bc9437979acaeeb02012d35c55829c31e71f7110cc3134fb04503f3f265";
 // 打开「更新源设置」窗口所需的命令行参数哈希（--updcfg=<哈希>）
 static const char* kCfgParamHash = "06f4a08e7ee6a19dc209faa266a789a19bdd46a2181bfc0beb0bfbb31fa6f4f3";
 
@@ -548,12 +548,21 @@ static bool WritePrefKeyRaw(const std::string& key, const std::string& val) {
         if (!body.empty() && body.back() != '\n' && body.back() != '\r') body += "\r\n";
         body += pat + val + "\r\n";
     }
-    HANDLE f = CreateFileW(dir.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD wr = 0;
-    BOOL ok = WriteFile(f, body.data(), (DWORD)body.size(), &wr, NULL);
-    CloseHandle(f);
-    return ok == TRUE;
+    bool okAll = false;
+    for (int attempt = 0; attempt < 5 && !okAll; attempt++) {
+        HANDLE f = CreateFileW(dir.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            BOOL ok = WriteFile(f, body.data(), (DWORD)body.size(), &wr, NULL);
+            CloseHandle(f);
+            okAll = (ok == TRUE && wr == body.size());
+        }
+        if (!okAll) Sleep(60);
+    }
+    if (!okAll) return false;
+    // 写后读回核对，确保确实落盘生效
+    return ReadUpdateChan() == val;
 }
 
 static std::string Sha256HexBytes(const std::string& data) {
@@ -601,15 +610,12 @@ static int VerifyBetaKeyInput(const std::wstring& inW) {
     std::string lo = LowerTrim(u8);
     bool isHex64 = (lo.size() == 64);
     if (isHex64) for (char c : lo) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { isHex64 = false; break; }
-    if (isHex64) {
-        if (lo == kKeyHash1) return 1;
-        if (lo == kKeyHash2) return 2;
-    }
+    if (isHex64 && lo == kKeyHash2) return 2;
     std::string h = Sha256HexBytes(u8);
-    if (h == kKeyHash1) return 1;
     if (h == kKeyHash2) return 2;
-    return 0;
+    return 0;   // 只保留 1 个抢先体验密钥；普通 Beta 不需要密钥
 }
+
 
 // 本地有没有「已装 Beta 安装包」的票证标记（由带票 Beta 安装包安装成功后写入）
 static bool HasBetaLicense() {
@@ -1340,8 +1346,8 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_cfgEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
                                     S(24), S(336), S(356), S(34), h, (HMENU)ID_CFG_KEYEDIT, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_cfgEdit, WM_SETFONT, (WPARAM)g_cfgFB, TRUE);
-        SendMessageW(g_cfgEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"在此输入密钥（口令或 64 位哈希）");
-        g_cfgKeyMsg = L"密钥验证结果：尚未验证（只有内测密钥会解锁内测入口）";
+        SendMessageW(g_cfgEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"在此输入抢先体验密钥（哈希乱码）");
+        g_cfgKeyMsg = L"密钥验证结果：尚未验证（普通 Beta 免密钥；抢先体验需密钥）";
         return 0;
     }
     case WM_SIZE: {
@@ -1367,9 +1373,8 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
         int hov = 0;
-        bool lic = HasBetaLicense() || g_cfgKey1Ok;
         if (PtInRect(&g_cfgRcBtn1, pt)) hov = 1;
-        else if (lic && PtInRect(&g_cfgRcBtn2, pt)) hov = 2;
+        else if (PtInRect(&g_cfgRcBtn2, pt)) hov = 2;
         else if (g_cfgKey2Ok && PtInRect(&g_cfgRcBtn3, pt)) hov = 3;
         else if (PtInRect(&g_cfgRcBtnV, pt)) hov = 4;
         if (hov != g_cfgHover) { g_cfgHover = hov; InvalidateRect(h, NULL, FALSE); }
@@ -1389,8 +1394,8 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         TextIn(dc, L"更新源设置", rT, C_TEXT, g_cfgF1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         std::string chan = ReadUpdateChan();
-        std::wstring curTxt = (chan == "beta") ? L"Beta 版（公开测试源）" :
-                              (chan == "beta_internal" ? L"内测版（实时源）" : L"正式版（稳定更新源）");
+        std::wstring curTxt = (chan == "beta") ? L"Beta 版（普通测试源，免密钥）" :
+                              (chan == "beta_internal" ? L"Beta 抢先体验版（实时源）" : L"正式版（稳定更新源）");
         RECT rC = { S(24), S(58), rc.right - S(24), S(86) };
         TextIn(dc, L"当前更新源：" + curTxt, rC, C_ACCENT, g_cfgF2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT rSub = { S(24), S(90), rc.right - S(24), S(118) };
@@ -1398,21 +1403,14 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
         DrawCfgBtn(dc, g_cfgRcBtn1, 1, L"正式版（稳定版，推荐日常使用）", chan == "stable");
 
-        bool lic = HasBetaLicense() || g_cfgKey1Ok;
-        if (lic) {
-            DrawCfgBtn(dc, g_cfgRcBtn2, 2, L"公开 Beta（测试版更新源，TXT 清单）", chan == "beta");
-        } else {
-            RECT rTip = { S(24), S(184), rc.right - S(24), S(224) };
-            TextIn(dc, L"（公开 Beta 选项：从官网首页下载并安装 Beta 安装包后，这里会多出按钮）",
-                   rTip, C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_WORDBREAK);
-        }
+        DrawCfgBtn(dc, g_cfgRcBtn2, 2, L"Beta 版（普通测试版，无需密钥直接切换）", chan == "beta");
         // 内测实时源入口：只有内测密钥验证「过关」后才显示，平时在原界面里找不到
         if (g_cfgKey2Ok) {
-            DrawCfgBtn(dc, g_cfgRcBtn3, 3, L"内测版（实时更新源，更新最快）", chan == "beta_internal");
+            DrawCfgBtn(dc, g_cfgRcBtn3, 3, L"Beta 抢先体验版（实时更新源，需密钥解锁）", chan == "beta_internal");
         }
 
         RECT rK = { S(24), S(300), rc.right - S(24), S(326) };
-        TextIn(dc, L"密钥验证（输入密钥口令或哈希，验证过关才可使用 Beta / 内测）：", rK, C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        TextIn(dc, L"密钥验证（普通 Beta 免密钥；抢先体验版输入密钥口令或哈希验证）：", rK, C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawCfgBtn(dc, g_cfgRcBtnV, 4, L"验证密钥", false);
         RECT rMsg = { S(24), S(380), rc.right - S(24), S(406) };
         TextIn(dc, g_cfgKeyMsg, rMsg, (g_cfgKeyMsg.find(L"过关") != std::wstring::npos) ? C_ACCENT : C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1426,7 +1424,7 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
         int act = 0;
         if (PtInRect(&g_cfgRcBtn1, pt)) act = 1;
-        else if ((HasBetaLicense() || g_cfgKey1Ok) && PtInRect(&g_cfgRcBtn2, pt)) act = 2;
+        else if (PtInRect(&g_cfgRcBtn2, pt)) act = 2;
         else if (g_cfgKey2Ok && PtInRect(&g_cfgRcBtn3, pt)) act = 3;
         else if (PtInRect(&g_cfgRcBtnV, pt)) act = 4;
         if (!act) return 0;
@@ -1434,14 +1432,9 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             wchar_t buf[256] = L"";
             if (g_cfgEdit) GetWindowTextW(g_cfgEdit, buf, 255);
             int k = VerifyBetaKeyInput(buf);
-            if (k == 1) {
-                g_cfgKey1Ok = true;
-                g_cfgKeyMsg = L"密钥验证结果：过关（公开 Beta 密钥已通过）";
-                InvalidateRect(h, NULL, FALSE);
-                MessageBoxW(h, L"过关", L"密钥验证", MB_OK | MB_ICONINFORMATION);
-            } else if (k == 2) {
+            if (k == 2) {
                 g_cfgKey2Ok = true;
-                g_cfgKeyMsg = L"密钥验证结果：过关（内测密钥已通过，已解锁上方内测实时源入口）";
+                g_cfgKeyMsg = L"密钥验证结果：过关（抢先体验密钥已通过，已解锁上方抢先体验入口）";
                 InvalidateRect(h, NULL, FALSE);
                 MessageBoxW(h, L"过关", L"密钥验证", MB_OK | MB_ICONINFORMATION);
             } else {
@@ -1459,13 +1452,13 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             target = "beta";
             confirmMsg = L"Beta 版是测试版本，可能有较多 bug，甚至会影响你的 .py 文件！\n\n"
                          L"切换更新源只改变检查更新的来源，不会修改或删除你原有的文件。\n\n"
-                         L"确定切换到公开 Beta 更新源吗？";
+                         L"确定切换到 Beta 更新源吗？";
             confirmTitle = L"切换到 Beta 更新源";
         } else {
             target = "beta_internal";
-            confirmMsg = L"内测版是内部实时测试版本，更新最快，bug 也可能最多（甚至影响 .py 文件）！\n\n"
-                         L"切换只改检查更新来源，不动本地原有文件。\n\n确定切换到内测实时更新源吗？";
-            confirmTitle = L"切换到内测更新源";
+            confirmMsg = L"Beta 抢先体验版更新最快，bug 也可能最多（甚至影响 .py 文件）！\n\n"
+                         L"切换只改检查更新来源，不动本地原有文件。\n\n确定切换到抢先体验实时更新源吗？";
+            confirmTitle = L"切换到抢先体验更新源";
         }
         if (act != 1) {
             if (MessageBoxW(h, confirmMsg.c_str(), confirmTitle.c_str(),

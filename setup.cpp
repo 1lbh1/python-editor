@@ -2535,10 +2535,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         }
     }
 
-    // 带票安装门禁：只有手动安装（非自动更新/卸载）才需要输入安装票
-    if (!RunInstallTicketGate(hInstance)) {
-        return 1;
-    }
+    // 普通 Beta（非抢先体验）：用户明确免密钥、免安装票，直接安装，不再弹票窗
+    g_ticketPassed = true;
 
     return RunInstallerUI();
 }

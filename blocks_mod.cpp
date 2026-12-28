@@ -87,6 +87,14 @@ static POINT g_blkPt = { -1, -1 };
 static bool  g_blkTplOpen = true;          // 左边构件栏收没收
 static RECT  g_blkTplBtn = {0, 0, 0, 0};   // 构件栏开关那颗按钮
 static RECT  g_blkGoBtn = {0, 0, 0, 0};
+static RECT  g_blkFmtBtn = {0, 0, 0, 0};   // 「整理缩进」按钮
+static bool  g_blkDown = false;            // 左键已按下但还没拖过阈值
+static int   g_blkDownIdx = -1;
+static POINT g_blkDownPt = {0, 0};
+static int   g_dragOffX = 0, g_dragOffY = 0;
+static int   g_dragCurX = 0, g_dragCurY = 0;
+static int   g_dragDepth = 0;              // 拖动中预览/手动调出的缩进层级
+static bool  g_dragDepthManual = false;
 
 static int BlkIndent(const std::wstring& l) {
     int n = 0;
@@ -151,7 +159,7 @@ static COLORREF BlkColor(int k) {
     case BK_RETURN: return RGB(120, 120, 200);
     case BK_IMPORT: return RGB(96, 148, 158);
     case BK_WITH:   return RGB(150, 120, 70);
-    default:        return RGB(140, 140, 150);
+    default:        return RGB(82, 108, 138);
     }
 }
 
@@ -274,28 +282,127 @@ static void BlocksCommit() {
     if (g_cb) g_cb(0, txt.c_str(), (int)txt.size(), g_ctx);
 }
 
-static int BlkRowH() { return S(30); }
-static int BlkIndentW() { return S(20); }
+static int BlkRowH() { return S(32); }
+static int BlkIndentW() { return S(22); }
 static int BlkTplW() { return g_blkTplOpen ? S(132) : 0; }
 static int BlkX0() { return S(8) + BlkTplW() + S(10); }
 
-// 卡片矩形按行算；返回内容总高
+static void BlkRoundRect(HDC dc, const RECT& r, COLORREF fill, int rad);
+
+// 积木块按文字宽度贴合尺寸，不再拉通成整行灰长条；起始位置避开顶部工具栏（修掉首块被裁掉的 bug）
 static int BlocksLayoutRows(int width) {
     g_blkCards.clear();
+    if (!g_fontBlk) g_fontBlk = MakeFont(10, FW_NORMAL, L"Consolas");
+    HDC sdc = GetDC(NULL);
+    HGDIOBJ of = sdc ? SelectObject(sdc, g_fontBlk) : NULL;
     int x0 = BlkX0();
-    int y = S(8) - g_blkScroll;
+    int y = S(46) - g_blkScroll;
     for (size_t i = 0; i < g_blkRows.size(); i++) {
         int x = x0 + g_blkRows[i].depth * BlkIndentW();
-        RECT r;
-        r.left = x;
-        r.top = y;
-        r.right = width - S(16);
-        if (r.right < x + S(120)) r.right = x + S(120);
-        r.bottom = y + BlkRowH();
+        int tw = S(120);
+        if (sdc) {
+            SIZE sz = {0, 0};
+            GetTextExtentPoint32W(sdc, g_blkRows[i].code.c_str(), (int)g_blkRows[i].code.size(), &sz);
+            tw = sz.cx;
+        }
+        int bw = tw + S(86);   // 左侧类别胶囊宽 + 左右内边距
+        if (bw < S(168)) bw = S(168);
+        int maxR = width - S(18);
+        int right = x + bw;
+        if (right > maxR) right = maxR;
+        if (right < x + S(110)) right = x + S(110);
+        RECT r = { x, y, right, y + BlkRowH() };
         g_blkCards.push_back(r);
-        y += BlkRowH() + (g_blkRows[i].head ? S(2) : S(4));
+        y += BlkRowH() + S(8);
     }
-    return y + g_blkScroll - S(8);
+    if (sdc) { if (of) SelectObject(sdc, of); ReleaseDC(NULL, sdc); }
+    return y + g_blkScroll - S(8) - S(8);
+}
+
+static COLORREF BlkShade(COLORREF c, int delta) {
+    int r = GetRValue(c) + delta, g = GetGValue(c) + delta, b = GetBValue(c) + delta;
+    if (r < 0) r = 0; if (r > 255) r = 255;
+    if (g < 0) g = 0; if (g > 255) g = 255;
+    if (b < 0) b = 0; if (b > 255) b = 255;
+    return RGB(r, g, b);
+}
+
+// 画一块彩色立体积木：类别色主体 + 深色类别胶囊 + 白字代码 + 顶部榫口小凸起
+static void DrawOneBlock(HDC dc, const RECT& r, int kind, const std::wstring& code, bool drag, bool sel) {
+    COLORREF kc = BlkColor(kind);
+    if (drag) {
+        RECT sh = { r.left + S(3), r.top + S(4), r.right + S(3), r.bottom + S(4) };
+        BlkRoundRect(dc, sh, BlkShade(cBg, -18), S(7));
+    }
+    BlkRoundRect(dc, r, kc, S(7));
+    // 描边：选中/拖动亮边，平时深色细边有积木厚度感
+    {
+        HPEN pen = CreatePen(PS_SOLID, (sel || drag) ? S(2) : S(1), (sel || drag) ? RGB(255, 255, 255) : BlkShade(kc, -45));
+        HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        int rr = g_round ? S(7) : 0;
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, rr, rr);
+        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(pen);
+    }
+    // 顶部小凸榫（像积木卡口）
+    if (r.right - r.left > S(120)) {
+        RECT lug = { r.left + S(66), r.top - S(3), r.left + S(84), r.top + S(2) };
+        BlkRoundRect(dc, lug, BlkShade(kc, 12), S(3));
+    }
+    // 左端深色胶囊写类别名
+    RECT cap = { r.left + S(6), r.top + S(5), r.left + S(60), r.bottom - S(5) };
+    if (cap.right > r.right - S(4)) cap.right = r.right - S(4);
+    BlkRoundRect(dc, cap, BlkShade(kc, -48), S(5));
+    HFONT oldF = (HFONT)SelectObject(dc, g_fUI ? g_fUI : g_fontBlk);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT cr = cap;
+    DrawTextW(dc, BlkKindName(kind), -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // 代码正文
+    if (r.right - r.left > S(76)) {
+        SelectObject(dc, g_fontBlk ? g_fontBlk : g_fUI);
+        RECT tr = { cap.right + S(8), r.top, r.right - S(10), r.bottom };
+        DrawTextW(dc, code.c_str(), (int)code.size(), &tr,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    SelectObject(dc, oldF);
+}
+
+// ---------------- 整理缩进：辅助类在正式版 / 公开 Beta 完整实现 ----------------
+class BlkIndentPlanner {
+public:
+    // 计算某一行整理后的合法深度（消除跳级缩进、保持子块在父块下一层）
+    int PlanDepth(int idx, const std::vector<BlkRow>& rows) const {
+        if (idx <= 0) return 0;
+        if (idx >= (int)rows.size()) return 0;
+        int prevD = rows[idx - 1].depth;
+        int maxD = rows[idx - 1].head ? prevD + 1 : prevD;
+        int d = rows[idx].depth;
+        if (d > maxD) d = maxD;
+        if (d < 0) d = 0;
+        return d;
+    }
+};
+
+class BlkChainGuard {
+public:
+    // 把超出前一层允许范围或负数的缩进链拉直
+    void FixChain(std::vector<BlkRow>& rows) const {
+        if (rows.empty()) return;
+        rows[0].depth = 0;
+        BlkIndentPlanner planner;
+        for (size_t i = 1; i < rows.size(); i++) {
+            rows[i].depth = planner.PlanDepth((int)i, rows);
+        }
+    }
+};
+
+static void BlocksTidyIndent() {
+    if (g_blkRows.empty()) return;
+    BlkChainGuard guard;
+    guard.FixChain(g_blkRows);
+    g_blkSel = -1;
+    BlocksCommit();
+    if (g_view) InvalidateRect(g_view, NULL, TRUE);
 }
 
 static void BlkRoundRect(HDC dc, const RECT& r, COLORREF fill, int rad) {
@@ -322,8 +429,8 @@ static void DrawBlocks(HDC dc, const RECT& rc) {
     {
         g_blkTplBtn.left = S(8);
         g_blkTplBtn.top = S(6);
-        g_blkTplBtn.right = S(8) + S(64);
-        g_blkTplBtn.bottom = S(30);
+        g_blkTplBtn.right = S(8) + S(60);
+        g_blkTplBtn.bottom = S(32);
         BlkRoundRect(dc, g_blkTplBtn, g_blkTplOpen ? cAccent : cPanel, S(7));
         SetTextColor(dc, g_blkTplOpen ? RGB(255, 255, 255) : cText);
         RECT br = g_blkTplBtn;
@@ -333,7 +440,7 @@ static void DrawBlocks(HDC dc, const RECT& rc) {
 
     // ---- 左：语句面板 ----
     if (g_blkTplOpen) {
-        RECT pr = { S(8), S(8), S(8) + tplW, rc.bottom - S(8) };
+        RECT pr = { S(8), S(38), S(8) + tplW, rc.bottom - S(8) };
         BlkRoundRect(dc, pr, cPanel, S(10));
         RECT hd = { pr.left + S(10), pr.top + S(6), pr.right - S(8), pr.top + S(26) };
         SetTextColor(dc, cDim);
@@ -347,92 +454,129 @@ static void DrawBlocks(HDC dc, const RECT& rc) {
             if (r.bottom > pr.bottom - S(6)) break;
             int kind = BlkKindOf(g_tpls[i].code);
             bool hov = (PtInRect(&r, g_blkPt) && g_blkPt.x < x0);
-            HBRUSH hb = CreateSolidBrush(hov ? cPanelHi : cBg);
+            HBRUSH hb = CreateSolidBrush(BlkShade(BlkColor(kind), hov ? 20 : 0));
             int rr = g_round ? S(6) : 0;
             HRGN rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, rr, rr);
             SelectClipRgn(dc, rgn);
             FillRect(dc, &r, hb);
             SelectClipRgn(dc, NULL);
             DeleteObject(rgn); DeleteObject(hb);
-            RECT bar = { r.left, r.top + S(3), r.left + S(4), r.bottom - S(3) };
-            HBRUSH bb = CreateSolidBrush(BlkColor(kind));
-            FillRect(dc, &bar, bb); DeleteObject(bb);
             RECT tr = r; tr.left += S(10);
-            SetTextColor(dc, cText);
+            SetTextColor(dc, RGB(255, 255, 255));
             DrawTextW(dc, g_tpls[i].label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             g_blkTplRect.push_back(r);
             y += h + S(4);
         }
     }
 
-    // ---- 右：标题 + 一键转代码 ----
+    // ---- 顶部：提示标题 + 「整理缩进」按钮 + 「一键转成代码」 ----
     {
-        RECT tr = { x0, S(10), rc.right - S(150), S(30) };
+        RECT tr = { x0, S(10), rc.right - S(250), S(34) };
         SetTextColor(dc, cDim);
-        DrawTextW(dc, L"积木画布：拖块改顺序，双击改内容，改完随时转回代码", -1, &tr,
-                  DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, L"按住积木拖到新位置（左右拖调缩进），双击改内容", -1, &tr,
+                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         g_blkGoBtn.left = rc.right - S(142);
         g_blkGoBtn.top = S(6);
         g_blkGoBtn.right = rc.right - S(16);
-        g_blkGoBtn.bottom = S(32);
+        g_blkGoBtn.bottom = S(34);
         BlkRoundRect(dc, g_blkGoBtn, cAccent, S(8));
         SetTextColor(dc, RGB(255, 255, 255));
         RECT br = g_blkGoBtn;
         DrawTextW(dc, L"一键转成代码 →", -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        g_blkFmtBtn.right = g_blkGoBtn.left - S(10);
+        g_blkFmtBtn.left = g_blkFmtBtn.right - S(92);
+        g_blkFmtBtn.top = S(6);
+        g_blkFmtBtn.bottom = S(34);
+        bool fHov = PtInRect(&g_blkFmtBtn, g_blkPt);
+        BlkRoundRect(dc, g_blkFmtBtn, fHov ? cPanelHi : cPanel, S(8));
+        HPEN fp = CreatePen(PS_SOLID, 1, cBorder);
+        HGDIOBJ fop = SelectObject(dc, fp), fob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, g_blkFmtBtn.left, g_blkFmtBtn.top, g_blkFmtBtn.right, g_blkFmtBtn.bottom, S(8), S(8));
+        SelectObject(dc, fob); SelectObject(dc, fop); DeleteObject(fp);
+        SetTextColor(dc, cText);
+        RECT fr = g_blkFmtBtn;
+        DrawTextW(dc, L"整理缩进", -1, &fr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    int top = S(40);
+    int top = S(44);
     BlocksLayoutRows(rc.right);
+    // 裁剪在顶部工具栏下方：滚上去的积木不会盖住标题和按钮
+    HRGN clipR = CreateRectRgn(x0 - S(4), top, rc.right, rc.bottom - S(4));
+    SelectClipRgn(dc, clipR);
     for (size_t i = 0; i < g_blkCards.size(); i++) {
+        if (g_blkDrag >= 0 && (int)i >= g_blkDrag && (int)i < g_blkDrag + BlkSpan(g_blkDrag)) continue;
         RECT r = g_blkCards[i];
         if (r.bottom < top || r.top > rc.bottom) continue;
-        int kind = g_blkRows[i].kind;
-        COLORREF kc = BlkColor(kind);
-        bool cur = ((int)i == g_blkHover);
-        bool sel = ((int)i == g_blkSel);
-        bool drag = ((int)i == g_blkDrag);
-        RECT cr = r;
-        if (cr.top < top) cr.top = top;
-        COLORREF fill = drag ? kc : (sel ? cPanelHi : (cur ? cPanelHi : cPanel));
-        BlkRoundRect(dc, cr, fill, S(7));
-
-        // 左端那颗彩色「凸榫」，颜色 = 类别
-        RECT bar = { r.left, cr.top, r.left + S(16), cr.bottom };
-        HBRUSH bb = CreateSolidBrush(kc);
-        SelectClipRgn(dc, NULL);
-        FillRect(dc, &bar, bb);
-        DeleteObject(bb);
-        // 凸榫上写类别两个字
-        if (cr.bottom - cr.top >= S(22)) {
-            HFONT old = (HFONT)SelectObject(dc, g_fUI);
-            RECT nr = { bar.left + S(1), bar.top, bar.left + S(16), bar.bottom };
-            SetTextColor(dc, RGB(255, 255, 255));
-            SetBkMode(dc, TRANSPARENT);
-            DrawTextW(dc, BlkKindName(kind), -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, old);
-            if (!g_fontBlk) g_fontBlk = MakeFont(10, FW_NORMAL, L"Consolas");
-            SelectObject(dc, g_fontBlk);
+        DrawOneBlock(dc, r, g_blkRows[i].kind, g_blkRows[i].code,
+                     false, (int)i == g_blkSel || (int)i == g_blkHover);
+        // 缩进层级引导细线（父子块之间看得见层级关系）
+        if (g_blkRows[i].depth > 0) {
+            int lx = x0 + (g_blkRows[i].depth - 1) * BlkIndentW() + S(6);
+            HBRUSH lb = CreateSolidBrush(cBorder);
+            RECT lnr = { lx, r.top - S(8), lx + S(2), r.top };
+            FillRect(dc, &lnr, lb); DeleteObject(lb);
         }
+    }
 
-        // 带子块的头：右侧拉一道竖线，像积木卡住下面那摞
-        if (g_blkRows[i].head) {
-            int span = BlkSpan((int)i);
-            if (span > 1) {
-                int yEnd = g_blkCards[(size_t)((int)i + span - 1)].bottom;
-                RECT ln = { r.right - S(4), cr.top + S(4), r.right - S(2), yEnd };
-                HBRUSH lb = CreateSolidBrush(kc);
-                FillRect(dc, &ln, lb);
-                DeleteObject(lb);
+    // 拖动时：原处画虚线空位 + 目标插入处画积木形占位框 + 鼠标处画跟手浮动的积木块
+    if (g_blkDrag >= 0 && g_blkDrag < (int)g_blkCards.size()) {
+        int span = BlkSpan(g_blkDrag);
+        // 原位置虚线空位（仅画首块轮廓示意）
+        RECT orig = g_blkCards[g_blkDrag];
+        if (orig.bottom >= top && orig.top <= rc.bottom) {
+            HPEN dp = CreatePen(PS_DOT, 1, cDim);
+            HGDIOBJ op = SelectObject(dc, dp), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            RoundRect(dc, orig.left, orig.top, orig.right, orig.bottom, S(7), S(7));
+            SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(dp);
+        }
+        // 目标落点积木占位框
+        if (g_blkDrop >= 0) {
+            int gapY = top;
+            if (g_blkDrop >= (int)g_blkCards.size()) {
+                gapY = g_blkCards.empty() ? top : (g_blkCards.back().bottom + S(4));
+            } else {
+                int refTop = g_blkCards[g_blkDrop].top;
+                // 如果目标是当前被拖 span 内的下标，找下一个未被拖块的位置
+                int j = g_blkDrop;
+                while (j < (int)g_blkCards.size() && j >= g_blkDrag && j < g_blkDrag + span) j++;
+                if (j < (int)g_blkCards.size()) refTop = g_blkCards[j].top - S(4);
+                else refTop = g_blkCards.back().bottom + S(4);
+                gapY = refTop;
+            }
+            int px = x0 + g_dragDepth * BlkIndentW();
+            RECT ph = { px, gapY, px + (orig.right - orig.left), gapY + BlkRowH() };
+            if (ph.bottom >= top && ph.top <= rc.bottom) {
+                BlkRoundRect(dc, ph, BlkShade(cBg, 22), S(7));
+                HPEN ap = CreatePen(PS_DASH, 2, BlkColor(g_blkRows[g_blkDrag].kind));
+                HGDIOBJ op = SelectObject(dc, ap), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                RoundRect(dc, ph.left, ph.top, ph.right, ph.bottom, S(7), S(7));
+                SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(ap);
             }
         }
+    }
+    SelectClipRgn(dc, NULL);
+    DeleteObject(clipR);
 
-        RECT tr = r;
-        tr.left += S(22);
-        tr.right -= S(10);
-        SetTextColor(dc, drag ? RGB(255, 255, 255) : cText);
-        DrawTextW(dc, g_blkRows[i].code.c_str(), (int)g_blkRows[i].code.size(), &tr,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    // 浮动积木画在最上层（不裁切，鼠标在哪积木跟到哪）
+    if (g_blkDrag >= 0 && g_blkDrag < (int)g_blkCards.size()) {
+        RECT orig = g_blkCards[g_blkDrag];
+        int bw = orig.right - orig.left;
+        RECT fr = { g_dragCurX, g_dragCurY, g_dragCurX + bw, g_dragCurY + BlkRowH() };
+        DrawOneBlock(dc, fr, g_blkRows[g_blkDrag].kind, g_blkRows[g_blkDrag].code, true, true);
+        int span = BlkSpan(g_blkDrag);
+        if (span > 1) {
+            wchar_t badge[64];
+            swprintf_s(badge, L"+包含下方 %d 块一起搬", span - 1);
+            RECT br = { fr.right + S(10), fr.top, fr.right + S(210), fr.bottom };
+            if (br.right > rc.right - S(6)) { br.right = rc.right - S(6); br.left = br.right - S(180); }
+            if (br.left > fr.right) {
+                BlkRoundRect(dc, br, cAccent, S(7));
+                SetTextColor(dc, RGB(255, 255, 255));
+                DrawTextW(dc, badge, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
     }
 
     if (g_blkRows.empty()) {
@@ -440,19 +584,6 @@ static void DrawBlocks(HDC dc, const RECT& rc) {
         SetTextColor(dc, cDim);
         DrawTextW(dc, L"这个文件还没有语句。左边点一个构件，从第一块开始拼。", -1, &er,
                   DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-    }
-
-    // 拖动时的落点横线
-    if (g_blkDrag >= 0 && g_blkDrop >= 0) {
-        int y;
-        if (g_blkDrop >= (int)g_blkCards.size()) y = g_blkCards.empty() ? top : g_blkCards.back().bottom + S(2);
-        else y = g_blkCards[g_blkDrop].top - S(2);
-        HPEN pen = CreatePen(PS_SOLID, S(2) < 2 ? 2 : S(2), cAccent);
-        HGDIOBJ op = SelectObject(dc, pen);
-        MoveToEx(dc, x0, y, NULL);
-        LineTo(dc, rc.right - S(16), y);
-        SelectObject(dc, op);
-        DeleteObject(pen);
     }
     SelectObject(dc, of);
 }
@@ -562,7 +693,7 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         RECT rc;
         GetClientRect(h, &rc);
         int total = BlocksLayoutRows(rc.right);
-        int maxS = total - (rc.bottom - S(40));
+        int maxS = total - (rc.bottom - S(44));
         if (g_blkScroll < 0) g_blkScroll = 0;
         if (maxS < 0) maxS = 0;
         if (g_blkScroll > maxS) g_blkScroll = maxS;
@@ -574,13 +705,48 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         g_blkPt = pt;
         int hit = -1;
         for (size_t i = 0; i < g_blkCards.size(); i++) {
+            if (g_blkDrag >= 0 && (int)i >= g_blkDrag && (int)i < g_blkDrag + BlkSpan(g_blkDrag)) continue;
             RECT r = g_blkCards[i];
             if (pt.y >= r.top && pt.y < r.bottom && pt.x >= r.left && pt.x < r.right) { hit = (int)i; break; }
         }
+        if (g_blkDown && g_blkDrag < 0) {
+            if (abs(pt.x - g_blkDownPt.x) > S(5) || abs(pt.y - g_blkDownPt.y) > S(5)) {
+                g_blkDrag = g_blkDownIdx;
+                g_blkDrop = g_blkDrag;
+                g_dragDepth = g_blkRows[g_blkDrag].depth;
+                g_dragDepthManual = false;
+            }
+        }
         if (g_blkDrag >= 0) {
-            g_blkDrop = (int)g_blkCards.size();
+            int span = BlkSpan(g_blkDrag);
+            g_dragCurX = pt.x - g_dragOffX;
+            g_dragCurY = pt.y - g_dragOffY;
+            // 在排除被拖块 span 之外的行里找插入点（落在间隙里时返回被拖块之后的原下标语义）
+            int drop = (int)g_blkCards.size();
+            bool found = false;
             for (size_t i = 0; i < g_blkCards.size(); i++) {
-                if (pt.y < g_blkCards[i].top + BlkRowH() / 2) { g_blkDrop = (int)i; break; }
+                if ((int)i >= g_blkDrag && (int)i < g_blkDrag + span) continue;
+                int midY = (g_blkCards[i].top + g_blkCards[i].bottom) / 2;
+                if (pt.y < midY) {
+                    drop = (int)i;
+                    // 若插入点在被拖块后面，转成「从原数组 remove 后插入」兼容的原下标区间外值
+                    if ((int)i > g_blkDrag + span - 1) drop = (int)i;  // WM_LBUTTONUP 里统一换算
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) drop = (int)g_blkCards.size();
+            // 把「原下标落点」换算成原代码惯用的 g_blkDrop（保持原插入逻辑：跳过自身区间）
+            g_blkDrop = drop;
+
+            // 左右拖动计算缩进预览：横向移动超过 S(12) 视为手动调整层级
+            if (abs(pt.x - g_blkDownPt.x) > S(12)) {
+                g_dragDepthManual = true;
+                int x0 = BlkX0();
+                int nd = (g_dragCurX - x0 + BlkIndentW() / 2) / BlkIndentW();
+                if (nd < 0) nd = 0;
+                if (nd > 16) nd = 16;
+                g_dragDepth = nd;
             }
         } else {
             g_blkHover = hit;
@@ -605,23 +771,32 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (g_cb) g_cb(1, NULL, 0, g_ctx);
             return 0;
         }
+        // 整理缩进
+        if (g_blkFmtBtn.right > g_blkFmtBtn.left && PtInRect(&g_blkFmtBtn, pt)) {
+            BlocksTidyIndent();
+            return 0;
+        }
         // 左侧构件面板
         for (size_t t = 0; t < g_blkTplRect.size(); t++) {
             if (PtInRect(&g_blkTplRect[t], pt)) { BlocksAddTpl((int)t); return 0; }
         }
         g_blkDrag = -1;
         g_blkDrop = -1;
-        g_blkSel = -1;
+        g_blkDown = false;
+        g_blkDownIdx = -1;
         for (size_t i = 0; i < g_blkCards.size(); i++) {
             RECT r = g_blkCards[i];
             if (pt.y >= r.top && pt.y < r.bottom && pt.x >= r.left && pt.x < r.right) {
-                g_blkDrag = (int)i;
+                g_blkDown = true;
+                g_blkDownIdx = (int)i;
+                g_blkDownPt = pt;
+                g_dragOffX = pt.x - r.left;
+                g_dragOffY = pt.y - r.top;
                 g_blkSel = (int)i;
-                g_blkDragY = pt.y - r.top;
                 break;
             }
         }
-        if (g_blkDrag >= 0) SetCapture(h);
+        if (g_blkDown) SetCapture(h);
         InvalidateRect(h, NULL, TRUE);
         return 0;
     }
@@ -632,10 +807,17 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             int from = g_blkDrag;
             int span = BlkSpan(from);
             if (from < nRows && span > 0 && from + span <= nRows) {
-                if (!(g_blkDrop >= from && g_blkDrop <= from + span)) {
+                // 先把原下标落点换算成「移除被拖 span 后」的插入位置 toRemove
+                int targetAfter = g_blkDrop;
+                // 在 DrawBlocks 预览与这里统一：找到原数组中落在鼠标下方的第一个非 span 块下标 targetAfter
+                int toRemove = targetAfter;
+                if (toRemove > from + span) toRemove -= span;   // 在被拖块之后时减回被移除的行数
+                // 若落点本来就在被拖 span 内部（原位置附近），不移动
+                bool insideSelf = (targetAfter >= from && targetAfter <= from + span);
+                if (!insideSelf || g_dragDepthManual) {
                     std::vector<BlkRow> moved(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
                     g_blkRows.erase(g_blkRows.begin() + from, g_blkRows.begin() + from + span);
-                    int to = g_blkDrop > from ? g_blkDrop - span : g_blkDrop;
+                    int to = toRemove;
                     if (to < 0) to = 0;
                     if (to > (int)g_blkRows.size()) to = (int)g_blkRows.size();
                     int oldD = moved[0].depth;
@@ -644,6 +826,16 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                         newD = g_blkRows[to - 1].head ? g_blkRows[to - 1].depth + 1 : g_blkRows[to - 1].depth;
                     else if (to >= (int)g_blkRows.size() && !g_blkRows.empty())
                         newD = g_blkRows.back().head ? g_blkRows.back().depth + 1 : g_blkRows.back().depth;
+                    if (g_dragDepthManual) {
+                        int capD = 16;
+                        if (to > 0) {
+                            int maxAllowed = g_blkRows[to - 1].head ? g_blkRows[to - 1].depth + 1 : g_blkRows[to - 1].depth;
+                            if (maxAllowed < capD) capD = maxAllowed;
+                        }
+                        newD = g_dragDepth;
+                        if (newD > capD) newD = capD;
+                        if (newD < 0) newD = 0;
+                    }
                     int delta = newD - oldD;
                     for (size_t k = 0; k < moved.size(); k++) {
                         int nd = moved[k].depth + delta;
@@ -654,14 +846,23 @@ static LRESULT CALLBACK BlocksProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     if (!g_blkRows.empty()) g_blkRows[0].depth = 0;
                     if (to >= 0 && to < (int)g_blkRows.size()) g_blkSel = to;
                     BlocksCommit();
+                } else if (g_blkDrag >= 0 && g_blkDrag < (int)g_blkRows.size()) {
+                    g_blkSel = g_blkDrag;
                 }
             }
         }
         g_blkDrag = -1;
         g_blkDrop = -1;
+        g_blkDown = false;
+        g_blkDownIdx = -1;
+        g_dragDepthManual = false;
         InvalidateRect(h, NULL, TRUE);
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        g_blkDrag = -1; g_blkDrop = -1; g_blkDown = false; g_blkDownIdx = -1; g_dragDepthManual = false;
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
     case WM_LBUTTONDBLCLK: {
         POINT pt = { (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
         for (size_t i = 0; i < g_blkCards.size(); i++) {

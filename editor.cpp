@@ -9334,18 +9334,41 @@ static void SelfCheckInstall() {
 }
 
 static int VerCmpNum(const std::string& a, const std::string& b) {
-    int ai[4] = {0,0,0,0}, bi[4] = {0,0,0,0};
-    int k = 0, cur = 0;
-    for (size_t i = 0; i <= a.size() && k < 4; i++) {
-        if (i == a.size() || a[i] == '.') { ai[k++] = cur; cur = 0; }
-        else if (a[i] >= '0' && a[i] <= '9') cur = cur * 10 + (a[i] - '0');
-    }
-    k = 0; cur = 0;
-    for (size_t i = 0; i <= b.size() && k < 4; i++) {
-        if (i == b.size() || b[i] == '.') { bi[k++] = cur; cur = 0; }
-        else if (b[i] >= '0' && b[i] <= '9') cur = cur * 10 + (b[i] - '0');
-    }
-    for (int i = 0; i < 4; i++) if (ai[i] != bi[i]) return ai[i] < bi[i] ? -1 : 1;
+    auto splitVer = [](const std::string& s, int num[4], std::string& suf) {
+        int k = 0, cur = 0; bool inDig = false;
+        size_t i = 0;
+        for (; i < s.size(); i++) {
+            char c = s[i];
+            if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); inDig = true; }
+            else if (c == '.' && inDig && k < 3) { num[k++] = cur; cur = 0; inDig = false; }
+            else break;
+        }
+        if (inDig) { if (k < 4) num[k++] = cur; }
+        while (k < 4) num[k++] = 0;
+        size_t p = i;
+        while (p < s.size() && (s[p] == '-' || s[p] == '.' || s[p] == '+' || s[p] == ' ')) p++;
+        suf = (p < s.size()) ? s.substr(p) : std::string();
+    };
+    int an[4], bn[4]; std::string as, bs;
+    splitVer(a, an, as); splitVer(b, bn, bs);
+    for (int i = 0; i < 4; i++) if (an[i] != bn[i]) return an[i] < bn[i] ? -1 : 1;
+    if (as.empty() && bs.empty()) return 0;
+    if (as.empty()) return 1;
+    if (bs.empty()) return -1;
+    auto sufNums = [](const std::string& s) {
+        std::vector<int> v; int cur = 0; bool d = false;
+        for (size_t i = 0; i <= s.size(); i++) {
+            char c = (i < s.size()) ? s[i] : ' ';
+            if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); d = true; }
+            else if (d) { v.push_back(cur); cur = 0; d = false; }
+        }
+        return v;
+    };
+    std::vector<int> x = sufNums(as), y = sufNums(bs);
+    size_t n = x.size() < y.size() ? x.size() : y.size();
+    for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    if (x.size() != y.size()) return x.size() < y.size() ? -1 : 1;
+    if (as != bs) return as < bs ? -1 : 1;
     return 0;
 }
 

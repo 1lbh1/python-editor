@@ -11,6 +11,9 @@
 #include <shellapi.h>
 #include <wininet.h>
 #include <wincrypt.h>
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER (WM_USER + 1)
+#endif
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -41,6 +44,23 @@ static const wchar_t* kJ[] = {
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
 };
 static const wchar_t* kPage = L"https://github.com/1lbh1/python-editor";
+
+// 公开 Beta 专属更新源：独立 TXT 清单 beta_latest.txt（jsDelivr 允许一点缓存延迟）
+static const wchar_t* kBetaJ[] = {
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/beta_latest.txt",
+    L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_latest.txt",
+    L"https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_latest.txt",
+};
+// 内测专属实时更新源：beta_internal_latest.txt，直拉 raw / gh-proxy 实时内容，不走 jsDelivr 缓存
+static const wchar_t* kBetaIntJ[] = {
+    L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_internal_latest.txt",
+    L"https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_internal_latest.txt",
+};
+// 两个 Beta 密钥的 SHA-256（密钥 1 公开 Beta；密钥 2 内测实时源）
+static const char* kKeyHash1 = "48c49c4090deb780a3c276aa2f7b4426f0d3bab27d2ba0f86fc211f5a5dd9b0c";
+static const char* kKeyHash2 = "80e7adfa8361a3a4997b26bfd3b6095131502394fdef33e2b58f5d48ff38ed57";
+// 打开「更新源设置」窗口所需的命令行参数哈希（--updcfg=<哈希>）
+static const char* kCfgParamHash = "06f4a08e7ee6a19dc209faa266a789a19bdd46a2181bfc0beb0bfbb31fa6f4f3";
 
 #define WM_UPD_INFO (WM_APP + 1)   // wParam: 1 拿到 / 0 失败；lParam = new std::string(json)
 #define WM_UPD_PCT  (WM_APP + 2)   // wParam: 百分比（-1 表示总长度未知）；lParam: 1 有确定总长
@@ -180,18 +200,41 @@ static std::string VerOfExe(const std::wstring& exe) {
 }
 
 static int CmpVer(const std::string& a, const std::string& b) {
-    int ai[4] = {0,0,0,0}, bi[4] = {0,0,0,0};
-    int k = 0, cur = 0;
-    for (size_t i = 0; i <= a.size() && k < 4; i++) {
-        if (i == a.size() || a[i] == '.') { ai[k++] = cur; cur = 0; }
-        else if (a[i] >= '0' && a[i] <= '9') cur = cur * 10 + (a[i] - '0');
-    }
-    k = 0; cur = 0;
-    for (size_t i = 0; i <= b.size() && k < 4; i++) {
-        if (i == b.size() || b[i] == '.') { bi[k++] = cur; cur = 0; }
-        else if (b[i] >= '0' && b[i] <= '9') cur = cur * 10 + (b[i] - '0');
-    }
-    for (int i = 0; i < 4; i++) if (ai[i] != bi[i]) return ai[i] < bi[i] ? -1 : 1;
+    auto splitVer = [](const std::string& s, int num[4], std::string& suf) {
+        int k = 0, cur = 0; bool inDig = false;
+        size_t i = 0;
+        for (; i < s.size(); i++) {
+            char c = s[i];
+            if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); inDig = true; }
+            else if (c == '.' && inDig && k < 3) { num[k++] = cur; cur = 0; inDig = false; }
+            else break;
+        }
+        if (inDig) { if (k < 4) num[k++] = cur; }
+        while (k < 4) num[k++] = 0;
+        size_t p = i;
+        while (p < s.size() && (s[p] == '-' || s[p] == '.' || s[p] == '+' || s[p] == ' ')) p++;
+        suf = (p < s.size()) ? s.substr(p) : std::string();
+    };
+    int an[4], bn[4]; std::string as, bs;
+    splitVer(a, an, as); splitVer(b, bn, bs);
+    for (int i = 0; i < 4; i++) if (an[i] != bn[i]) return an[i] < bn[i] ? -1 : 1;
+    if (as.empty() && bs.empty()) return 0;
+    if (as.empty()) return 1;
+    if (bs.empty()) return -1;
+    auto sufNums = [](const std::string& s) {
+        std::vector<int> v; int cur = 0; bool d = false;
+        for (size_t i = 0; i <= s.size(); i++) {
+            char c = (i < s.size()) ? s[i] : ' ';
+            if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); d = true; }
+            else if (d) { v.push_back(cur); cur = 0; d = false; }
+        }
+        return v;
+    };
+    std::vector<int> x = sufNums(as), y = sufNums(bs);
+    size_t n = x.size() < y.size() ? x.size() : y.size();
+    for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    if (x.size() != y.size()) return x.size() < y.size() ? -1 : 1;
+    if (as != bs) return as < bs ? -1 : 1;
     return 0;
 }
 
@@ -441,6 +484,189 @@ static bool DownloadFile(const std::wstring& url, const std::wstring& dst, std::
     return true;
 }
 
+// ── 更新通道与密钥 / 参数工具 ─────────────────────────────────────
+static std::wstring PrefsIniPath() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    return std::wstring(lad) + L"\\PyEditor\\prefs.ini";
+}
+
+static std::string ReadPrefRaw() {
+    HANDLE f = CreateFileW(PrefsIniPath().c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return std::string();
+    DWORD sz = GetFileSize(f, NULL);
+    std::string body;
+    if (sz != INVALID_FILE_SIZE && sz > 0 && sz < 262144) {
+        body.resize(sz);
+        DWORD got = 0;
+        ReadFile(f, &body[0], sz, &got, NULL);
+        body.resize(got);
+    }
+    CloseHandle(f);
+    return body;
+}
+
+static std::string ReadUpdateChan() {
+    std::string body = ReadPrefRaw();
+    std::string k = "updatechan=";
+    size_t q = 0;
+    while ((q = body.find(k, q)) != std::string::npos) {
+        if (q == 0 || body[q - 1] == '\n' || body[q - 1] == '\r') {
+            size_t e = body.find_first_of("\r\n", q);
+            std::string v = body.substr(q + k.size(),
+                                        e == std::string::npos ? std::string::npos : e - q - k.size());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+            if (v == "beta" || v == "beta_internal") return v;
+            return "stable";
+        }
+        q += k.size();
+    }
+    return "stable";
+}
+
+// 只改 prefs.ini 里的某一个键（按原始字节替换/追加，其它配置一行不动）
+static bool WritePrefKeyRaw(const std::string& key, const std::string& val) {
+    std::wstring dir = PrefsIniPath();
+    size_t bs = dir.find_last_of(L'\\');
+    if (bs != std::wstring::npos) CreateDirectoryW(dir.substr(0, bs).c_str(), NULL);
+    std::string body = ReadPrefRaw();
+    std::string pat = key + "=";
+    size_t q = 0; bool replaced = false;
+    while ((q = body.find(pat, q)) != std::string::npos) {
+        if (q == 0 || body[q - 1] == '\n' || body[q - 1] == '\r') {
+            size_t e = body.find_first_of("\r\n", q);
+            std::string tail = (e == std::string::npos) ? std::string() : body.substr(e);
+            body = body.substr(0, q) + pat + val + tail;
+            replaced = true;
+            break;
+        }
+        q += pat.size();
+    }
+    if (!replaced) {
+        if (!body.empty() && body.back() != '\n' && body.back() != '\r') body += "\r\n";
+        body += pat + val + "\r\n";
+    }
+    HANDLE f = CreateFileW(dir.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(f, body.data(), (DWORD)body.size(), &wr, NULL);
+    CloseHandle(f);
+    return ok == TRUE;
+}
+
+static std::string Sha256HexBytes(const std::string& data) {
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH h = 0;
+    std::string out;
+    if (!CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return out;
+    if (CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h)) {
+        if (CryptHashData(h, (const BYTE*)data.data(), (DWORD)data.size(), 0)) {
+            BYTE dig[32]; DWORD len = 32;
+            if (CryptGetHashParam(h, HP_HASHVAL, dig, &len, 0) && len == 32) {
+                static const char* hx = "0123456789abcdef";
+                for (int i = 0; i < 32; i++) { out.push_back(hx[dig[i] >> 4]); out.push_back(hx[dig[i] & 15]); }
+            }
+        }
+        CryptDestroyHash(h);
+    }
+    CryptReleaseContext(prov, 0);
+    return out;
+}
+
+static std::string WideToU8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, NULL, NULL);
+    return s;
+}
+
+static std::string LowerTrim(const std::string& s) {
+    std::string t = s;
+    while (!t.empty() && (t.front() == ' ' || t.front() == '\t' || t.front() == '"' || t.front() == '\r' || t.front() == '\n')) t.erase(t.begin());
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t' || t.back() == '"' || t.back() == '\r' || t.back() == '\n')) t.pop_back();
+    for (size_t i = 0; i < t.size(); i++) if (t[i] >= 'A' && t[i] <= 'Z') t[i] += 32;
+    return t;
+}
+
+// 输入可以是口令短语或 64 位 SHA-256 哈希；返回 1=密钥1(公开Beta)，2=密钥2(内测)，0=无效
+static int VerifyBetaKeyInput(const std::wstring& inW) {
+    std::wstring w = inW;
+    while (!w.empty() && (w.front() == L' ' || w.front() == L'\t')) w.erase(w.begin());
+    while (!w.empty() && (w.back() == L' ' || w.back() == L'\t' || w.back() == L'\r' || w.back() == L'\n')) w.pop_back();
+    if (w.empty()) return 0;
+    std::string u8 = WideToU8(w);
+    std::string lo = LowerTrim(u8);
+    bool isHex64 = (lo.size() == 64);
+    if (isHex64) for (char c : lo) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { isHex64 = false; break; }
+    if (isHex64) {
+        if (lo == kKeyHash1) return 1;
+        if (lo == kKeyHash2) return 2;
+    }
+    std::string h = Sha256HexBytes(u8);
+    if (h == kKeyHash1) return 1;
+    if (h == kKeyHash2) return 2;
+    return 0;
+}
+
+// 本地有没有「已装 Beta 安装包」的票证标记（由带票 Beta 安装包安装成功后写入）
+static bool HasBetaLicense() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    if (lad[0] && PathFileExistsW((std::wstring(lad) + L"\\PyEditor\\beta_channel.lic").c_str())) return true;
+    if (PathFileExistsW((SelfDir() + L"\\beta_channel.lic").c_str())) return true;
+    return false;
+}
+
+// 兼容明文 JSON、加密 JSON 以及 Beta TXT（key=value 逐行）三种格式，统一返回明文 JSON
+static std::string NormalizeAnyManifest(const std::string& raw) {
+    std::string norm = updjson::Normalize(raw);
+    if (!norm.empty()) return norm;
+    std::string ver, setup, sha, size, note;
+    size_t p = 0;
+    while (p <= raw.size()) {
+        size_t e = raw.find_first_of("\r\n", p);
+        std::string line = raw.substr(p, e == std::string::npos ? std::string::npos : e - p);
+        size_t eq = line.find('=');
+        if (eq != std::string::npos) {
+            std::string k = line.substr(0, eq);
+            std::string v = line.substr(eq + 1);
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r')) v.pop_back();
+            while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+            if (k == "ver") ver = v;
+            else if (k == "setup") setup = v;
+            else if (k == "sha256") sha = v;
+            else if (k == "size") size = v;
+            else if (k == "note") note = v;
+        }
+        if (e == std::string::npos) break;
+        p = e + 1;
+    }
+    if (ver.empty()) return std::string();
+    auto esc = [](std::string x) {
+        std::string o;
+        for (char c : x) { if (c == '"') o += "'"; else if (c == '\\') continue; else o += c; }
+        return o;
+    };
+    std::string js = "{\"ver\":\"" + esc(ver) + "\",\"setup\":\"" + esc(setup) +
+                     "\",\"sha256\":\"" + esc(sha) + "\"";
+    if (!size.empty()) js += ",\"size\":\"" + esc(size) + "\"";
+    if (!note.empty()) js += ",\"note\":\"" + esc(note) + "\"";
+    js += "}";
+    return js;
+}
+
+static void ClearUpdateStampAfterSwitch() {
+    wchar_t lad[MAX_PATH * 2] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2);
+    if (!lad[0]) return;
+    std::wstring d = std::wstring(lad) + L"\\PyEditor";
+    DeleteFileW((d + L"\\update.state").c_str());
+    DeleteFileW((d + L"\\lastupd.txt").c_str());
+}
+
 // ── 后台线程 ────────────────────────────────────────────────────
 // 统一的一轮「问所有源」，顺手记诊断，出错时能看清是哪个源、哪一步
 static std::string QuerySources(const std::string& cur, const std::string& skip,
@@ -448,16 +674,22 @@ static std::string QuerySources(const std::string& cur, const std::string& skip,
     std::string best;
     anyNet = false;
     anyParse = false;
-    for (int i = 0; i < 5; i++) {
+    std::string chan = ReadUpdateChan();
+    int nsrc = 5;
+    const wchar_t* const* srcList = kJ;
+    if (chan == "beta") { nsrc = 3; srcList = kBetaJ; }
+    else if (chan == "beta_internal") { nsrc = 2; srcList = kBetaIntJ; }
+    UpdLog("update channel = " + chan);
+    for (int i = 0; i < nsrc; i++) {
         std::string js;
         int code = 0;
-        bool got = GetText(BustCache(kJ[i]), js, &code);
+        bool got = GetText(BustCache(srcList[i]), js, &code);
         if (!got) {
             anyNet = true;
             UpdLog("src" + std::to_string(i) + " net fail http=" + std::to_string(code));
             continue;
         }
-        std::string norm = updjson::Normalize(js);
+        std::string norm = NormalizeAnyManifest(js);
         if (norm.empty()) {
             anyParse = true;
             UpdLog("src" + std::to_string(i) + " parse fail len=" + std::to_string(js.size()) +
@@ -477,8 +709,8 @@ static std::string QuerySources(const std::string& cur, const std::string& skip,
     }
 
     // 五个源全躺了：退一步读安装目录里自带的那份 update.json。
-    // 装的时候一起放进去的，断网也能看出「本机是不是比包里的旧」。
-    if (best.empty()) {
+    // 只在正式通道回退本地正式清单；Beta / 内测通道断网时不回退正式包，免得误把 Beta 刷回正式版。
+    if (best.empty() && chan == "stable") {
         HANDLE f = CreateFileW((SelfDir() + L"\\update.json").c_str(), GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1067,6 +1299,238 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // /silent：只检查，不建窗口。结果写到 %LOCALAPPDATA%\PyEditor\update.state，
 // 主程序读这个文件就知道有没有新版。
+// ── 独立「更新源设置」窗口（需哈希参数 --updcfg=<hash> 打开）─────────
+#define ID_CFG_KEYEDIT 5101
+static HWND g_cfgEdit = NULL;
+static bool g_cfgKey1Ok = false, g_cfgKey2Ok = false;
+static std::wstring g_cfgKeyMsg;
+static HFONT g_cfgF1 = NULL, g_cfgF2 = NULL, g_cfgFB = NULL;
+static HBRUSH g_cfgBr = NULL;
+static RECT g_cfgRcBtn1, g_cfgRcBtn2, g_cfgRcBtn3, g_cfgRcBtnV;
+static int g_cfgHover = 0;
+
+static void DrawCfgBtn(HDC dc, const RECT& r, int id, const std::wstring& text, bool primary) {
+    bool hov = (g_cfgHover == id);
+    COLORREF fill = primary ? (hov ? C_ACCENT_HI : C_ACCENT) : (hov ? C_TRACK : C_CARD);
+    COLORREF border = primary ? C_ACCENT : (hov ? C_ACCENT : C_BORDER);
+    COLORREF tc = primary ? RGB(255, 255, 255) : C_TEXT;
+    RoundFill(dc, r, theme::LoadRound() ? S(8) : 0, fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, theme::LoadRound() ? S(8) : 0, theme::LoadRound() ? S(8) : 0);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(pen);
+    RECT tr = r;
+    TextIn(dc, text, tr, tc, g_cfgFB ? g_cfgFB : g_fBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CREATE: {
+        LoadPalette();
+        theme::ApplyDarkTitle(h, !theme::EffectiveLight(theme::LoadMode()));
+        g_cfgF1 = CreateFontW(-S(22), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        g_cfgF2 = CreateFontW(-S(15), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        g_cfgFB = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        g_fBody = g_cfgFB;
+        g_brBg = CreateSolidBrush(C_BG);
+        g_cfgBr = CreateSolidBrush(C_CARD);
+        g_cfgEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                                    S(24), S(336), S(356), S(34), h, (HMENU)ID_CFG_KEYEDIT, GetModuleHandleW(NULL), NULL);
+        SendMessageW(g_cfgEdit, WM_SETFONT, (WPARAM)g_cfgFB, TRUE);
+        SendMessageW(g_cfgEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"在此输入密钥（口令或 64 位哈希）");
+        g_cfgKeyMsg = L"密钥验证结果：尚未验证（只有内测密钥会解锁内测入口）";
+        return 0;
+    }
+    case WM_SIZE: {
+        int W = LOWORD(l);
+        g_cfgRcBtn1 = { S(24), S(128), W - S(24), S(172) };
+        g_cfgRcBtn2 = { S(24), S(182), W - S(24), S(226) };
+        g_cfgRcBtn3 = { S(24), S(236), W - S(24), S(280) };
+        g_cfgRcBtnV = { S(392), S(334), W - S(24), S(372) };
+        if (g_cfgEdit) MoveWindow(g_cfgEdit, S(24), S(336), S(356), S(34), TRUE);
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
+    case WM_ERASEBKGND: {
+        RECT rc; GetClientRect(h, &rc);
+        FillRect((HDC)w, &rc, g_brBg);
+        return 1;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)w;
+        SetTextColor(dc, C_TEXT); SetBkColor(dc, C_CARD);
+        return (LRESULT)g_cfgBr;
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        int hov = 0;
+        bool lic = HasBetaLicense() || g_cfgKey1Ok;
+        if (PtInRect(&g_cfgRcBtn1, pt)) hov = 1;
+        else if (lic && PtInRect(&g_cfgRcBtn2, pt)) hov = 2;
+        else if (g_cfgKey2Ok && PtInRect(&g_cfgRcBtn3, pt)) hov = 3;
+        else if (PtInRect(&g_cfgRcBtnV, pt)) hov = 4;
+        if (hov != g_cfgHover) { g_cfgHover = hov; InvalidateRect(h, NULL, FALSE); }
+        TRACKMOUSEEVENT tm = { sizeof(tm), TME_LEAVE, h, 0 };
+        TrackMouseEvent(&tm);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_cfgHover) { g_cfgHover = 0; InvalidateRect(h, NULL, FALSE); }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        FillRect(dc, &rc, g_brBg);
+        SetBkMode(dc, TRANSPARENT);
+        RECT rT = { S(24), S(16), rc.right - S(24), S(52) };
+        TextIn(dc, L"更新源设置", rT, C_TEXT, g_cfgF1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        std::string chan = ReadUpdateChan();
+        std::wstring curTxt = (chan == "beta") ? L"Beta 版（公开测试源）" :
+                              (chan == "beta_internal" ? L"内测版（实时源）" : L"正式版（稳定更新源）");
+        RECT rC = { S(24), S(58), rc.right - S(24), S(86) };
+        TextIn(dc, L"当前更新源：" + curTxt, rC, C_ACCENT, g_cfgF2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT rSub = { S(24), S(90), rc.right - S(24), S(118) };
+        TextIn(dc, L"只切换检查更新的来源，不修改你电脑上的原有文件。", rSub, C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        DrawCfgBtn(dc, g_cfgRcBtn1, 1, L"正式版（稳定版，推荐日常使用）", chan == "stable");
+
+        bool lic = HasBetaLicense() || g_cfgKey1Ok;
+        if (lic) {
+            DrawCfgBtn(dc, g_cfgRcBtn2, 2, L"公开 Beta（测试版更新源，TXT 清单）", chan == "beta");
+        } else {
+            RECT rTip = { S(24), S(184), rc.right - S(24), S(224) };
+            TextIn(dc, L"（公开 Beta 选项：从官网首页下载并安装 Beta 安装包后，这里会多出按钮）",
+                   rTip, C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_WORDBREAK);
+        }
+        // 内测实时源入口：只有内测密钥验证「过关」后才显示，平时在原界面里找不到
+        if (g_cfgKey2Ok) {
+            DrawCfgBtn(dc, g_cfgRcBtn3, 3, L"内测版（实时更新源，更新最快）", chan == "beta_internal");
+        }
+
+        RECT rK = { S(24), S(300), rc.right - S(24), S(326) };
+        TextIn(dc, L"密钥验证（输入密钥口令或哈希，验证过关才可使用 Beta / 内测）：", rK, C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawCfgBtn(dc, g_cfgRcBtnV, 4, L"验证密钥", false);
+        RECT rMsg = { S(24), S(380), rc.right - S(24), S(406) };
+        TextIn(dc, g_cfgKeyMsg, rMsg, (g_cfgKeyMsg.find(L"过关") != std::wstring::npos) ? C_ACCENT : C_DIM, g_cfgFB, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT rF = { S(24), S(424), rc.right - S(24), S(492) };
+        TextIn(dc, L"切换成功并确认后，本窗口会立即退出。\n之后点「检查更新」就会使用新的更新源。", rF, C_DIM, g_cfgFB, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        int act = 0;
+        if (PtInRect(&g_cfgRcBtn1, pt)) act = 1;
+        else if ((HasBetaLicense() || g_cfgKey1Ok) && PtInRect(&g_cfgRcBtn2, pt)) act = 2;
+        else if (g_cfgKey2Ok && PtInRect(&g_cfgRcBtn3, pt)) act = 3;
+        else if (PtInRect(&g_cfgRcBtnV, pt)) act = 4;
+        if (!act) return 0;
+        if (act == 4) {
+            wchar_t buf[256] = L"";
+            if (g_cfgEdit) GetWindowTextW(g_cfgEdit, buf, 255);
+            int k = VerifyBetaKeyInput(buf);
+            if (k == 1) {
+                g_cfgKey1Ok = true;
+                g_cfgKeyMsg = L"密钥验证结果：过关（公开 Beta 密钥已通过）";
+                InvalidateRect(h, NULL, FALSE);
+                MessageBoxW(h, L"过关", L"密钥验证", MB_OK | MB_ICONINFORMATION);
+            } else if (k == 2) {
+                g_cfgKey2Ok = true;
+                g_cfgKeyMsg = L"密钥验证结果：过关（内测密钥已通过，已解锁上方内测实时源入口）";
+                InvalidateRect(h, NULL, FALSE);
+                MessageBoxW(h, L"过关", L"密钥验证", MB_OK | MB_ICONINFORMATION);
+            } else {
+                g_cfgKeyMsg = L"密钥验证结果：失败（密钥不正确）";
+                InvalidateRect(h, NULL, FALSE);
+                MessageBoxW(h, L"失败", L"密钥验证", MB_OK | MB_ICONWARNING);
+            }
+            return 0;
+        }
+        std::string target;
+        std::wstring confirmMsg, confirmTitle;
+        if (act == 1) {
+            target = "stable";
+        } else if (act == 2) {
+            target = "beta";
+            confirmMsg = L"Beta 版是测试版本，可能有较多 bug，甚至会影响你的 .py 文件！\n\n"
+                         L"切换更新源只改变检查更新的来源，不会修改或删除你原有的文件。\n\n"
+                         L"确定切换到公开 Beta 更新源吗？";
+            confirmTitle = L"切换到 Beta 更新源";
+        } else {
+            target = "beta_internal";
+            confirmMsg = L"内测版是内部实时测试版本，更新最快，bug 也可能最多（甚至影响 .py 文件）！\n\n"
+                         L"切换只改检查更新来源，不动本地原有文件。\n\n确定切换到内测实时更新源吗？";
+            confirmTitle = L"切换到内测更新源";
+        }
+        if (act != 1) {
+            if (MessageBoxW(h, confirmMsg.c_str(), confirmTitle.c_str(),
+                            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) != IDYES) return 0;
+        }
+        // 只写 updatechan 键，不碰任何本地原有文件
+        if (!WritePrefKeyRaw("updatechan", target)) {
+            MessageBoxW(h, L"写入 prefs.ini 失败，切换未完成。", L"更新源设置", MB_OK | MB_ICONERROR);
+            return 0;
+        }
+        ClearUpdateStampAfterSwitch();
+        UpdLog("updatechan switched to " + target);
+        MessageBoxW(h, L"切换成功", L"更新源设置", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        DestroyWindow(h);   // 提示后退出更新源设置窗口
+        return 0;
+    }
+    case WM_DESTROY:
+        if (g_cfgEdit) { DestroyWindow(g_cfgEdit); g_cfgEdit = NULL; }
+        if (g_cfgF1) { DeleteObject(g_cfgF1); g_cfgF1 = NULL; }
+        if (g_cfgF2) { DeleteObject(g_cfgF2); g_cfgF2 = NULL; }
+        if (g_cfgFB) { DeleteObject(g_cfgFB); g_cfgFB = NULL; g_fBody = NULL; }
+        if (g_cfgBr) { DeleteObject(g_cfgBr); g_cfgBr = NULL; }
+        if (g_brBg) { DeleteObject(g_brBg); g_brBg = NULL; }
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static int RunUpdateChanCfgWindow(HINSTANCE inst, int nShow) {
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    typedef BOOL(WINAPI* SetCtxFn)(void*);
+    auto setCtx = (SetCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
+    if (setCtx) setCtx((void*)-4);
+    HDC scr = GetDC(NULL);
+    if (scr) { g_dpi = GetDeviceCaps(scr, LOGPIXELSX); ReleaseDC(NULL, scr); }
+    if (g_dpi < 96) g_dpi = 96;
+
+    WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = CfgProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = L"PyUpdChanCfgWnd";
+    RegisterClassW(&wc);
+
+    RECT want = { 0, 0, S(580), S(510) };
+    AdjustWindowRectEx(&want, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+    int W = want.right - want.left, H = want.bottom - want.top;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HWND h = CreateWindowExW(WS_EX_TOPMOST, L"PyUpdChanCfgWnd", L"更新源设置 — Python 编辑器",
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                             (sw - W) / 2, (sh - H) / 2, W, H, NULL, NULL, inst, NULL);
+    if (!h) return 0;
+    ShowWindow(h, SW_SHOW);
+    UpdateWindow(h);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
 // 退出码：0 = 有新版，1 = 已是最新，2 = 检查失败（没网/三个源都挂了）。
 // 读 prefs 里的 ignorever：应急修复程序回退后会把坏版本写进去，
 // 自动检查必须尊重它，否则第二天又被拉回去
@@ -1149,6 +1613,29 @@ static bool OfflineOn() {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int nShow) {
     (void)prev; (void)cmd;
+    // 更新源设置：必须带哈希参数 --updcfg=<参数哈希> 才能打开（离线模式下也允许打开改回正式源）
+    {
+        std::wstring cl = GetCommandLineW() ? GetCommandLineW() : L"";
+        std::wstring low = cl;
+        for (size_t i = 0; i < low.size(); i++) if (low[i] >= L'A' && low[i] <= L'Z') low[i] += 32;
+        size_t p = low.find(L"updcfg");
+        if (p != std::wstring::npos) {
+            size_t eq = low.find(L'=', p);
+            std::wstring val;
+            if (eq != std::wstring::npos) {
+                size_t b = eq + 1;
+                while (b < low.size() && (low[b] == L' ' || low[b] == L'"')) b++;
+                size_t e = b;
+                while (e < cl.size() && cl[e] != L' ' && cl[e] != L'"') e++;
+                val = cl.substr(b, e - b);
+            }
+            std::string u8 = WideToU8(val);
+            bool ok = (LowerTrim(u8) == kCfgParamHash) || (Sha256HexBytes(u8) == kCfgParamHash);
+            if (ok) return RunUpdateChanCfgWindow(inst, nShow);
+            MessageBoxW(NULL, L"参数不正确，无法打开更新源设置。", L"更新源设置", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
+    }
     if (OfflineOn()) {
         bool silent = (GetCommandLineW() && wcsstr(GetCommandLineW(), L"/silent"));
         // 离线模式下更新器整个不起作用：静默的直接退，带界面的也不去联网，只留一句说明

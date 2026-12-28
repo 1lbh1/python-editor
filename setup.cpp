@@ -584,6 +584,7 @@ static std::vector<int> ParseVersion(const std::wstring& v) {
     std::wstring cur;
     for (size_t i = 0; i <= v.size(); i++) {
         wchar_t c = (i < v.size()) ? v[i] : L'.';
+        if (c == L'-' || c == L'+' || c == L' ') break;
         if (c >= L'0' && c <= L'9') {
             cur.push_back(c);
         } else {

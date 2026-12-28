@@ -1,1 +1,1 @@
-{"code":2,"ver":"1.0.1","apk":"https://aka.doubaocdn.com/s/OzILwnfyO2","size":18760300,"md5":"a38f07a6f042b48d109f659fee2fb3a7","note":"1.0.1 加入应用内自动更新：启动自动检查，发现新版直接下载并拉起安装器（首次需允许「安装未知应用」）；签名与 1.0.0 一致，可覆盖安装，项目文件不丢"}
+{"code": "3", "ver": "1.1.0", "apk": "https://aka.doubaocdn.com/s/GVOX9rjU9N", "note": "安卓正式版 1.1.0：与电脑版一致的设置三源切换、密钥过关/失败验证，切源只改更新源不动本地文件。", "size": "18760300", "sha256": "cde7472f1b57f3d0f09118cd84829719079f7fc67a4113a2f3eb4adf4981ac9b"}

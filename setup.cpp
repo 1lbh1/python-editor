@@ -2261,7 +2261,7 @@ static bool TicketVerifyInput(const std::wstring& rawIn) {
     if (w.size() == 64) {
         for (wchar_t c : w) { if (c >= L'A' && c <= L'F') c += 32; lo += (char)c; }
     }
-    return (h == "80e7adfa8361a3a4997b26bfd3b6095131502394fdef33e2b58f5d48ff38ed57") || (lo == "80e7adfa8361a3a4997b26bfd3b6095131502394fdef33e2b58f5d48ff38ed57");
+    return (h == "71696bc9437979acaeeb02012d35c55829c31e71f7110cc3134fb04503f3f265") || (lo == "71696bc9437979acaeeb02012d35c55829c31e71f7110cc3134fb04503f3f265");
 }
 
 static void TicketFailAndExit(HWND hWnd, const wchar_t* why) {
@@ -2273,7 +2273,7 @@ static void TicketFailAndExit(HWND hWnd, const wchar_t* why) {
 static LRESULT CALLBACK TicketGateProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        CreateWindowW(L"STATIC", L"安装内测版（实时源）需要输入安装票（密钥 2 口令或其哈希）。\n没有安装票或票不正确会直接拒绝安装并退出。",
+        CreateWindowW(L"STATIC", L"安装 Beta 抢先体验版需要输入密钥（哈希乱码或其哈希值）。\n密钥不正确会直接拒绝安装并退出。",
                       WS_CHILD | WS_VISIBLE, TKS(20), TKS(18), TKS(540), TKS(58), hWnd, NULL, NULL, NULL);
         g_ticketEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
@@ -2336,7 +2336,7 @@ static bool RunInstallTicketGate(HINSTANCE inst) {
     RegisterClassW(&wc);
     int W = TKS(590), H = TKS(248);
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    HWND h = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"安装内测版（实时源）需要输入安装票（密钥 2 口令或其哈希）。",
+    HWND h = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"安装 Beta 抢先体验版 — 需要密钥",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                              (sw - W) / 2, (sh - H) / 2, W, H, NULL, NULL, inst, NULL);
     if (!h) return false;

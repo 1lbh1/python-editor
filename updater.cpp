@@ -47,9 +47,9 @@ static const wchar_t* kPage = L"https://github.com/1lbh1/python-editor";
 
 // 公开 Beta 专属更新源：独立 TXT 清单 beta_latest.txt（jsDelivr 允许一点缓存延迟）
 static const wchar_t* kBetaJ[] = {
-    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/beta_latest.txt",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_latest.txt",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/beta_latest.txt",
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/beta_latest.txt",
 };
 // 内测专属实时更新源：beta_internal_latest.txt，直拉 raw / gh-proxy 实时内容，不走 jsDelivr 缓存
 static const wchar_t* kBetaIntJ[] = {
@@ -58,7 +58,7 @@ static const wchar_t* kBetaIntJ[] = {
 };
 // 两个 Beta 密钥的 SHA-256（密钥 1 公开 Beta；密钥 2 内测实时源）
 static const char* kKeyHash1 = "48c49c4090deb780a3c276aa2f7b4426f0d3bab27d2ba0f86fc211f5a5dd9b0c";
-static const char* kKeyHash2 = "80e7adfa8361a3a4997b26bfd3b6095131502394fdef33e2b58f5d48ff38ed57";
+static const char* kKeyHash2 = "71696bc9437979acaeeb02012d35c55829c31e71f7110cc3134fb04503f3f265";
 // 打开「更新源设置」窗口所需的命令行参数哈希（--updcfg=<哈希>）
 static const char* kCfgParamHash = "06f4a08e7ee6a19dc209faa266a789a19bdd46a2181bfc0beb0bfbb31fa6f4f3";
 
@@ -548,12 +548,21 @@ static bool WritePrefKeyRaw(const std::string& key, const std::string& val) {
         if (!body.empty() && body.back() != '\n' && body.back() != '\r') body += "\r\n";
         body += pat + val + "\r\n";
     }
-    HANDLE f = CreateFileW(dir.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD wr = 0;
-    BOOL ok = WriteFile(f, body.data(), (DWORD)body.size(), &wr, NULL);
-    CloseHandle(f);
-    return ok == TRUE;
+    bool okAll = false;
+    for (int attempt = 0; attempt < 5 && !okAll; attempt++) {
+        HANDLE f = CreateFileW(dir.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            BOOL ok = WriteFile(f, body.data(), (DWORD)body.size(), &wr, NULL);
+            CloseHandle(f);
+            okAll = (ok == TRUE && wr == body.size());
+        }
+        if (!okAll) Sleep(60);
+    }
+    if (!okAll) return false;
+    // 写后读回核对，确保确实落盘生效
+    return ReadUpdateChan() == val;
 }
 
 static std::string Sha256HexBytes(const std::string& data) {
@@ -601,15 +610,12 @@ static int VerifyBetaKeyInput(const std::wstring& inW) {
     std::string lo = LowerTrim(u8);
     bool isHex64 = (lo.size() == 64);
     if (isHex64) for (char c : lo) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { isHex64 = false; break; }
-    if (isHex64) {
-        if (lo == kKeyHash1) return 1;
-        if (lo == kKeyHash2) return 2;
-    }
+    if (isHex64 && lo == kKeyHash2) return 2;
     std::string h = Sha256HexBytes(u8);
-    if (h == kKeyHash1) return 1;
     if (h == kKeyHash2) return 2;
-    return 0;
+    return 0;   // 只保留 1 个抢先体验密钥；普通 Beta 不需要密钥
 }
+
 
 // 本地有没有「已装 Beta 安装包」的票证标记（由带票 Beta 安装包安装成功后写入）
 static bool HasBetaLicense() {
@@ -1340,8 +1346,8 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_cfgEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
                                     S(24), S(336), S(356), S(34), h, (HMENU)ID_CFG_KEYEDIT, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_cfgEdit, WM_SETFONT, (WPARAM)g_cfgFB, TRUE);
-        SendMessageW(g_cfgEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"在此输入密钥（口令或 64 位哈希）");
-        g_cfgKeyMsg = L"密钥验证结果：尚未验证（只有内测密钥会解锁内测入口）";
+        SendMessageW(g_cfgEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"在此输入抢先体验密钥（哈希乱码）");
+        g_cfgKeyMsg = L"密钥验证结果：尚未验证（普通 Beta 免密钥；抢先体验需密钥）";
         return 0;
     }
     case WM_SIZE: {
@@ -1434,14 +1440,9 @@ static LRESULT CALLBACK CfgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             wchar_t buf[256] = L"";
             if (g_cfgEdit) GetWindowTextW(g_cfgEdit, buf, 255);
             int k = VerifyBetaKeyInput(buf);
-            if (k == 1) {
-                g_cfgKey1Ok = true;
-                g_cfgKeyMsg = L"密钥验证结果：过关（公开 Beta 密钥已通过）";
-                InvalidateRect(h, NULL, FALSE);
-                MessageBoxW(h, L"过关", L"密钥验证", MB_OK | MB_ICONINFORMATION);
-            } else if (k == 2) {
+            if (k == 2) {
                 g_cfgKey2Ok = true;
-                g_cfgKeyMsg = L"密钥验证结果：过关（内测密钥已通过，已解锁上方内测实时源入口）";
+                g_cfgKeyMsg = L"密钥验证结果：过关（抢先体验密钥已通过，已解锁上方抢先体验入口）";
                 InvalidateRect(h, NULL, FALSE);
                 MessageBoxW(h, L"过关", L"密钥验证", MB_OK | MB_ICONINFORMATION);
             } else {

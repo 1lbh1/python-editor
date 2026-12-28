@@ -141,12 +141,18 @@ inline bool LoadRound() {
 
 
 inline bool WriteAllW(const std::wstring& p, const std::string& d) {
-    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD w = 0;
-    bool ok = d.empty() || WriteFile(h, d.data(), (DWORD)d.size(), &w, NULL);
-    CloseHandle(h);
-    return ok;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            bool ok = d.empty() || WriteFile(h, d.data(), (DWORD)d.size(), &w, NULL);
+            CloseHandle(h);
+            if (ok) return true;
+        }
+        Sleep(50);
+    }
+    return false;
 }
 inline std::wstring AccentNameW() {
     std::string n = AccentName();

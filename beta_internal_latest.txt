@@ -1,5 +1,5 @@
 ver=2.0.8-beta0.02
-setup=https://aka.doubaocdn.com/s/7ZZhCGRu9r
-sha256=2a0a7a18c82183013e7926d6c28837079847a2ce915bfd91866d63e128921391
-size=15344640
-note=内测实时版 2.0.8-beta0.02：部分实验类暂未开放实现（空类），功能随时变动，bug 可能比公开 Beta 更多，需密钥 2 解锁实时源。
+setup=https://aka.doubaocdn.com/s/mfwCD1XvCm
+sha256=0d79ffe56d666ef7387b79a0bd591cda3e9887db87d8ac24a6b1a5becc123d5b
+size=15342080
+note=Beta 抢先体验版 2.0.8-beta0.02（实时源，需密钥）：安装包需输入唯一抢先体验乱码密钥才能安装，更新源设置中需密钥验证过关解锁。

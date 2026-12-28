@@ -1507,53 +1507,15 @@ static std::string Sha256HexOfStr(const std::string& data) {
 }
 
 static bool PromptAndOpenUpdChanCfg(HWND owner) {
-    WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
-    wc.lpfnWndProc = ParamDlgProc; wc.hInstance = g_inst; wc.lpszClassName = L"PyUpdParamDlg";
-    wc.hbrBackground = g_brBg; wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    static bool reg = false;
-    if (!reg) { RegisterClassW(&wc); reg = true; }
-    RECT rw; GetWindowRect(owner, &rw);
-    g_paramOk = false; g_paramInput.clear(); g_paramDlg = NULL;
-    EnableWindow(owner, FALSE);
-    HWND d = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PyUpdParamDlg", L"更新源设置 — 输入参数",
-                             WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                             rw.left + 40, rw.top + 100, 484, 170, owner, NULL, g_inst, NULL);
-    g_paramDlg = d;
-    if (d) { ShowWindow(d, SW_SHOW); UpdateWindow(d); if (g_paramEdit) SetFocus(g_paramEdit); }
-    MSG msg;
-    while (g_paramDlg && IsWindow(g_paramDlg) && GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
-            wchar_t b[256] = L"";
-            if (g_paramEdit) GetWindowTextW(g_paramEdit, b, 255);
-            g_paramInput = b; g_paramOk = true; DestroyWindow(g_paramDlg); g_paramDlg = NULL; break;
-        }
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            g_paramOk = false; DestroyWindow(g_paramDlg); g_paramDlg = NULL; break;
-        }
-        TranslateMessage(&msg); DispatchMessageW(&msg);
-    }
-    if (g_paramDlg && IsWindow(g_paramDlg)) DestroyWindow(g_paramDlg);
-    g_paramDlg = NULL;
-    EnableWindow(owner, TRUE); SetForegroundWindow(owner);
-    if (!g_paramOk) return false;
-
-    std::wstring w = g_paramInput;
-    while (!w.empty() && (w.front() == L' ' || w.front() == L'\t' || w.front() == L'"')) w.erase(w.begin());
-    while (!w.empty() && (w.back() == L' ' || w.back() == L'\t' || w.back() == L'"')) w.pop_back();
-    std::string u8; int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
-    u8.resize(n); if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &u8[0], n, NULL, NULL);
-    std::string lo = u8; for (size_t i = 0; i < lo.size(); i++) if (lo[i] >= 'A' && lo[i] <= 'Z') lo[i] += 32;
-    std::string expect = "06f4a08e7ee6a19dc209faa266a789a19bdd46a2181bfc0beb0bfbb31fa6f4f3";
-    if (lo != expect && Sha256HexOfStr(u8) != expect) {
-        MessageBoxW(owner, L"参数不正确，无法打开更新源设置。", L"更新源设置", MB_OK | MB_ICONWARNING);
-        return false;
-    }
+    // 参数内置在程序内：从设置页点击「更新源设置…」直接用内置参数哈希打开，不再要求手动输入。
+    // 命令行 Updater.exe --updcfg=<参数或哈希> 的外部打开方式仍然保留可用。
     std::wstring upd = AppDirPath() + L"\\Updater.exe";
     if (!PathFileExistsW(upd.c_str())) {
         MessageBoxW(owner, L"安装目录里没有 Updater.exe，请先重装一次安装包。", L"更新源设置", MB_OK | MB_ICONWARNING);
         return false;
     }
-    ShellExecuteW(owner, L"open", upd.c_str(), L"--updcfg=06f4a08e7ee6a19dc209faa266a789a19bdd46a2181bfc0beb0bfbb31fa6f4f3",
+    ShellExecuteW(owner, L"open", upd.c_str(),
+                  L"--updcfg=06f4a08e7ee6a19dc209faa266a789a19bdd46a2181bfc0beb0bfbb31fa6f4f3",
                   AppDirPath().c_str(), SW_SHOWNORMAL);
     return true;
 }

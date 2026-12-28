@@ -204,6 +204,42 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
   h1 { font-size: 30px; }
   h2 { font-size: 24px; }
 }
+
+/* v2.0.7 新增区块 */
+.try-banner {
+  margin-top: 18px; display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap;
+  background: linear-gradient(90deg, rgba(163,113,247,.13), rgba(47,129,247,.10));
+  border: 1px solid rgba(163,113,247,.32); border-radius: 14px; padding: 18px 22px;
+}
+.try-banner b { font-size: 16px; }
+.try-banner p { color: var(--muted); font-size: 13.5px; margin-top: 4px; }
+.btn-try {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: linear-gradient(135deg, #8957e5, #2f81f7); color: #fff; font-weight: 600; font-size: 14.5px;
+  padding: 11px 20px; border-radius: 10px; white-space: nowrap; transition: .2s;
+}
+.btn-try:hover { filter: brightness(1.1); transform: translateY(-1px); }
+.chan-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 24px; }
+.chan-card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 24px; display: flex; flex-direction: column; }
+.chan-card.b { border-color: rgba(247,208,76,.35); }
+.chan-card.i { border-color: rgba(248,81,73,.35); }
+.chan-tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; margin-bottom: 12px; }
+.chan-tag.s { background: rgba(63,185,80,.15); color: var(--green); }
+.chan-tag.b { background: rgba(247,208,76,.14); color: var(--yellow); }
+.chan-tag.i { background: rgba(248,81,73,.15); color: var(--red); }
+.chan-ver { font-size: 23px; font-weight: 800; margin-bottom: 8px; }
+.chan-card p, .chan-card li { color: var(--muted); font-size: 13.5px; line-height: 1.7; }
+.chan-card ul { padding-left: 18px; margin: 10px 0 16px; }
+.chan-card .dl-link {
+  margin-top: auto; display: inline-block; text-align: center; font-weight: 600; font-size: 14px;
+  padding: 10px 14px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel-2); transition: .2s;
+}
+.chan-card .dl-link:hover { border-color: var(--blue); background: rgba(47,129,247,.14); }
+.sha-line { font-family: Consolas, monospace; font-size: 11px; color: #a5d6ff; word-break: break-all; margin: 6px 0 14px; }
+.log-item { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px 24px; margin-bottom: 14px; }
+.log-item h3 { font-size: 16px; margin-bottom: 10px; }
+.log-item li { color: var(--muted); font-size: 14px; margin-left: 20px; margin-bottom: 4px; }
+@media (max-width: 960px) { .chan-grid { grid-template-columns: 1fr; } .nav-links { gap: 12px; font-size: 12px; } }
 </style>
 </head>
 <body>
@@ -219,6 +255,9 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
     <nav class="nav-links">
       <a href="#features">功能特性</a>
       <a href="#download">下载安装</a>
+      <a href="try.html" style="color:#79b8ff;font-weight:600;">在线试用</a>
+      <a href="#beta">Beta 源</a>
+      <a href="#android">安卓版</a>
       <a href="#guide">使用指南</a>
       <a href="#issues">已知问题 / Bug</a>
       <a class="gh-btn" href="https://github.com/1lbh1/python-editor" target="_blank" rel="noopener">
@@ -236,20 +275,22 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
         <span class="tag">原生 C++17 · Win32 自绘</span>
         <span class="tag gold">MIT 开源</span>
         <span class="tag">支持 Windows 10 / 11 x64</span>
+        <span class="tag" style="border-color:rgba(63,185,80,.4);color:#3fb950;background:rgba(63,185,80,.1);">正式版 v2.0.7</span>
       </div>
       <h1>轻快纯粹的<br><span class="accent">Python 编辑器</span></h1>
       <p class="hero-desc">
         PyEdit 是一款用 C++17 与原生 Win32 编写的轻量级 Python 编辑器，不靠浏览器套壳。内置代码块积木画布、字节码工坊、三种运行模式、后台崩溃检测与云端自动更新修复体系。
       </p>
       <div class="cta-row">
-        <a id="heroDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/0ZlxAxnygG" target="_blank" rel="noopener">
+        <a id="heroDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/AdWnUPWbhY" target="_blank" rel="noopener">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           下载最新版安装包
         </a>
+        <a class="btn-try" href="try.html">在线试用（网页预览）</a>
         <a class="btn-secondary" href="https://github.com/1lbh1/python-editor" target="_blank" rel="noopener">查看源代码</a>
       </div>
       <div class="dl-meta">
-        <span>当前最新：<b id="heroVer">v2.0.6</b></span>
+        <span>当前最新：<b id="heroVer">v2.0.7</b></span>
         <span>体积：<b id="heroSize">约 14.6 MB</b></span>
         <span>内置更新，自动检查新版本</span>
       </div>
@@ -304,7 +345,7 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
       <div class="card">
         <div class="feat-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/><rect x="14" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/><rect x="3" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/><rect x="14" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/></svg></div>
         <h3>代码块积木视图</h3>
-        <p>独立组件 blocks.dll，把 Python 代码摊成可视化积木块，支持拖拽排序、模板插入、双击编辑并一键转回代码。</p>
+        <p>独立组件 blocks.dll，把 Python 代码摊成可视化积木块，彩色积木块（不再是整行灰长条），按住跟手拖动、左右调缩进、积木形落点预览，附「整理缩进」按钮。</p>
       </div>
       <div class="card">
         <div class="feat-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M16 18 22 12 16 6M8 6 2 12 8 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
@@ -325,6 +366,19 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
   </div>
 </section>
 
+
+<section id="tryit" style="background: var(--bg-soft);">
+  <div class="wrap">
+    <div class="try-banner" style="margin-top:0;">
+      <div>
+        <b>不想先下载安装？先来在线试用页看看界面</b>
+        <p>还原 2.0.7 深色界面：代码只读不可修改、只能运行本地预置展示代码、全程不联网；展示彩色积木画布与分类标签设置页。<strong style="color:#c9d1d9;">适配最新正式版 v2.0.7，低版本不支持此网页。</strong></p>
+      </div>
+      <a class="btn-try" href="try.html">进入在线试用页 →</a>
+    </div>
+  </div>
+</section>
+
 <section id="download" style="background: var(--bg-soft);">
   <div class="wrap">
     <div class="sec-head">
@@ -334,15 +388,15 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
     </div>
     <div class="dl-grid">
       <div class="dl-card">
-        <div class="dl-ver"><span id="dlVerText">v2.0.6</span><span class="badge">正式版</span></div>
-        <div class="kv"><span>安装包大小</span><span id="dlSizeText">15,283,200 字节（约 14.6 MB）</span></div>
+        <div class="dl-ver"><span id="dlVerText">v2.0.7</span><span class="badge">正式版</span></div>
+        <div class="kv"><span>安装包大小</span><span id="dlSizeText">15,327,232 字节（约 14.6 MB）</span></div>
         <div class="kv">
           <span>SHA-256 校验</span>
-          <span><code id="dlShaText">0cf4d6b95f107989f514e3fa7f56acb2304410d351f6875f84e6cdfa2f64dedb</code><button class="copy-btn" id="copyShaBtn" type="button">复制</button></span>
+          <span><code id="dlShaText">4bd04009e8ca5f955196df7084eb85582348610b7ed8c5458f0294af4a7fdda1</code><button class="copy-btn" id="copyShaBtn" type="button">复制</button></span>
         </div>
         <div class="kv"><span>支持系统</span><span>Windows 10 / 11（64 位）</span></div>
         <div style="margin-top:22px;display:flex;gap:12px;flex-wrap:wrap;">
-          <a id="cardDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/0ZlxAxnygG" target="_blank" rel="noopener">立即下载安装包</a>
+          <a id="cardDownload" class="btn-primary" href="https://aka.doubaocdn.com/s/AdWnUPWbhY" target="_blank" rel="noopener">立即下载安装包</a>
           <a class="btn-secondary" href="https://github.com/1lbh1/python-editor/blob/main/%E5%85%AC%E5%91%8A.md" target="_blank" rel="noopener">查看完整更新公告</a>
         </div>
       </div>
@@ -365,6 +419,129 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
   </div>
 </section>
 
+
+<section id="beta" style="background: var(--bg-soft);">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-kicker">THREE CHANNELS</div>
+      <h2>正式源、公开 Beta 源、内测实时源（三源彻底分开）</h2>
+      <p class="sec-sub">以后发版顺序：<strong style="color:#e6edf3;">先发正式版，再发公开 Beta 版</strong>（正式版之后迭代 Beta，再转正版）。切换更新源<strong style="color:#e6edf3;">只改变检查更新的来源</strong>，绝不修改或检查本地原有文件。</p>
+    </div>
+    <div class="chan-grid">
+      <div class="chan-card b">
+        <span class="chan-tag b">公开 Beta · TXT 专属源</span>
+        <div class="chan-ver">2.0.8-beta0.01</div>
+        <ul>
+          <li>更新源文件：<code style="color:#a5d6ff">beta_latest.txt</code>（TXT 键值格式；jsDelivr 源允许一点缓存延迟，另有 gh-proxy / raw 备用源）。</li>
+          <li>安装包<strong>必须输入安装票（密钥 1 口令或哈希）</strong>，没票或错票弹「安装失败」并直接退出，什么都不会装。</li>
+          <li>安装成功写入票证标记后，在更新源设置里才会多出「公开 Beta」选项；密钥验证只提示「过关」或「失败」。</li>
+          <li>比正式版版本号高（2.0.8-beta0.01），所以从 2.0.7 正式版切过去能检测到更新。</li>
+          <li><strong>Beta 测试版 bug 可能较多，甚至影响 .py 文件</strong>，切换时会有风险确认。</li>
+        </ul>
+        <div class="sha-line">SHA256: ef8af128ff4b09df1659030353801308c9cbeb023abc719a06fdeab8df85bbc2</div>
+        <a class="dl-link" href="https://aka.doubaocdn.com/s/nAveSyjICY" target="_blank" rel="noopener">下载公开 Beta 安装包（需票）</a>
+        <p style="margin-top:10px;font-size:12px;">源码独立分支：<a href="https://github.com/1lbh1/python-editor/tree/beta" style="color:#79b8ff;">beta</a>（与 main 源码分开）</p>
+      </div>
+      <div class="chan-card i">
+        <span class="chan-tag i">内测实时源 · 真正内测版</span>
+        <div class="chan-ver">2.0.8-beta0.02</div>
+        <ul>
+          <li>更新源文件：<code style="color:#a5d6ff">beta_internal_latest.txt</code>（直拉 raw / gh-proxy <strong>实时内容</strong>，不走 jsDelivr 缓存）。</li>
+          <li>安装包同样要票：<strong>需密钥 2</strong>（口令或哈希），没票拒绝安装。</li>
+          <li>「内测版（实时源）」选项平时<strong>在设置界面里找不到</strong>，只有密钥 2 验证「过关」后才在当前设置会话显示。</li>
+          <li>内测安装包里<strong>部分实验类暂为空实现</strong>，功能随时变动，bug 可能比公开 Beta 更多。</li>
+        </ul>
+        <div class="sha-line">SHA256: 2a0a7a18c82183013e7926d6c28837079847a2ce915bfd91866d63e128921391</div>
+        <a class="dl-link" href="https://aka.doubaocdn.com/s/7ZZhCGRu9r" target="_blank" rel="noopener">下载内测版安装包（需密钥 2 票）</a>
+        <p style="margin-top:10px;font-size:12px;">源码独立分支：<a href="https://github.com/1lbh1/python-editor/tree/beta-internal" style="color:#79b8ff;">beta-internal</a></p>
+      </div>
+      <div class="chan-card">
+        <span class="chan-tag s">正式源 · 稳定默认</span>
+        <div class="chan-ver">2.0.7</div>
+        <ul>
+          <li>正式更新源：<code style="color:#a5d6ff">update.json</code> / <code style="color:#a5d6ff">update2.json</code> / <code style="color:#a5d6ff">update3.json</code> / <code style="color:#a5d6ff">latest.txt</code>（五个地址轮询）。</li>
+          <li>切回正式源只需在更新源设置里选「正式版（稳定源）」，不需密钥。</li>
+          <li><strong>怎么打开更新源设置：</strong>设置 →「更新」标签 →「更新源设置…」（输入参数口令或哈希），或用命令行 <code style="color:#a5d6ff">Updater.exe --updcfg=&lt;参数哈希&gt;</code> 直接拉起。</li>
+          <li>参数哈希与安装票（密钥）请向作者索取，官网上不公开口令明文。</li>
+        </ul>
+        <a class="dl-link" href="https://github.com/1lbh1/python-editor/blob/main/beta_latest.txt" target="_blank" rel="noopener" style="margin-top:auto;">查看线上 Beta TXT 源</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="changelog">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-kicker">CHANGELOG</div>
+      <h2>更新公告</h2>
+      <p class="sec-sub">完整公告同步维护在仓库 <a href="https://github.com/1lbh1/python-editor/blob/main/%E5%85%AC%E5%91%8A.md" style="color:#79b8ff;">公告.md</a>。</p>
+    </div>
+    <div class="log-item">
+      <h3>2.0.7 正式版</h3>
+      <ul>
+        <li>修复了部分已知 bug：设置页「离线模式」「更新后保持状态」按钮串号成字号加减；积木画布第一行积木被裁掉不显示。</li>
+        <li>设置改为分类标签排版（外观 / Python 环境 / 行为 / 更新），支持滚轮和滚动条滑到最底下，不用全屏；版本信息在底部固定显示（连点两次版本号在「行为」页解锁字节码工坊）。</li>
+        <li>积木画布改为彩色积木块：按住跟手拖动、左右拖调缩进、积木形落点预览，新增「整理缩进」按钮。</li>
+        <li>新增带参数哈希保护的「更新源设置」，支持正式版 / 公开 Beta TXT 源 / 内测实时源切换（只改源不动本地文件）。</li>
+      </ul>
+    </div>
+    <div class="log-item">
+      <h3>2.0.8-beta0.01 公开 Beta · 2.0.8-beta0.02 内测版</h3>
+      <ul>
+        <li>2.0.8-beta0.01：公开 Beta 专属版本（含 2.0.7 全部改进），对应独立 TXT 源 beta_latest.txt，独立源码分支 beta，安装需密钥 1 票。</li>
+        <li>2.0.8-beta0.02：内测版，对应实时源 beta_internal_latest.txt，独立源码分支 beta-internal，安装需密钥 2 票，部分实验类为空实现。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="android" style="background: var(--bg-soft);">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-kicker">ANDROID</div>
+      <h2>安卓手机版（首代三渠道同步）</h2>
+      <p class="sec-sub">与电脑版逻辑基本一致：设置中同样有三类更新源（正式源 / 公开 Beta / 内测实时源），密钥验证只提示「过关」或「失败」，切源只改源不动本地代码文件，安卓源码也按渠道分开。</p>
+    </div>
+    <div class="chan-grid">
+      <div class="chan-card">
+        <span class="chan-tag s">安卓正式版</span>
+        <div class="chan-ver">1.1.0</div>
+        <ul>
+          <li>versionCode 3 · 大小约 17.9 MB</li>
+          <li>更新源：<code style="color:#a5d6ff">update-android.json</code></li>
+          <li>源码分支：<a href="https://github.com/1lbh1/python-editor/tree/android" style="color:#79b8ff;">android</a></li>
+        </ul>
+        <div class="sha-line">SHA256: cde7472f1b57f3d0f09118cd84829719079f7fc67a4113a2f3eb4adf4981ac9b</div>
+        <a class="dl-link" href="https://aka.doubaocdn.com/s/GVOX9rjU9N" target="_blank" rel="noopener">下载正式版 APK</a>
+      </div>
+      <div class="chan-card b">
+        <span class="chan-tag b">安卓公开 Beta</span>
+        <div class="chan-ver">1.2.0-beta0.01</div>
+        <ul>
+          <li>versionCode 4 · 大小约 17.9 MB</li>
+          <li>更新源：<code style="color:#a5d6ff">update-android-beta.json</code></li>
+          <li>源码分支：<a href="https://github.com/1lbh1/python-editor/tree/android-beta" style="color:#79b8ff;">android-beta</a></li>
+        </ul>
+        <div class="sha-line">SHA256: edc21fd6c55e69f9630c50866a8d28636c32c16a18ba9467df9c90b823dbc091</div>
+        <a class="dl-link" href="https://aka.doubaocdn.com/s/LimOllVSrI" target="_blank" rel="noopener">下载安卓 Beta APK</a>
+      </div>
+      <div class="chan-card i">
+        <span class="chan-tag i">安卓内测版</span>
+        <div class="chan-ver">1.2.0-beta0.02</div>
+        <ul>
+          <li>versionCode 5 · 大小约 17.9 MB</li>
+          <li>更新源：<code style="color:#a5d6ff">update-android-beta-internal.json</code></li>
+          <li>源码分支：<a href="https://github.com/1lbh1/python-editor/tree/android-internal" style="color:#79b8ff;">android-internal</a></li>
+        </ul>
+        <div class="sha-line">SHA256: d74faf195b37f7591a88cf0a3c7c4f0b0f08e4baa41df0397ec93723ebc3d823</div>
+        <a class="dl-link" href="https://aka.doubaocdn.com/s/p5BvoqUJL0" target="_blank" rel="noopener">下载安卓内测 APK</a>
+      </div>
+    </div>
+    <p class="sec-sub" style="margin-top:16px;font-size:13px;">提示：安卓安装包需在手机浏览器（推荐 Chrome）打开下载，并按系统提示允许「安装未知来源应用」。首代版本尚未完成真机全覆盖测试，发现问题请在 Issues 反馈并注明安卓版本。</p>
+  </div>
+</section>
+
 <section id="guide">
   <div class="wrap">
     <div class="sec-head">
@@ -376,17 +553,17 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
       <div class="guide-card">
         <h3>解锁「字节码工坊」</h3>
         <ul>
-          <li>打开独立的「设置」窗口，在顶部 <code>版本 x.x.x</code> 那行文字上快速点击 <strong>2 次</strong>。</li>
-          <li>解锁后设置页底部、主程序「运行」菜单和工具栏都会出现「字节码工坊」。</li>
+          <li>打开独立的「设置」窗口，在底部固定的版本号栏上快速点击 <strong>2 次</strong>。</li>
+          <li>解锁后「设置 → 行为」标签页里、主程序「运行」菜单和工具栏都会出现「字节码工坊」。</li>
           <li><strong>标记源码</strong>：原生 Python 直接能读能跑；<strong>字节码二进制</strong>：后缀仍是 .py，编辑器内可还原显示。</li>
         </ul>
       </div>
       <div class="guide-card">
-        <h3>选择运行方式</h3>
+        <h3>设置分类与积木画布</h3>
         <ul>
-          <li><strong>运行菜单 → 直连 Python 运行</strong>：不经临时脚本，直接把代码通过管道交给 python.exe 执行。</li>
-          <li><strong>设置 → 默认打开方式</strong>：可选编辑器打开、进编辑器运行、或 Python 直跑（不经启动器）。</li>
-          <li>代码块页右上角的积木按钮可随时切换代码视图和积木画布。</li>
+          <li>设置窗口分为「外观 / Python 环境 / 行为 / 更新」四个标签，字号和外观在「外观」里调，滚轮即可滑到底部。</li>
+          <li>代码块页变成彩色积木块：按住直接拖到新位置，左右拖动调缩进，点「整理缩进」自动规整层级。</li>
+          <li><strong>运行菜单 → 直连 Python 运行</strong>：直接把代码交给 python.exe 执行，也可切换默认打开方式。</li>
         </ul>
       </div>
       <div class="guide-card">
@@ -453,6 +630,7 @@ footer { border-top: 1px solid var(--border); padding: 30px 0; color: var(--mute
   <div class="wrap footer-inner">
     <div>© 2026 PyEdit Contributors · 基于 <a href="https://github.com/1lbh1/python-editor/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;">MIT License</a> 开源</div>
     <div class="footer-links">
+      <a href="try.html">在线试用</a>
       <a href="https://github.com/1lbh1/python-editor" target="_blank" rel="noopener">GitHub 仓库</a>
       <a href="https://github.com/1lbh1/python-editor/issues" target="_blank" rel="noopener">Issues 反馈</a>
       <a href="#top">回到顶部 ↑</a>

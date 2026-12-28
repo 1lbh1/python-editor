@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>在线试用 — Python 编辑器 PyEdit v2.0.7</title>
+<meta name="description" content="Python 编辑器 PyEdit 在线试用页：还原 v2.0.7 深色界面，代码只读不可修改，只能运行本地预置展示代码，全程不联网。适配最新版，低版本不支持。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f81f7'/%3E%3Cpath d='M10 10h12M10 16h9M10 22h12' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #0d1117;
+  --win: #1b1f27;
+  --panel: #232833;
+  --panel2: #2b3140;
+  --border: #363d4b;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #2f81f7;
+  --green: #3fb950;
+  --yellow: #f7d04c;
+  --code-bg: #151922;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: "Microsoft YaHei UI", "PingFang SC", -apple-system, "Segoe UI", sans-serif;
+  background: radial-gradient(circle at 20% 0%, rgba(47,129,247,.13), transparent 55%), var(--bg);
+  color: var(--text); min-height: 100vh; padding: 22px 16px 40px;
+}
+.page { max-width: 1180px; margin: 0 auto; }
+.top-info {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin-bottom: 14px; font-size: 13px; color: #c9d1d9;
+}
+.top-info a { color: #79b8ff; text-decoration: none; }
+.top-info a:hover { text-decoration: underline; }
+.notice {
+  background: linear-gradient(90deg, rgba(63,185,80,.12), rgba(47,129,247,.12));
+  border: 1px solid rgba(63,185,80,.3); border-radius: 10px;
+  padding: 11px 15px; font-size: 13px; color: #d7f2dc; margin-bottom: 16px; line-height: 1.6;
+}
+.notice b { color: #fff; }
+
+/* 主窗口外观：贴近原生 Win32 PyEdit */
+.win {
+  background: var(--win); border: 1px solid #434c5e; border-radius: 10px;
+  box-shadow: 0 24px 70px rgba(0,0,0,.55); overflow: hidden;
+}
+.titlebar {
+  display: flex; align-items: center; gap: 8px; padding: 9px 12px;
+  background: #222732; border-bottom: 1px solid var(--border); font-size: 13px;
+}
+.logo {
+  width: 22px; height: 22px; border-radius: 5px; background: var(--accent);
+  display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; color: #fff;
+}
+.t-title { font-weight: 600; color: #e6edf3; }
+.t-sub { color: var(--muted); font-size: 12px; }
+.t-right { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.pill {
+  border: 1px solid var(--border); background: var(--panel); color: #d0d7de;
+  border-radius: 6px; padding: 4px 11px; font-size: 12px; cursor: pointer;
+}
+.pill:hover, .pill.active { border-color: var(--accent); background: rgba(47,129,247,.18); color: #fff; }
+.win-btn { color: var(--muted); padding: 2px 7px; font-size: 13px; user-select: none; }
+
+.menubar {
+  display: flex; gap: 4px; align-items: center; padding: 4px 10px;
+  background: var(--win); border-bottom: 1px solid var(--border); font-size: 12.5px; position: relative; flex-wrap: wrap;
+}
+.mi { padding: 4px 10px; border-radius: 5px; color: #c9d1d9; cursor: pointer; position: relative; }
+.mi:hover, .mi.open { background: var(--panel2); color: #fff; }
+.menu-pop {
+  display: none; position: absolute; top: 34px; min-width: 220px; background: #252b38;
+  border: 1px solid #465066; border-radius: 8px; box-shadow: 0 12px 32px rgba(0,0,0,.5); padding: 6px; z-index: 30;
+}
+.menu-pop.show { display: block; }
+.menu-pop div { padding: 7px 12px; font-size: 12.5px; color: #d0d7de; border-radius: 5px; display: flex; justify-content: space-between; }
+.menu-pop div:hover { background: rgba(47,129,247,.22); color: #fff; }
+.menu-pop span { color: var(--muted); font-size: 11px; }
+
+.toolbar {
+  display: flex; align-items: center; gap: 7px; padding: 7px 12px;
+  background: #1e232d; border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.tb-btn {
+  border: 1px solid transparent; background: transparent; color: #d0d7de; font-size: 12.5px;
+  padding: 5px 10px; border-radius: 6px; cursor: pointer; font-family: inherit;
+}
+.tb-btn:hover { background: var(--panel2); color: #fff; border-color: var(--border); }
+.tb-btn.run { background: rgba(63,185,80,.15); color: #56d364; border-color: rgba(63,185,80,.35); font-weight: 600; }
+.tb-btn.run:hover { background: rgba(63,185,80,.26); }
+.tb-sep { width: 1px; height: 20px; background: var(--border); margin: 0 3px; }
+.tb-hint { margin-left: auto; font-size: 11.5px; color: var(--muted); }
+
+.tabs {
+  display: flex; align-items: center; background: #161a22; border-bottom: 1px solid var(--border);
+  padding: 0 10px; overflow-x: auto;
+}
+.tab {
+  padding: 9px 16px; font-size: 12.5px; color: var(--muted); cursor: pointer;
+  border-top: 2px solid transparent; white-space: nowrap; display: flex; align-items: center; gap: 7px;
+}
+.tab:hover { color: #d0d7de; }
+.tab.active { background: var(--win); color: #fff; border-top-color: var(--accent); }
+.tab-dot { width: 7px; height: 7px; border-radius: 50%; background: #58a6ff; }
+.tab-nav { margin-left: auto; display: flex; gap: 6px; padding-left: 10px; }
+
+.view { display: none; min-height: 520px; }
+.view.active { display: block; }
+
+/* 代码视图 */
+.ex-bar {
+  display: flex; align-items: center; gap: 8px; padding: 9px 14px;
+  background: rgba(47,129,247,.06); border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap;
+}
+.ex-btn {
+  background: var(--panel); color: #c9d1d9; border: 1px solid var(--border);
+  padding: 4px 11px; border-radius: 6px; font-size: 12px; cursor: pointer;
+}
+.ex-btn.active { border-color: var(--accent); background: rgba(47,129,247,.2); color: #fff; }
+.lock-tip { margin-left: auto; color: var(--yellow); font-size: 11.5px; }
+.editor-wrap { display: flex; background: var(--code-bg); min-height: 315px; max-height: 430px; overflow: auto; }
+.gutter {
+  padding: 14px 10px 14px 0; text-align: right; color: #4d5565; font: 14px/1.75 Consolas, "Cascadia Mono", monospace;
+  user-select: none; border-right: 1px solid #232936; min-width: 48px; background: #181d27;
+}
+.code-pre {
+  padding: 14px 18px; font: 14px/1.75 Consolas, "Cascadia Mono", "Microsoft YaHei UI", monospace;
+  color: #e6edf3; white-space: pre; outline: none; flex: 1; min-width: 420px; user-select: text;
+}
+.kw { color: #ff7b72; } .fn { color: #d2a8ff; } .st { color: #a5d6ff; } .cm { color: #8b949e; } .nm { color: #79c0ff; }
+.console { background: #10141c; border-top: 1px solid var(--border); padding: 10px 16px; min-height: 125px; font: 13px/1.65 Consolas, "Microsoft YaHei UI", monospace; }
+.con-head { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font: 12px "Microsoft YaHei UI", sans-serif; margin-bottom: 6px; }
+.con-out { color: #56d364; white-space: pre-wrap; word-break: break-word; }
+.con-dim { color: #6e7681; font-size: 11.5px; margin-top: 6px; }
+
+/* 积木视图 */
+.blk-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; font-size: 13px; color: var(--muted); flex-wrap: wrap; gap: 8px; }
+.blk-btn { background: var(--panel); color: #e6edf3; border: 1px solid var(--border); padding: 6px 14px; border-radius: 7px; font-size: 12.5px; cursor: pointer; }
+.blk-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.blk-body { display: flex; padding: 6px 16px 24px; gap: 20px; min-height: 430px; }
+.blk-side { width: 138px; flex-shrink: 0; }
+.blk-side h4 { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.tpl { border-radius: 6px; padding: 7px 10px; font-size: 12px; color: #fff; margin-bottom: 7px; font-weight: 600; box-shadow: inset 0 -2px 0 rgba(0,0,0,.2); }
+.blk-canvas { flex: 1; border: 1px dashed #343c4c; border-radius: 10px; padding: 16px; position: relative; background: rgba(0,0,0,.1); }
+.blk-card {
+  display: inline-flex; align-items: center; border-radius: 7px; color: #fff; height: 34px; padding: 0 12px 0 7px;
+  margin: 0 10px 10px 0; font: 13px Consolas, "Microsoft YaHei UI", monospace; position: relative; cursor: grab;
+  box-shadow: inset 0 -3px 0 rgba(0,0,0,.22), 0 3px 8px rgba(0,0,0,.25); user-select: none; vertical-align: top;
+}
+.blk-card::before { content: ""; position: absolute; top: -4px; left: 66px; width: 18px; height: 5px; border-radius: 3px; background: inherit; filter: brightness(1.12); }
+.blk-card .cap { background: rgba(0,0,0,.28); border-radius: 5px; padding: 2px 8px; margin-right: 10px; font-size: 12px; font-family: "Microsoft YaHei UI", sans-serif; font-weight: 600; }
+.blk-card.dragging { opacity: .45; }
+
+/* 设置视图 */
+.set-wrap { display: flex; justify-content: center; padding: 20px; background: #141820; }
+.set-win { width: 580px; max-width: 100%; background: #20252f; border: 1px solid #3c4454; border-radius: 10px; overflow: hidden; box-shadow: 0 16px 40px rgba(0,0,0,.4); }
+.set-title { padding: 11px 16px; font-weight: 600; font-size: 14px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+.set-title span:last-child { font-weight: 400; font-size: 12px; color: var(--muted); }
+.set-tabs { display: flex; background: #1b1f28; border-bottom: 1px solid var(--border); }
+.stab { padding: 11px 20px; font-size: 13px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; }
+.stab.active { color: #fff; border-bottom-color: var(--accent); background: #20252f; }
+.set-body { height: 300px; overflow-y: scroll; padding: 16px 20px; scrollbar-color: #475063 #1b1f28; }
+.set-sec-t { font-size: 12px; color: #79b8ff; margin: 14px 0 10px; font-weight: 600; }
+.set-sec-t:first-child { margin-top: 0; }
+.sbtn { width: 100%; text-align: left; padding: 10px 14px; border-radius: 7px; background: var(--panel); border: 1px solid var(--border); color: #e6edf3; font-size: 13px; margin-bottom: 9px; cursor: pointer; font-family: inherit; }
+.sbtn:hover { border-color: #58a6ff; }
+.sbtn.half { width: calc(50% - 5px); display: inline-block; margin-right: 6px; }
+.sbtn.primary { background: rgba(47,129,247,.2); border-color: rgba(47,129,247,.5); color: #8bc0ff; }
+.set-foot { padding: 11px 16px; font-size: 12.5px; color: #c9d1d9; background: #1b1f28; border-top: 1px solid var(--border); cursor: pointer; user-select: none; }
+.sld-row { display: flex; align-items: center; gap: 12px; margin: 10px 0; font-size: 13px; }
+.sld-row input[type=range] { flex: 1; accent-color: var(--accent); }
+.sld-val { background: var(--panel); border: 1px solid var(--border); border-radius: 5px; padding: 4px 9px; font-size: 12px; min-width: 52px; text-align: center; }
+
+/* 组件与更新源信息视图 */
+.info-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; padding: 18px; }
+.info-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+.info-card h4 { font-size: 14.5px; margin-bottom: 8px; color: #79b8ff; }
+.info-card p, .info-card li { font-size: 12.5px; color: #b6c0ce; line-height: 1.7; }
+.info-card ul { padding-left: 18px; }
+
+.statusbar {
+  display: flex; gap: 18px; align-items: center; padding: 7px 14px; background: #1e2430;
+  border-top: 1px solid var(--border); font-size: 11.5px; color: var(--muted); flex-wrap: wrap;
+}
+.statusbar b { color: #c9d1d9; font-weight: 500; }
+.toast {
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(20px);
+  background: #2b3444; border: 1px solid #58a6ff; color: #fff; padding: 10px 18px; border-radius: 9px;
+  font-size: 13px; opacity: 0; pointer-events: none; transition: .2s; z-index: 99; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+.bottom-bar { margin-top: 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; font-size: 13px; color: var(--muted); }
+.dl-btn { background: var(--accent); color: #fff; padding: 10px 18px; border-radius: 9px; font-weight: 600; text-decoration: none; display: inline-block; }
+.dl-btn:hover { background: #4b95ff; }
+@media (max-width: 760px) {
+  .info-grid { grid-template-columns: 1fr; }
+  .blk-body { flex-direction: column; }
+  .blk-side { width: 100%; }
+  .t-sub { display: none; }
+  .code-pre { min-width: 340px; font-size: 12.5px; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="top-info">
+    <div><a href="index.html">← 返回官网首页</a>　·　Python 编辑器 PyEdit 在线试用</div>
+    <div>版本适配：<strong style="color:#3fb950;">v2.0.7 最新正式版</strong>（低版本不支持此网页）</div>
+  </div>
+
+  <div class="notice">
+    <b>在线试用说明：</b>本页直接用网页绘制软件深色界面外观，<b>全程不联网、不执行真实 Python 代码</b>。
+    代码内容已锁定为<b>只读、无法修改</b>；点「▶ 运行」只能运行并显示本地预置好的展示代码输出。
+    其它按钮和面板用于查看功能长什么样，完整可编辑体验请<a href="https://aka.doubaocdn.com/s/AdWnUPWbhY" style="color:#79b8ff;">下载正式版 2.0.7 安装包</a>。
+  </div>
+
+  <div class="win">
+    <div class="titlebar">
+      <span class="logo">Py</span>
+      <span class="t-title">Python 编辑器</span>
+      <span class="t-sub">　2.0.7　·　单 EXE，零依赖运行时</span>
+      <div class="t-right">
+        <button class="pill" onclick="switchView('settings')">设置</button>
+        <button class="pill" onclick="switchView('blocks')">代码块</button>
+        <span class="win-btn">—</span><span class="win-btn">□</span><span class="win-btn">✕</span>
+      </div>
+    </div>
+
+    <div class="menubar" id="menubar">
+      <div class="mi" data-menu="mFile">文件</div>
+      <div class="mi" data-menu="mEdit">编辑</div>
+      <div class="mi" data-menu="mRun">运行</div>
+      <div class="mi" data-menu="mTool">工具</div>
+      <div class="menu-pop" id="mFile" style="left:8px;">
+        <div onclick="menuTip()">新建文件 <span>Ctrl+N</span></div>
+        <div onclick="menuTip()">打开 .py 文件… <span>Ctrl+O</span></div>
+        <div onclick="menuTip()">保存 <span>Ctrl+S</span></div>
+        <div onclick="menuTip()">另存为… <span>Ctrl+Shift+S</span></div>
+      </div>
+      <div class="menu-pop" id="mEdit" style="left:52px;">
+        <div onclick="menuTip()">撤销 <span>Ctrl+Z</span></div>
+        <div onclick="menuTip()">查找 / 替换 <span>Ctrl+F</span></div>
+        <div onclick="menuTip()">自动补全 <span>开启</span></div>
+      </div>
+      <div class="menu-pop" id="mRun" style="left:104px;">
+        <div onclick="runDemo()">运行当前文件 <span>F5</span></div>
+        <div onclick="menuTip()">直连 Python 运行 <span>不经启动器</span></div>
+        <div onclick="menuTip()" id="menuPybc" style="display:none;">字节码工坊 <span>已解锁</span></div>
+      </div>
+      <div class="menu-pop" id="mTool" style="left:152px;">
+        <div onclick="switchView('blocks')">代码块积木画布 <span>blocks.dll</span></div>
+        <div onclick="switchView('settings')">打开设置 <span>Ctrl+,</span></div>
+        <div onclick="menuTip()">库管理 <span>PyLibMgr</span></div>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <button class="tb-btn" onclick="tip('在线试用不能新建或保存本地文件，界面按钮仅作展示')">＋ 新建</button>
+      <button class="tb-btn" onclick="tip('在线试用不读取你电脑上的文件，只能看预置示例')">打开</button>
+      <button class="tb-btn" onclick="tip('代码已锁定为只读，在线试用无法保存修改')">保存</button>
+      <span class="tb-sep"></span>
+      <button class="tb-btn run" onclick="runDemo()">▶ 运行展示代码 (F5)</button>
+      <button class="tb-btn" onclick="tip('当前展示代码运行瞬时完成，无需停止')">■ 停止</button>
+      <button class="tb-btn" onclick="clearConsole()">清空输出</button>
+      <span class="tb-sep"></span>
+      <button class="tb-btn" onclick="switchView('blocks')">彩色积木预览</button>
+      <span class="tb-hint" id="tbHint">在线试用 · 代码只读</span>
+    </div>
+
+    <div class="tabs">
+      <div class="tab active" id="tab-code" onclick="switchView('code')"><span class="tab-dot"></span><span id="fileLabel">hello.py</span></div>
+      <div class="tab" id="tab-blocks" onclick="switchView('blocks')">代码块（积木画布）</div>
+      <div class="tab" id="tab-settings" onclick="switchView('settings')">设置预览</div>
+      <div class="tab" id="tab-info" onclick="switchView('info')">更新源与组件</div>
+      <div class="tab-nav">
+        <button class="pill" onclick="tip('代码编辑视图右上角也可切换代码块和设置')">只读演示模式</button>
+      </div>
+    </div>
+
+    <!-- 代码视图 -->
+    <div class="view active" id="view-code">
+      <div class="ex-bar">
+        <span style="color:#c9d1d9;">切换预置展示代码：</span>
+        <button class="ex-btn active" onclick="loadSample(0, this)">hello.py</button>
+        <button class="ex-btn" onclick="loadSample(1, this)">math_demo.py</button>
+        <button class="ex-btn" onclick="loadSample(2, this)">sort_demo.py</button>
+        <span class="lock-tip">🔒 代码只读 · 无法修改 · 只能运行预置展示代码</span>
+      </div>
+      <div class="editor-wrap">
+        <div class="gutter" id="gutter">1<br>2<br>3<br>4<br>5<br>6</div>
+        <pre class="code-pre" id="codePre" tabindex="-1" oncontextmenu="return false;"></pre>
+      </div>
+      <div class="console">
+        <div class="con-head">
+          <span>输出控制台（显示的是本地预置结果，未在服务器执行代码）</span>
+          <button class="ex-btn" onclick="clearConsole()">清空</button>
+        </div>
+        <div class="con-out" id="conOut">点击工具栏绿色「▶ 运行展示代码 (F5)」按钮查看本地预置运行输出。</div>
+        <div class="con-dim" id="conMeta">就绪 · 在线试用不调用 Python、不访问网络</div>
+      </div>
+    </div>
+
+    <!-- 积木视图 -->
+    <div class="view" id="view-blocks">
+      <div class="blk-head">
+        <span>代码块积木画布（2.0.7 新版：彩色积木块，不再是整行灰长条）· 下方积木可试着手动拖动换位置</span>
+        <div style="display:flex;gap:8px;">
+          <button class="blk-btn" onclick="tidyBlocksDemo()">整理缩进</button>
+          <button class="blk-btn primary" onclick="toCodeFromBlocks()">一键转成代码 →</button>
+        </div>
+      </div>
+      <div class="blk-body">
+        <div class="blk-side">
+          <h4>构件面板（本地安装版可点击插入）</h4>
+          <div class="tpl" style="background:#4084d6;">打印 print</div>
+          <div class="tpl" style="background:#ce8a34;">赋值 =</div>
+          <div class="tpl" style="background:#b060be;">条件 if</div>
+          <div class="tpl" style="background:#58a85c;">循环 for</div>
+          <div class="tpl" style="background:#cc5454;">函数 def</div>
+          <div class="tpl" style="background:#60949e;">导入 import</div>
+        </div>
+        <div class="blk-canvas" id="blkCanvas">
+          <div style="font-size:11.5px;color:#8b949e;margin-bottom:12px;">提示：本地正式版中按住积木可跟手拖动、左右拖调缩进并显示落点预览；在线试用仅演示拖动积木卡换摆放位置，不会生成或修改代码。</div>
+          <div id="blkList" style="line-height:0;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 设置视图 -->
+    <div class="view" id="view-settings">
+      <div class="set-wrap">
+        <div class="set-win">
+          <div class="set-title"><span>设置 — Python 编辑器 2.0.7</span><span id="setChanLabel">当前更新源：正式版</span></div>
+          <div class="set-tabs">
+            <div class="stab active" onclick="switchSetTab(0, this)">外观</div>
+            <div class="stab" onclick="switchSetTab(1, this)">Python 环境</div>
+            <div class="stab" onclick="switchSetTab(2, this)">行为</div>
+            <div class="stab" onclick="switchSetTab(3, this)">更新</div>
+          </div>
+          <div class="set-body" id="setBody"></div>
+          <div class="set-foot" id="verFoot" title="本地版连点两次版本号可解锁字节码工坊">Python 编辑器　版本 2.0.7　·　Python 运行环境已就绪</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 更新源与组件 -->
+    <div class="view" id="view-info">
+      <div class="info-grid">
+        <div class="info-card">
+          <h4>三个更新源分开检查</h4>
+          <ul>
+            <li><b style="color:#3fb950;">正式源</b>：update.json / update2.json / update3.json / latest.txt，默认通道。</li>
+            <li><b style="color:#f7d04c;">公开 Beta 专属源</b>：beta_latest.txt（TXT 格式，允许 CDN 少量缓存延迟）。</li>
+            <li><b style="color:#f85149;">内测实时源</b>：beta_internal_latest.txt（直拉实时内容，不走 jsDelivr 缓存）。</li>
+          </ul>
+        </div>
+        <div class="info-card">
+          <h4>密钥与安装票（只在本地客户端验证）</h4>
+          <p>密钥共两个：密钥 1 对应公开 Beta 安装票；密钥 2 对应内测安装票并解锁内测实时源。验证结果只提示「过关」或「失败」。切源时先弹风险确认，确认后提示「切换成功」并关闭设置页。</p>
+        </div>
+        <div class="info-card">
+          <h4>更新源设置入口</h4>
+          <p>设置 →「更新」标签 →「更新源设置…」，需输入参数口令或哈希；也可用命令行 <code>Updater.exe --updcfg=&lt;参数哈希&gt;</code> 打开。参数哈希请向作者获取。</p>
+          <p style="margin-top:6px;">切源只改检查更新的来源，<b>不会修改或检查本地原有 .py 文件</b>。</p>
+        </div>
+        <div class="info-card">
+          <h4>崩溃检测器与应急修复</h4>
+          <p>PyEditGuard 常驻后台看日志和窗口行为：主程序直接退出、跑到后台或闪退且无日志，自动拉起修复器。修复器先杀干净残留进程，确认后与云端同版本文件对比、强制替换，修完点确定拉起主程序并退出。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="statusbar">
+      <span>模式：<b>启动器运行</b></span>
+      <span>编码：<b>UTF-8</b></span>
+      <span>状态：<b>在线试用（只读 · 不联网）</b></span>
+      <span style="margin-left:auto;">源码分支：main（正式）/ beta / beta-internal 分开</span>
+    </div>
+  </div>
+
+  <div class="bottom-bar">
+    <span>在线试用页仅用于预览界面与功能外观 · 适配 PyEdit v2.0.7，低版本不支持此网页 · 每次正式/Beta 界面大改同步更新</span>
+    <a class="dl-btn" href="https://aka.doubaocdn.com/s/AdWnUPWbhY" target="_blank" rel="noopener">下载正式版 2.0.7 安装包</a>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  // 预置展示代码（只读）：html 用于高亮显示，out 为固定预置输出，绝不执行代码
+  var samples = [
+    {
+      file: "hello.py",
+      code: [
+        '<span class="cm"># PyEdit 在线试用展示代码（只读）</span>',
+        '<span class="kw">def</span> <span class="fn">greet</span>(name):',
+        '    <span class="kw">print</span>(<span class="st">f"你好，{name}！"</span>)',
+        '',
+        'names = [<span class="st">"PyEdit"</span>, <span class="st">"Python"</span>, <span class="st">"同学们"</span>]',
+        '<span class="kw">for</span> n <span class="kw">in</span> names:',
+        '    greet(n)'
+      ].join("\n"),
+      plainCount: 7,
+      out: "你好，PyEdit！\n你好，Python！\n你好，同学们！"
+    },
+    {
+      file: "math_demo.py",
+      code: [
+        '<span class="cm"># 循环与累加演示</span>',
+        'total = <span class="nm">0</span>',
+        '<span class="kw">for</span> i <span class="kw">in</span> <span class="fn">range</span>(<span class="nm">1</span>, <span class="nm">6</span>):',
+        '    total += i',
+        '    <span class="kw">print</span>(<span class="st">f"加到 {i} 时，总和 = {total}"</span>)',
+        '<span class="kw">print</span>(<span class="st">f"平方结果：{total * total}"</span>)'
+      ].join("\n"),
+      plainCount: 6,
+      out: "加到 1 时，总和 = 1\n加到 2 时，总和 = 3\n加到 3 时，总和 = 6\n加到 4 时，总和 = 10\n加到 5 时，总和 = 15\n平方结果：225"
+    },
+    {
+      file: "sort_demo.py",
+      code: [
+        '<span class="cm"># 简单列表排序与最大值</span>',
+        'nums = [<span class="nm">42</span>, <span class="nm">7</span>, <span class="nm">19</span>, <span class="nm">3</span>, <span class="nm">88</span>]',
+        'nums.<span class="fn">sort</span>()',
+        '<span class="kw">print</span>(<span class="st">"排好序：" , nums)</span>',
+        '<span class="kw">print</span>(<span class="st">"最大值：" , <span class="fn">max</span>(nums))</span>'
+      ].join("\n"),
+      plainCount: 5,
+      out: "排好序： [3, 7, 19, 42, 88]\n最大值： 88"
+    }
+  ];
+  var curSample = 0;
+
+  window.loadSample = function (idx, btn) {
+    curSample = idx;
+    document.getElementById('codePre').innerHTML = samples[idx].code;
+    document.getElementById('fileLabel').textContent = samples[idx].file;
+    var g = [];
+    for (var i = 1; i <= samples[idx].plainCount; i++) g.push(i);
+    document.getElementById('gutter').innerHTML = g.join('<br>');
+    document.querySelectorAll('.ex-btn[onclick^="loadSample"]').forEach(function (b) { b.classList.remove('active'); });
+    if (btn) btn.classList.add('active');
+    clearConsole();
+  };
+
+  window.runDemo = function () {
+    document.getElementById('conOut').textContent = samples[curSample].out;
+    document.getElementById('conMeta').textContent = '预置展示输出 · 未执行代码、未联网 · 进程已结束 · 退出码 0';
+  };
+
+  window.clearConsole = function () {
+    document.getElementById('conOut').textContent = '（控制台已清空）点「▶ 运行展示代码」可再次显示本地预置输出。';
+    document.getElementById('conMeta').textContent = '就绪 · 在线试用不调用 Python、不访问网络';
+  };
+
+  var toastTimer = null;
+  window.tip = function (msg) {
+    var t = document.getElementById('toast');
+    t.textContent = msg; t.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('show'); }, 2600);
+  };
+  window.menuTip = function () { closeMenus(); tip('在线试用中此菜单项只作外观展示，下载本地版即可完整使用'); };
+
+  function closeMenus() { document.querySelectorAll('.menu-pop').forEach(function (p) { p.classList.remove('show'); }); }
+  document.querySelectorAll('.mi[data-menu]').forEach(function (el) {
+    el.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var p = document.getElementById(el.getAttribute('data-menu'));
+      var was = p.classList.contains('show');
+      closeMenus();
+      if (!was) p.classList.add('show');
+    });
+  });
+  document.addEventListener('click', closeMenus);
+
+  window.switchView = function (v) {
+    closeMenus();
+    ['code', 'blocks', 'settings', 'info'].forEach(function (k) {
+      document.getElementById('view-' + k).classList.toggle('active', k === v);
+      document.getElementById('tab-' + k).classList.toggle('active', k === v);
+    });
+  };
+
+  // 积木展示（按 2.0.7 类别配色与胶囊样式画，允许本地拖动换摆放位置）
+  var blkData = [
+    { d: 0, c: '#4084d6', cap: '导入', txt: 'import math' },
+    { d: 0, c: '#ce8a34', cap: '赋值', txt: 'nums = [3, 1, 2]' },
+    { d: 0, c: '#cc5454', cap: '函数', txt: 'def show(items):' },
+    { d: 1, c: '#b060be', cap: '条件', txt: 'if len(items) > 0:' },
+    { d: 2, c: '#58a85c', cap: '循环', txt: 'for x in items:' },
+    { d: 3, c: '#4084d6', cap: '打印', txt: 'print(x)' },
+    { d: 0, c: '#4084d6', cap: '打印', txt: 'print("完成")' }
+  ];
+  var dragIdx = null;
+  function renderBlks() {
+    var box = document.getElementById('blkList');
+    box.innerHTML = '';
+    blkData.forEach(function (b, i) {
+      var el = document.createElement('div');
+      el.className = 'blk-card';
+      el.style.background = b.c;
+      el.style.marginLeft = (b.d * 26) + 'px';
+      el.style.display = 'flex';
+      el.style.clear = 'both';
+      el.draggable = true;
+      el.innerHTML = '<span class="cap"></span><span class="txt"></span>';
+      el.querySelector('.cap').textContent = b.cap;
+      el.querySelector('.txt').textContent = b.txt;
+      el.addEventListener('dragstart', function (e) { dragIdx = i; el.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; });
+      el.addEventListener('dragend', function () { el.classList.remove('dragging'); });
+      el.addEventListener('dragover', function (e) { e.preventDefault(); });
+      el.addEventListener('drop', function (e) {
+        e.preventDefault();
+        if (dragIdx === null || dragIdx === i) return;
+        var moved = blkData.splice(dragIdx, 1)[0];
+        blkData.splice(i, 0, moved);
+        dragIdx = null;
+        renderBlks();
+      });
+      box.appendChild(el);
+    });
+  }
+  window.tidyBlocksDemo = function () {
+    for (var i = 0; i < blkData.length; i++) {
+      if (i === 0) { blkData[i].d = 0; continue; }
+      var prev = blkData[i - 1];
+      var prevIsHead = prev.txt.trim().endsWith(':');
+      var maxD = prevIsHead ? prev.d + 1 : prev.d;
+      if (blkData[i].d > maxD) blkData[i].d = maxD;
+      if (blkData[i].d < 0) blkData[i].d = 0;
+    }
+    renderBlks();
+    tip('已演示「整理缩进」按钮效果（本地客户端会同步回写代码）');
+  };
+  window.toCodeFromBlocks = function () {
+    switchView('code');
+    tip('在线试用代码已锁定为只读；本地版可把积木画布一键转成可编辑代码');
+  };
+  renderBlks();
+
+  // 设置页四个标签内容
+  var setPages = [
+    // 0 外观
+    '<div class="set-sec-t">主题配色（点击可预览切换）</div>' +
+    '<button class="sbtn half primary" onclick="setPreviewTheme(\'dark\')">深色主题（当前）</button>' +
+    '<button class="sbtn half" onclick="setPreviewTheme(\'light\')">浅色主题</button>' +
+    '<button class="sbtn half" onclick="tip(\'在线试用仅预览部分配色\')">护眼绿</button>' +
+    '<button class="sbtn half" onclick="tip(\'在线试用仅预览部分配色\')">自定义颜色</button>' +
+    '<div class="set-sec-t">字体与排版</div>' +
+    '<div class="sld-row"><span>主程序字号</span><input type="range" min="9" max="22" value="14" oninput="chgFont(this.value)"><span class="sld-val" id="fval0">14 pt</span></div>' +
+    '<div class="sld-row"><span>设置字号</span><input type="range" min="9" max="20" value="12" oninput="chgSetFont(this.value)"><span class="sld-val" id="fval1">12 pt</span></div>' +
+    '<button class="sbtn" onclick="tip(\'强调色按钮：本地版弹出取色器\')">强调色：经典蓝</button>' +
+    '<button class="sbtn" onclick="tip(\'圆角开关：本地版切换控件圆角/直角\')">控件圆角：开启</button>' +
+    '<div style="height:28px;"></div>',
+    // 1 Python 环境
+    '<div class="set-sec-t">解释器检测与安装</div>' +
+    '<button class="sbtn" onclick="tip(\'本地版会重新检测 python.exe 路径与版本\')">重新检测 Python</button>' +
+    '<button class="sbtn" onclick="tip(\'本地版可下载并安装内嵌 Python 运行时\')">安装 / 重装 Python 运行时</button>' +
+    '<div class="set-sec-t">目录位置</div>' +
+    '<button class="sbtn" onclick="tip(\'本地版打开资源管理器定位安装目录\')">打开程序目录</button>' +
+    '<button class="sbtn" onclick="tip(\'本地版打开日志目录（退出自动压缩为 .gz）\')">打开日志目录</button>' +
+    '<div style="height:120px;"></div>',
+    // 2 行为
+    '<div class="set-sec-t">编辑与启动</div>' +
+    '<button class="sbtn" id="sAuto" onclick="toggleBtnText(this, \'代码补全：开启\', \'代码补全：关闭\')">代码补全：开启</button>' +
+    '<button class="sbtn" onclick="tip(\'本地版会写/删开机自启快捷方式\')">开机自启：关闭</button>' +
+    '<button class="sbtn" onclick="tip(\'本地版切换默认打开方式\')">默认打开方式：编辑器打开</button>' +
+    '<button class="sbtn" onclick="switchView(\'blocks\')">代码块组件：已启用（点击查看积木预览）</button>' +
+    '<div id="pybcSlot"></div>' +
+    '<div style="height:90px;"></div>',
+    // 3 更新
+    '<div class="set-sec-t">检查与下载</div>' +
+    '<button class="sbtn primary" onclick="tip(\'本地版点击后拉起 Updater.exe 检查当前更新源\')">检查更新</button>' +
+    '<button class="sbtn" onclick="tip(\'本地版反馈页提交到 GitHub Issues\')">问题反馈</button>' +
+    '<button class="sbtn" onclick="toggleBtnText(this, \'自动检查更新（24小时一次）：开启\', \'自动检查更新（24小时一次）：关闭\')">自动检查更新（24小时一次）：开启</button>' +
+    '<button class="sbtn" onclick="tip(\'本地版可设置定时自动检查\')">定时检查：未开启</button>' +
+    '<div class="set-sec-t">网络与更新源</div>' +
+    '<button class="sbtn" onclick="toggleBtnText(this, \'离线模式：关闭\', \'离线模式：开启（本地版开启后不联网）\')">离线模式：关闭</button>' +
+    '<button class="sbtn" onclick="toggleBtnText(this, \'更新后保持状态：开启\', \'更新后保持状态：关闭\')">更新后保持状态：开启</button>' +
+    '<button class="sbtn primary" onclick="tip(\'本地版点击后弹出参数输入框，验证哈希通过才打开更新源设置\')">更新源设置…（需参数哈希）</button>' +
+    '<div style="height:40px;"></div>'
+  ];
+  window.switchSetTab = function (i, el) {
+    document.querySelectorAll('.stab').forEach(function (t) { t.classList.remove('active'); });
+    el.classList.add('active');
+    var b = document.getElementById('setBody');
+    b.innerHTML = setPages[i];
+    b.style.fontSize = setFontSize + 'px';
+    b.scrollTop = 0;
+    if (i === 2 && pybcUnlocked) renderPybcBtn();
+  };
+  window.toggleBtnText = function (el, a, b) { el.textContent = el.textContent === a ? b : a; };
+  var setFontSize = 13;
+  window.chgFont = function (v) {
+    document.getElementById('fval0').textContent = v + ' pt';
+    document.getElementById('codePre').style.fontSize = (parseInt(v, 10) - 1) + 'px';
+    document.getElementById('gutter').style.fontSize = (parseInt(v, 10) - 1) + 'px';
+  };
+  window.chgSetFont = function (v) {
+    setFontSize = parseInt(v, 10);
+    document.getElementById('fval1').textContent = v + ' pt';
+    document.getElementById('setBody').style.fontSize = setFontSize + 'px';
+  };
+  window.setPreviewTheme = function (mode) {
+    document.querySelectorAll('.win, .set-win').forEach(function () {});
+    if (mode === 'light') {
+      document.getElementById('setBody').style.background = '#f4f6fa';
+      document.getElementById('setBody').style.color = '#222';
+      tip('已切换设置预览底色为浅色（主程序界面主题在本地版设置中切换）');
+    } else {
+      document.getElementById('setBody').style.background = '';
+      document.getElementById('setBody').style.color = '';
+    }
+  };
+
+  var verClicks = 0, verTimer = null, pybcUnlocked = false;
+  function renderPybcBtn() {
+    document.getElementById('pybcSlot').innerHTML = '<button class="sbtn primary" onclick="tip(\'本地版打开字节码工坊：可转标记源码或字节码二进制 .py\')">字节码工坊（已解锁）</button>';
+  }
+  document.getElementById('verFoot').addEventListener('click', function () {
+    verClicks++;
+    if (verTimer) clearTimeout(verTimer);
+    verTimer = setTimeout(function () { verClicks = 0; }, 900);
+    if (verClicks >= 2) {
+      verClicks = 0;
+      pybcUnlocked = true;
+      document.getElementById('menuPybc').style.display = 'flex';
+      tip('连点两次版本号成功：在「行为」标签页里多出了「字节码工坊」！');
+      document.querySelectorAll('.stab')[2].click();
+    }
+  });
+
+  // 键盘 F5 触发演示运行（只输出预置文本）
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'F5') { e.preventDefault(); switchView('code'); runDemo(); }
+  });
+
+  loadSample(0, document.querySelector('.ex-btn'));
+  switchSetTab(0, document.querySelector('.stab'));
+})();
+</script>
+</body>
+</html>

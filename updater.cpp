@@ -37,11 +37,11 @@ static std::wstring BustCache(const std::wstring& u) {
 }
 
 static const wchar_t* kJ[] = {
-    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update3.json",
-    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
 };
 static const wchar_t* kPage = L"https://github.com/1lbh1/python-editor";
 

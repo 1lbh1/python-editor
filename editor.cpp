@@ -9388,18 +9388,19 @@ static std::wstring BustCache(const std::wstring& u) {
 }
 
 static const wchar_t* kUpdateJsonList[] = {
-    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
+    // 实时源排前面：jsDelivr 对 @main 分支有最长 12h 边缘缓存且 purge 有限流，实时源优先可第一时间拿到新版
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update3.json",
-    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/update.json",
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update2.json",
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/update.json",
 };
 // 版本小文件：一行版本号（或 off = 暂时不发版）。检查更新先问它，
 // 版本没变就不用去拉三份清单，点下去几乎立刻有结果。
 static const wchar_t* kLatestList[] = {
-    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/latest.txt",
     L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/python-editor/main/latest.txt",
     L"https://raw.githubusercontent.com/1lbh1/python-editor/main/latest.txt",
+    L"https://cdn.jsdelivr.net/gh/1lbh1/python-editor@main/latest.txt",
 };
 static const wchar_t* kUpdatePage = L"https://github.com/1lbh1/python-editor";
 
@@ -9662,8 +9663,10 @@ static DWORD WINAPI UpdateCheckProc(LPVOID) {
             break;
         }
         if (!quick.empty()) {
-            std::string fake = "{\"ver\":\"" + quick + "\"}";
-            if (quick == "off" || VerCmpNum(quick, cur) <= 0) {
+            // 只有明确的 off 开关才直接短路收工；版本号不比本机高时绝不直接判「已是最新」，
+            // 继续拉下面多源清单比最高版本——否则 latest.txt 一旦 CDN 缓存滞后就会永远漏掉新版本。
+            if (quick == "off") {
+                std::string fake = "{\"ver\":\"" + quick + "\"}";
                 std::string* q = new std::string(fake);
                 if (!PostMessageW(g_hMain, WM_UPD_FOUND, 0, (LPARAM)q)) delete q;
                 return 0;
@@ -9679,7 +9682,7 @@ static DWORD WINAPI UpdateCheckProc(LPVOID) {
         std::string v = JsonField(plain, "ver");
         if (v.empty()) continue;
         if (best.empty() || VerCmpNum(v, bestVer) > 0) { best = plain; bestVer = v; }
-        if (VerCmpNum(v, cur) > 0) break;
+        // 不遇到第一个比本机高的就停，全部源取最高版本，防止前一个源缓存了次新版本提前 break
     }
     if (best.empty()) {
         // 没查成功就把时间戳撤掉，下次启动再试一次，别让一次网络抖动把今天锁死

@@ -25,6 +25,7 @@
 112 RCDATA "PyEditRescue.exe"
 114 RCDATA "blocks.dll"
 113 RCDATA "PyEditCheck.exe"
+115 RCDATA "PyEditGuard.exe"
 200 RCDATA "runtime.zip"
 
 1 VERSIONINFO

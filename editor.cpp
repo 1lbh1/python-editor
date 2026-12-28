@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -289,7 +290,7 @@ static void ApplyThemeColors() {
 #define IDT_UPDSTATE   107   // 等 Updater.exe /silent 把结果写进 update.state
 #define IDT_UPDWATCH   108
 #define IDT_COMPWATCH  109   // 盯「代码块」组件在不在，装/卸了立刻反映到导航
-#define IDT_SELFTEST   109   // /selftest：应急修复程序拉起来自检，几秒后自己退出   // 看门狗：检查/下载卡住超过 30 秒就解开，别让「检查更新」永久失效
+#define IDT_SELFTEST   110   // /selftest：自检用独立编号（原 109 与 IDT_COMPWATCH 撞车，导致主窗口每 2.5 秒被当自检销毁）
 
 // 自动更新：后台线程只做网络，界面相关的活全部 PostMessage 回主线程做
 #define WM_UPD_FOUND  (WM_APP + 73)   // lParam = new std::string(json 文本)
@@ -4962,8 +4963,28 @@ static int GutterWidth() {
     return w;
 }
 
+// 按按钮当前文字与字体实测宽度，避免大字号下写死宽度导致文字溢出压到相邻按钮
+static int MeasureBtnWidth(HWND hBtn, int minW, int padX) {
+    if (!hBtn || !IsWindow(hBtn)) return minW;
+    wchar_t txt[128] = L"";
+    GetWindowTextW(hBtn, txt, 127);
+    HDC hdc = GetDC(hBtn);
+    if (!hdc) return minW;
+    HFONT f = (HFONT)SendMessageW(hBtn, WM_GETFONT, 0, 0);
+    if (!f) f = g_fontUI;
+    HFONT old = f ? (HFONT)SelectObject(hdc, f) : NULL;
+    SIZE sz = {0, 0};
+    GetTextExtentPoint32W(hdc, txt, (int)lstrlenW(txt), &sz);
+    if (old) SelectObject(hdc, old);
+    ReleaseDC(hBtn, hdc);
+    int w = sz.cx + padX;
+    return w < minW ? minW : w;
+}
+
 static void LayoutAll() {
     if (!g_hMain) return;
+    if (g_hBlocks && !IsWindow(g_hBlocks)) g_hBlocks = NULL;
+    if (g_hBlocks && g_page != 4) ShowWindow(g_hBlocks, SW_HIDE);   // 积木画布只在代码块页显示，绝不漏到编辑页
     RECT rc;
     GetClientRect(g_hMain, &rc);
     int W = rc.right, H = rc.bottom;
@@ -4988,11 +5009,17 @@ static void LayoutAll() {
 
     // 标签条右边留出一小条给页面导航（编辑器 / 库 / 设置），跟资源管理器的标签栏一个思路
     int navW = S(58), navH = S(30), navGap = S(6);
-    // 按钮个数据实算：装了「代码块」组件就是 4 个，别让标签条压在按钮底下
+    int navWs[4] = {0, 0, 0, 0};
     int navCount = 0;
-    for (int i = 0; i < 4; i++) if (g_hNav[i]) navCount++;
-    if (navCount <= 0) navCount = 3;
-    int navTotal = navW * navCount + navGap * (navCount - 1) + S(12);
+    int navTotal = S(12);
+    for (int i = 0; i < 4; i++) {
+        if (!g_hNav[i]) continue;
+        navWs[i] = MeasureBtnWidth(g_hNav[i], S(58), S(22));
+        if (navCount > 0) navTotal += navGap;
+        navTotal += navWs[i];
+        navCount++;
+    }
+    if (navCount <= 0) { navCount = 3; navTotal = navW * navCount + navGap * (navCount - 1) + S(12); }
     if (g_runView) navTotal = 0;
     if (g_hTabs) MoveWindow(g_hTabs, 0, toolbarH, W - navTotal, tabsH, TRUE);
     int editTop = toolbarH + tabsH;
@@ -5006,25 +5033,16 @@ static void LayoutAll() {
     int bx = S(12);
     for (int i = 0; i < 10; i++) {
         if (!g_hBtns[i]) continue;
-        // 运行视图只留“运行/停止”“切换回编辑”“复制日志”“复制错误日志”
-        if (g_runView && i != 2 && i != 5 && i != 7 && i != 8) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
-        // 编辑视图里不显示「切换回编辑 / 复制日志 / 复制错误日志」，只有运行视图才用得上
-        if (!g_runView && (i == 5 || i == 7 || i == 8)) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
-        if (i == 9 && (!g_pybcUnlock || g_runView)) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
-        // 代码块页里没有补全这回事，别的按钮照旧
-        if (g_page == 4 && i == 6) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
-        if (!IsWindowVisible(g_hBtns[i])) ShowWindow(g_hBtns[i], SW_SHOW);
-        // 刚 Show 出来的按钮不会自己走 WM_DRAWITEM，必须让它重画一遍，
-        // 否则显示成品系统灰底空块（运行视图里那两个浅色方块就是这么来的）
+        bool cand = true;
+        if (g_runView && i != 2 && i != 5 && i != 7 && i != 8) cand = false;
+        if (!g_runView && (i == 5 || i == 7 || i == 8)) cand = false;
+        if (i == 9 && (!g_pybcUnlock || g_runView)) cand = false;
+        if (g_page == 4 && i == 6) cand = false;
+        if (!cand) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }
+        int bw = MeasureBtnWidth(g_hBtns[i], S(62), S(26));
+        if (bx + bw > W - S(8)) { ShowWindow(g_hBtns[i], SW_HIDE); continue; }   // 窗口太窄放不下就隐藏，绝不叠字
+        ShowWindow(g_hBtns[i], SW_SHOW);
         InvalidateRect(g_hBtns[i], NULL, TRUE);
-        int bw = S(72);
-        if (i == 2) bw = S(78);
-        else if (i == 3) bw = S(82);
-        else if (i == 5) bw = S(104);
-        else if (i == 6) bw = S(76);
-        else if (i == 7) bw = S(88);
-        else if (i == 8) bw = S(104);
-        else if (i == 9) bw = S(98);
         MoveWindow(g_hBtns[i], bx, by, bw, bh, TRUE);
         bx += bw + S(8);
     }
@@ -5036,9 +5054,10 @@ static void LayoutAll() {
         for (int i = 3; i >= 0; i--) {
             if (!g_hNav[i]) continue;
             if (g_runView) { ShowWindow(g_hNav[i], SW_HIDE); continue; }
+            int bw = navWs[i] > 0 ? navWs[i] : navW;
+            int x = navRight - bw;
             ShowWindow(g_hNav[i], SW_SHOW);
-            int x = navRight - navW;
-            MoveWindow(g_hNav[i], x, navY, navW, navH, TRUE);
+            MoveWindow(g_hNav[i], x, navY, bw, navH, TRUE);
             navRight = x - navGap;
         }
     }
@@ -5978,7 +5997,7 @@ static void ApplyEditTheme(HWND hEdit, bool output) {
 // 以前它只管编辑区，拖了跟没拖一样，纯摆设。
 static BOOL CALLBACK UiFontProc(HWND h, LPARAM lp) {
     if (h == g_hEdit || h == g_hOut || h == g_hGutter) return TRUE;   // 这几个是等宽字体，单独管
-    if (h == g_hNav[0] || h == g_hNav[1] || h == g_hNav[2]) return TRUE;  // 导航栏自己一套小字号
+    if (h == g_hNav[0] || h == g_hNav[1] || h == g_hNav[2] || h == g_hNav[3]) return TRUE;  // 导航栏（含代码块按钮）统一用小字号
     SendMessageW(h, WM_SETFONT, (WPARAM)lp, TRUE);
     return TRUE;
 }
@@ -5999,7 +6018,7 @@ static void RebuildUIFont() {
     HFONT onv = g_fontNav;
     g_fontNav = MakeFont(navPt, FW_NORMAL, L"Microsoft YaHei UI");
     if (g_fontNav && g_hNav[0]) {
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 4; i++)
             if (g_hNav[i]) SendMessageW(g_hNav[i], WM_SETFONT, (WPARAM)g_fontNav, TRUE);
     }
     if (onv) DeleteObject(onv);
@@ -7280,9 +7299,12 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             AutoUpdateTick();
         } else if (wParam == IDT_UPDSTATE) {
             PollUpdState();
-        } else if (wParam == IDT_SELFTEST) {
+        } else if (wParam == IDT_SELFTEST && g_selftest) {
             KillTimer(hWnd, IDT_SELFTEST);
-            DestroyWindow(hWnd);      // 走到这里说明界面完整建起来了，退出码 0
+            DestroyWindow(hWnd);      // 只有真正 /selftest 启动的实例才允许定时自毁
+            return 0;
+        } else if (wParam == IDT_SELFTEST) {
+            KillTimer(hWnd, IDT_SELFTEST);   // 非自检实例误收此消息只关定时器，绝不动窗口
             return 0;
         } else if (wParam == IDT_COMPWATCH) {
             SyncBlocksNav();
@@ -7547,6 +7569,20 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             }
             // 退出即把本次日志压成 .gz（不等后台管家），并写正常退出标记给崩溃检测器
             logjanitor::ArchiveOneLog(g_logPath);
+            // 顺手把之前没压上的空闲旧日志（例如曾被残留进程锁住、现已释放的）也一并压成 .gz
+            {
+                size_t slash = g_logPath.find_last_of(L"\\/");
+                std::wstring ldir = (slash != std::wstring::npos) ? g_logPath.substr(0, slash + 1) : (ResolveLogDir() + L"\\");
+                WIN32_FIND_DATAW fd;
+                HANDLE hf = FindFirstFileW((ldir + L"PyEdit-*.log").c_str(), &fd);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                        logjanitor::ArchiveOneLog(ldir + fd.cFileName);
+                    } while (FindNextFileW(hf, &fd));
+                    FindClose(hf);
+                }
+            }
             MarkCleanExit();
         } else if (g_logFile != INVALID_HANDLE_VALUE) {
             CloseHandle(g_logFile);
@@ -10194,6 +10230,83 @@ static bool StartupIntegrityGate() {
 }
 
 
+// 收集所有拥有可见顶层窗口的 PID（有这些窗口的进程一律视为正常，绝不清）
+static void CollectVisiblePids(std::vector<DWORD>& pids) {
+    struct Ctx { std::vector<DWORD>* pids; } ctx{&pids};
+    EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(hw)) return TRUE;
+        auto* v = reinterpret_cast<std::vector<DWORD>*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hw, &pid);
+        if (pid) {
+            for (size_t i = 0; i < v->size(); ++i) if ((*v)[i] == pid) return TRUE;
+            v->push_back(pid);
+        }
+        return TRUE;
+    }, (LPARAM)&pids);
+}
+
+// 清理同一安装目录下、无可见窗口且已存活超 15 秒的残留 PyEditor.exe 空壳进程，
+// 释放它们占着的旧 .log 文件句柄（只清路径完全一致的实例，不碰其他目录的程序）。
+static int CleanupZombiePyEditors() {
+    std::vector<DWORD> visPids;
+    CollectVisiblePids(visPids);
+    wchar_t selfPath[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, selfPath, MAX_PATH);
+    std::wstring selfW(selfPath);
+    for (size_t i = 0; i < selfW.size(); ++i) selfW[i] = (wchar_t)towlower(selfW[i]);
+
+    int killed = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"PyEditor.exe") != 0) continue;
+            DWORD pid = pe.th32ProcessID;
+            if (pid == GetCurrentProcessId() || pid == 0) continue;
+            bool visible = false;
+            for (size_t i = 0; i < visPids.size(); ++i) if (visPids[i] == pid) { visible = true; break; }
+            if (visible) continue;
+
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!hp) continue;
+            wchar_t img[MAX_PATH] = L"";
+            DWORD sz = MAX_PATH;
+            std::wstring imgW;
+            if (QueryFullProcessImageNameW(hp, 0, img, &sz)) imgW.assign(img, sz);
+            for (size_t i = 0; i < imgW.size(); ++i) imgW[i] = (wchar_t)towlower(imgW[i]);
+
+            FILETIME ftCreate, ftExit, ftKernel, ftUser;
+            bool tooYoung = false;
+            if (GetProcessTimes(hp, &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+                ULARGE_INTEGER c, now;
+                c.LowPart = ftCreate.dwLowDateTime; c.HighPart = ftCreate.dwHighDateTime;
+                now.LowPart = 0; now.HighPart = 0;
+                FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+                now.LowPart = nowFt.dwLowDateTime; now.HighPart = nowFt.dwHighDateTime;
+                // 存活不足 15 秒的不动，防止误杀刚启动还没弹窗的新实例
+                if (now.QuadPart >= c.QuadPart && (now.QuadPart - c.QuadPart) < 150000000ULL) tooYoung = true;
+            }
+            CloseHandle(hp);
+            if (tooYoung || imgW != selfW) continue;
+
+            HANDLE hk = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+            if (hk) {
+                if (TerminateProcess(hk, 0)) {
+                    WaitForSingleObject(hk, 1500);
+                    killed++;
+                }
+                CloseHandle(hk);
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return killed;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
     (void)hPrev;
     (void)cmdLine;
@@ -10492,6 +10605,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     PumpUI();
 
     InitLog();
+    {
+        int killedZ = CleanupZombiePyEditors();
+        if (killedZ > 0) {
+            std::wstring msg = L"[启动] 已清理无窗口的残留编辑器进程 " + std::to_wstring(killedZ) + L" 个\n";
+            LogText(msg.c_str());
+        }
+    }
     // logs 目录管家：删空日志、把没占用的日志压成 .gz，攒到 0.5GB 打个 zip
     logjanitor::Start(ResolveLogDir());
     LogText(L"========== 启动 Python 编辑器 ==========");
@@ -10576,7 +10696,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         }
     }
 
-    if (g_hAccel) DestroyAcceleratorTable(g_hAccel);
+    if (g_hAccel) { DestroyAcceleratorTable(g_hAccel); g_hAccel = NULL; }
     CoUninitialize();
+    // 主窗口销毁后立刻结束进程：后台管道/下载线程可能卡在 I/O 或 LoaderLock，
+    // 走 CRT return 0 慢慢析构会把进程拖成「窗口没了但任务管理器还有」的 0.1MB 僵尸进程。
+    ExitProcess(0);
     return 0;
 }

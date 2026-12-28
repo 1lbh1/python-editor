@@ -783,7 +783,7 @@ __declspec(dllexport) HWND WINAPI BlkCreate(HWND parent, const wchar_t* code, in
         cls = true;
     }
     BlocksLoadText(code, len);
-    g_view = CreateWindowExW(0, L"PyBlocksView2", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+    g_view = CreateWindowExW(0, L"PyBlocksView2", L"", WS_CHILD | WS_CLIPCHILDREN,
                              0, 0, 100, 100, parent, NULL, g_inst, NULL);
     if (!g_view) return NULL;
     g_blkScroll = 0;

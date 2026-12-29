@@ -254,6 +254,7 @@ static void ApplyThemeColors() {
 #define V_S1(x) #x
 #define V_S(x) V_S1(x)          // 两级：先把 VER_MAJOR 展开成 1，再字符串化
 #define V_W(x) L"" V_S(x)
+static void ClearErrMark();
 #define APP_VERSION PYEDIT_FULL_VER_W
 #define APP_VERSION_FULL  APP_VERSION
 #if VER_MAJOR == 0
@@ -4409,6 +4410,7 @@ static void RunScriptDirectPipe(const std::wstring& codeAll, const std::wstring&
     }
     g_inWrite = hInW;
 
+    ClearErrMark();
     SetWindowTextW(g_hOut, L"");
     g_outAll.clear();
     g_outU8Tail.clear();
@@ -4543,6 +4545,7 @@ static void RunScript() {
     if (runPath.empty()) return;
 
     // 每次运行前清空界面输出（日志文件继续追加）
+    ClearErrMark();
     SetWindowTextW(g_hOut, L"");
     g_outAll.clear();
     g_outU8Tail.clear();          // 上一轮残留的半个字符别带进这一轮
@@ -4845,6 +4848,189 @@ static void PaintMenuStrip(HDC dc, int W) {
     SelectObject(dc, of);
 }
 
+
+// ================= Beta 先行功能：代码报错行红色标记 + 行下直接显示错误行数与错误码 =================
+static int g_errLine = 0;                 // 1-based 出错行号，0 表示无标注
+static std::wstring g_errMsg;             // 错误码与错误信息（如 NameError: name 'x' is not defined）
+static HWND g_hErrTip = NULL;             // 行下红色提示框（独立浮窗，绝不写入代码文本/撤销栈）
+static HWND g_hErrBar = NULL;             // 出错代码行底部红色下划线
+
+static LRESULT CALLBACK ErrTipProc(HWND hWnd, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc; GetClientRect(hWnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(255, 239, 239));
+        FillRect(dc, &rc, bg); DeleteObject(bg);
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(220, 32, 32));
+        HGDIOBJ op = SelectObject(dc, pen);
+        Rectangle(dc, 0, 0, rc.right, rc.bottom);
+        SelectObject(dc, op); DeleteObject(pen);
+        // 左侧画一个醒目的粗红左括号形，点明出错位置
+        HPEN bp = CreatePen(PS_SOLID, 4, RGB(220, 32, 32));
+        op = SelectObject(dc, bp);
+        MoveToEx(dc, S(10), S(5), NULL); LineTo(dc, S(4), S(5));
+        LineTo(dc, S(4), rc.bottom - S(5)); LineTo(dc, S(10), rc.bottom - S(5));
+        SelectObject(dc, op); DeleteObject(bp);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(192, 20, 20));
+        HFONT f = g_fontUI ? g_fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        HGDIOBJ of = SelectObject(dc, f);
+        RECT tr = { S(16), 0, rc.right - S(8), rc.bottom };
+        std::wstring s = L"错误行数：第 " + std::to_wstring(g_errLine) + L" 行　|　错误码：" + g_errMsg;
+        DrawTextW(dc, s.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, of);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        // 点一下提示框：跳到出错行并关闭提示，方便直接改错
+        if (g_hEdit && g_errLine > 0) {
+            int li = (int)SendMessageW(g_hEdit, EM_LINEINDEX, g_errLine - 1, 0);
+            int liEnd = (int)SendMessageW(g_hEdit, EM_LINEINDEX, g_errLine, 0);
+            if (li >= 0) {
+                CHARRANGE cr = { li, liEnd > li ? liEnd : li };
+                SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&cr);
+            }
+            SetFocus(g_hEdit);
+        }
+        ShowWindow(hWnd, SW_HIDE);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, m, w, l);
+}
+
+static LRESULT CALLBACK ErrBarProc(HWND hWnd, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc; GetClientRect(hWnd, &rc);
+        HBRUSH b = CreateSolidBrush(RGB(220, 32, 32));
+        FillRect(dc, &rc, b); DeleteObject(b);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, m, w, l);
+}
+
+static void EnsureErrWindows() {
+    if (g_hErrTip && g_hErrBar) return;
+    HINSTANCE inst = g_hInst ? g_hInst : GetModuleHandleW(NULL);
+    WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = ErrTipProc; wc.hInstance = inst; wc.lpszClassName = L"PyBetaErrTip";
+    wc.hCursor = LoadCursorW(NULL, IDC_HAND);
+    RegisterClassW(&wc);
+    wc.lpfnWndProc = ErrBarProc; wc.lpszClassName = L"PyBetaErrBar"; wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    RegisterClassW(&wc);
+    if (!g_hErrBar) g_hErrBar = CreateWindowExW(WS_EX_NOACTIVATE, L"PyBetaErrBar", L"",
+        WS_CHILD, 0, 0, 10, 2, g_hEdit, NULL, inst, NULL);
+    if (!g_hErrTip) g_hErrTip = CreateWindowExW(WS_EX_NOACTIVATE, L"PyBetaErrTip", L"",
+        WS_CHILD, 0, 0, 100, 30, g_hEdit, NULL, inst, NULL);
+}
+
+static void ClearErrMark() {
+    g_errLine = 0; g_errMsg.clear();
+    if (g_hErrTip) ShowWindow(g_hErrTip, SW_HIDE);
+    if (g_hErrBar) ShowWindow(g_hErrBar, SW_HIDE);
+    if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+}
+
+static void LayoutErrTip() {
+    if (g_errLine <= 0 || !g_hEdit) return;
+    EnsureErrWindows();
+    if (!g_hErrTip || !g_hErrBar) return;
+    RECT rc; GetClientRect(g_hEdit, &rc);
+    if (rc.right < 120 || rc.bottom < 80) return;
+    int li = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)(g_errLine - 1), 0);
+    if (li < 0) { ShowWindow(g_hErrTip, SW_HIDE); ShowWindow(g_hErrBar, SW_HIDE); return; }
+    POINTL p0; ZeroMemory(&p0, sizeof(p0));
+    SendMessageW(g_hEdit, EM_POSFROMCHAR, (WPARAM)&p0, (LPARAM)li);
+    int lineH = S(20);
+    int liNext = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)g_errLine, 0);
+    if (liNext > li) {
+        POINTL p1; ZeroMemory(&p1, sizeof(p1));
+        SendMessageW(g_hEdit, EM_POSFROMCHAR, (WPARAM)&p1, (LPARAM)liNext);
+        if (p1.y - p0.y >= S(12)) lineH = p1.y - p0.y;
+    }
+    // 出错行滚出编辑器可视区时暂时隐藏提示，滚回来自动出现
+    if (p0.y + lineH < 0 || p0.y > rc.bottom) {
+        ShowWindow(g_hErrTip, SW_HIDE); ShowWindow(g_hErrBar, SW_HIDE);
+        return;
+    }
+    int x = p0.x + S(2);
+    if (x < S(8)) x = S(8);
+    int maxW = rc.right - x - S(14);
+    if (maxW < 200) { x = S(8); maxW = rc.right - x - S(14); }
+    if (maxW < 120) maxW = 120;
+    int barY = p0.y + lineH - S(3);
+    int tipH = lineH + S(12);
+    if (tipH < S(28)) tipH = S(28);
+    if (tipH > S(46)) tipH = S(46);
+    int tipY = barY + S(4);
+    if (tipY + tipH > rc.bottom) tipY = p0.y - tipH - S(3);
+    if (tipY < S(2)) tipY = S(2);
+    SetWindowPos(g_hErrBar, HWND_TOP, x, barY, maxW, 2, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_hErrTip, HWND_TOP, x, tipY, maxW, tipH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_hErrTip, NULL, TRUE);
+}
+
+static void ParseRunErrorAndShow() {
+    ClearErrMark();
+    const std::wstring& txt = g_outAll;
+    if (txt.empty()) return;
+    // 1) 找用户代码的最后一帧 File "...", line N（跳过标准库目录 ...\lib\... 帧）
+    int candLine = 0;
+    size_t p = 0;
+    while (p < txt.size()) {
+        size_t e = txt.find(L'\n', p);
+        std::wstring line = (e == std::wstring::npos) ? txt.substr(p) : txt.substr(p, e - p);
+        size_t fl = line.find(L"line ");
+        if (fl != std::wstring::npos) {
+            size_t d = fl + 5;
+            while (d < line.size() && line[d] == L' ') d++;
+            int n = 0;
+            while (d < line.size() && line[d] >= L'0' && line[d] <= L'9') { n = n * 10 + (line[d] - L'0'); d++; }
+            if (n > 0) {
+                size_t q1 = line.find(L'"');
+                size_t q2 = (q1 != std::wstring::npos) ? line.find(L'"', q1 + 1) : std::wstring::npos;
+                bool stdlib = false;
+                if (q1 != std::wstring::npos && q2 != std::wstring::npos) {
+                    std::wstring fp = line.substr(q1 + 1, q2 - q1 - 1);
+                    for (auto& c : fp) if (c == L'\\' || (c >= L'A' && c <= L'Z')) { if (c != L'\\') c += 32; else c = L'\\'; }
+                    if (fp.find(L"\\lib\\") != std::wstring::npos) stdlib = true;
+                }
+                if (!stdlib) candLine = n;   // 最后一个非标准库帧就是用户代码出错行
+            }
+        }
+        if (e == std::wstring::npos) break;
+        p = e + 1;
+    }
+    // 2) 最后一行非空文本即错误码与描述（如 NameError: ... / SyntaxError: ...）
+    std::wstring errLine;
+    size_t end = txt.size();
+    while (end > 0) {
+        size_t ls = txt.find_last_of(L'\n', end - 1);
+        size_t startL = (ls == std::wstring::npos) ? 0 : ls + 1;
+        std::wstring ln = txt.substr(startL, end - startL);
+        while (!ln.empty() && (ln.back() == L'\r' || ln.back() == L' ' || ln.back() == L'\t')) ln.pop_back();
+        size_t b = ln.find_first_not_of(L" \t");
+        if (b != std::wstring::npos && ln.find(L"File \"") == std::wstring::npos && ln.find(L"^") != 0) {
+            errLine = ln.substr(b);
+            break;
+        }
+        if (ls == std::wstring::npos) break;
+        end = ls;
+    }
+    if (errLine.size() > 160) errLine = errLine.substr(0, 160) + L"...";
+    if (candLine <= 0 || errLine.empty()) return;
+    g_errLine = candLine;
+    g_errMsg = errLine;
+    EnsureErrWindows();
+    LayoutErrTip();
+    if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+}
+
 static void PaintGutter(HDC dc, RECT rc) {
     HBRUSH b = CreateSolidBrush(C_GUTTER);
     FillRect(dc, &rc, b);
@@ -4920,7 +5106,14 @@ static void PaintGutter(HDC dc, RECT rc) {
         // 上下各留 2px：RichEdit 的行高偶尔比字体度量小一点，余量不够数字就会被切掉
         r.top = y - S(2);
         r.bottom = y + lineH + S(2);
-        SetTextColor(dc, (i == curLine) ? C_ACCENT : C_DIM);
+        if (g_errLine > 0 && (i + 1) == g_errLine) {
+            RECT brc = { S(4), y, rc.right - S(4), y + lineH };
+            HBRUSH rb = CreateSolidBrush(RGB(214, 32, 32));
+            FillRect(dc, &brc, rb); DeleteObject(rb);
+            SetTextColor(dc, RGB(255, 255, 255));
+        } else {
+            SetTextColor(dc, (i == curLine) ? C_ACCENT : C_DIM);
+        }
         DrawTextW(dc, num, -1, &r, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
 
@@ -5790,6 +5983,7 @@ static void ShowPage(int p) {
 
 // ---------------- 编辑框子类化：让行号栏跟着滚 ----------------
 static void GutterFollowScroll(HWND hEdit, bool force) {
+    if (g_errLine > 0) LayoutErrTip();
     static int lastFirst = -1;
     int first = (int)SendMessageW(hEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
     if (!force && first == lastFirst) return;
@@ -5913,6 +6107,13 @@ static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     }
     if (msg == WM_KEYUP || msg == WM_LBUTTONUP || msg == WM_CHAR)
         UpdateStatus();
+    if (msg == WM_HSCROLL || msg == WM_SIZE || msg == WM_KEYUP) {
+        if (g_errLine > 0) LayoutErrTip();
+    }
+    if (g_errLine > 0) {
+        if (msg == WM_CHAR) ClearErrMark();
+        else if (msg == WM_KEYDOWN && (wParam == VK_BACK || wParam == VK_DELETE || wParam == VK_RETURN)) ClearErrMark();
+    }
     // 打字自动弹补全：面板没开、刚敲了一个字母/数字/下划线，就按当前词弹出候选（只弹不插）
     if (msg == WM_KILLFOCUS && g_cmpOpen) {
         // 焦点跑出编辑框（点工具栏、点输出区、切窗口）就把面板收起来；
@@ -7464,6 +7665,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         g_hReadPipe = NULL;
         // 正常退出不打印“进程结束/返回码”，只有 Traceback 才显示错误段
         g_lastRunHadError = MarkRuntimeErrors();
+        if (g_lastRunHadError) ParseRunErrorAndShow(); else ClearErrMark();
         if (g_hBtns[8]) {
             InvalidateRect(g_hBtns[8], NULL, TRUE);
             LayoutAll();
@@ -9253,17 +9455,7 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
-    t += L"- 修行号被裁成一条竖杠：空文档 / 单行文件只剩一行时行高退化成 18px，字号一大行号就被切掉\n";
-    t += L"- 修主窗口启动即最小化：从快捷方式、计划任务或别的程序拉起来时，窗口会缩在屏幕外，看着像双击没反应\n";
-    t += L"- 启动先做文件校验：缺组件 / 缺自带 DLL / 版本对不上，直接弹窗退出，不生成日志\n";
-    t += L"- 安装包修好错误码 32：装之前先把编辑器请退、等文件解锁，写不进去自动重试\n";
-    t += L"- 卸载程序换成独立的一个（垃圾桶图标），安装失败也不会把它弄丢\n";
-    t += L"- 卸载更干净：残留文件排到重启后删，注册表关联一起清\n";
-    t += L"- 日志的 zip 归档直接放 logs 里，不再另建文件夹；标签页顶上那条蓝条也去掉了\n";
-    if (kAnnouncePageUrl[0])
-        t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
-    else
-        t += L"- 公告以后统一放在 Gitee 上，这边只显示最新的那一份\n";
+    t += L"- 已修复部分已知问题；新增报错代码行红色标记、行下直接显示错误行数与错误码。\n";
     return t;
 }
 

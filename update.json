@@ -1,1 +1,1 @@
-{"ver": "2.0.7.4", "setup": "https://aka.doubaocdn.com/s/oHNMAzZ8jV", "page": "https://github.com/1lbh1/python-editor", "note": "修复了部分高危 bug：切换更新源后被主题/设置保存覆盖回正式版、设置页当前源提示不刷新；普通 Beta 切换免密钥，抢先体验需密钥", "sha256": "8e7088489a18edbe1fcbfc7e6a7a5c53c78352eee4f4f62f3bc1924a67b557e7", "size": 15324160}
+{"ver": "2.0.7.5", "setup": "https://aka.doubaocdn.com/s/X9HiIZODvF", "page": "https://github.com/1lbh1/python-editor", "note": "修复了部分已知问题：软件内更新公告不再显示早期旧条目。", "sha256": "106efea4ec59ad429740f9d9bfe02db19095d96825c8be2827063dbdb7b39665", "size": 15323648}

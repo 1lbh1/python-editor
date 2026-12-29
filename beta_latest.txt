@@ -1,5 +1,5 @@
-ver=2.0.8-beta0.01
-setup=https://aka.doubaocdn.com/s/NCui9qWT5j
-sha256=4e84fc20cf162c83d709bb8736887ca0e8512994335e33bd4dc92adc39599950
-size=15330816
-note=普通 Beta 版 2.0.8-beta0.01（非抢先体验）：安装与切换更新源均免密钥免安装票，直接可用；切换只改更新源不动本地 .py 文件。
+ver=2.0.8-beta0.03
+setup=https://aka.doubaocdn.com/s/e7pN2wYi0c
+sha256=bf38223314e8a2398635d59eb51d002aeffcdae47e30ae4b01828c7d7fc8ef66
+size=15338496
+note=普通 Beta 2.0.8-beta0.03：已修复部分已知问题；新增报错代码行红色标记，并在该行下方直接显示错误行数与错误码（Beta 先行功能）。

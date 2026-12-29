@@ -9261,17 +9261,9 @@ static std::vector<AnnLine> ParseAnnMarkdown(const std::wstring& md) {
 
 static std::wstring DefaultAnnounceText() {
     std::wstring t = L"## v" APP_VERSION L"\n";
-    t += L"- 修行号被裁成一条竖杠：空文档 / 单行文件只剩一行时行高退化成 18px，字号一大行号就被切掉\n";
-    t += L"- 修主窗口启动即最小化：从快捷方式、计划任务或别的程序拉起来时，窗口会缩在屏幕外，看着像双击没反应\n";
-    t += L"- 启动先做文件校验：缺组件 / 缺自带 DLL / 版本对不上，直接弹窗退出，不生成日志\n";
-    t += L"- 安装包修好错误码 32：装之前先把编辑器请退、等文件解锁，写不进去自动重试\n";
-    t += L"- 卸载程序换成独立的一个（垃圾桶图标），安装失败也不会把它弄丢\n";
-    t += L"- 卸载更干净：残留文件排到重启后删，注册表关联一起清\n";
-    t += L"- 日志的 zip 归档直接放 logs 里，不再另建文件夹；标签页顶上那条蓝条也去掉了\n";
-    if (kAnnouncePageUrl[0])
-        t += std::wstring(L"- 公告已经搬到 Gitee：") + kAnnouncePageUrl + L"\n";
-    else
-        t += L"- 公告以后统一放在 Gitee 上，这边只显示最新的那一份\n";
+    t += L"- 已修复：切换更新源后被覆盖回正式版、当前更新源标签不刷新的问题\n";
+    t += L"- 普通 Beta 版免密钥直接安装与切换；抢先体验版需密钥解锁\n";
+    t += L"- 更新源设置由内置参数直接打开，无需手动输入参数口令\n";
     return t;
 }
 

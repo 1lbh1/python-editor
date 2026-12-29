@@ -1,5 +1,5 @@
-ver=2.0.8-beta0.02
-setup=https://aka.doubaocdn.com/s/mfwCD1XvCm
-sha256=0d79ffe56d666ef7387b79a0bd591cda3e9887db87d8ac24a6b1a5becc123d5b
-size=15342080
-note=Beta 抢先体验版 2.0.8-beta0.02（实时源，需密钥）：安装包需输入唯一抢先体验乱码密钥才能安装，更新源设置中需密钥验证过关解锁。
+ver=2.0.8-beta0.04
+setup=https://aka.doubaocdn.com/s/TQRhN7xbTA
+sha256=946f0e1ffcd13a71190acbca0d375bafd8272108baecab5b25fb981f42b7e6e9
+size=15349760
+note=抢先体验 2.0.8-beta0.04：已修复部分已知问题；新增报错代码行红色标记，并在该行下方直接显示错误行数与错误码（Beta 先行功能）。

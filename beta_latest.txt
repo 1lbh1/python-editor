@@ -1,5 +1,5 @@
-ver=2.0.8-beta0.03
-setup=https://aka.doubaocdn.com/s/e7pN2wYi0c
-sha256=bf38223314e8a2398635d59eb51d002aeffcdae47e30ae4b01828c7d7fc8ef66
-size=15338496
-note=普通 Beta 2.0.8-beta0.03：已修复部分已知问题；新增报错代码行红色标记，并在该行下方直接显示错误行数与错误码（Beta 先行功能）。
+ver=2.0.8-beta0.05
+setup=https://aka.doubaocdn.com/s/afowbTlB1V
+sha256=ad6a9d609f7067507ceb915d2d80008ce70441b58f1d9f586c50bf950f35b8ac
+size=15356928
+note=已修复部分已知问题：反馈点发送直接提交不弹窗、成功不留本地、失败三档自动重试，支持附视频，并新增测试版专属调查问卷。

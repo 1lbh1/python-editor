@@ -283,6 +283,8 @@ static void ClearErrMark();
 #define IDT_UPDSTATE   107   // 等 Updater.exe /silent 把结果写进 update.state
 #define IDT_UPDWATCH   108
 #define IDT_COMPWATCH  109   // 盯「代码块」组件在不在，装/卸了立刻反映到导航
+#define IDT_SURVEY     111   // 每分钟检查是否该邀请填调查问卷（Beta 专属）
+static void SurveyMaybePrompt(HWND hWnd);
 #define IDT_SELFTEST   110   // /selftest：自检用独立编号（原 109 与 IDT_COMPWATCH 撞车，导致主窗口每 2.5 秒被当自检销毁）
 
 // 自动更新：后台线程只做网络，界面相关的活全部 PostMessage 回主线程做
@@ -7471,6 +7473,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     }
 
     case WM_TIMER:
+        if (wParam == IDT_SURVEY) { SurveyMaybePrompt(hWnd); return 0; }
         if (wParam == IDT_HIGHLIGHT) {
             KillTimer(hWnd, IDT_HIGHLIGHT);
             Highlight();
@@ -9882,6 +9885,30 @@ static bool OfflineModeOn() {
     if (!ReadWholeFile(PrefsPath(), raw)) return false;
     return raw.find("offline=on") != std::string::npos;
 }
+
+// Beta 专属：连续使用满 20 分钟且当前没在跑代码时，偶尔邀请填一次调查问卷（至少隔 3 天才再问）
+static void SurveyMaybePrompt(HWND hWnd) {
+    static ULONGLONG s_startTick = 0;
+    if (s_startTick == 0) s_startTick = GetTickCount();
+    ULONGLONG nowTick = GetTickCount();
+    ULONGLONG elapsed = (nowTick >= s_startTick) ? (nowTick - s_startTick) : 0;
+    if (elapsed < 20ULL * 60ULL * 1000ULL) return;
+    if (g_running || OfflineModeOn()) return;
+    if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return;
+    long long lastTs = 0;
+    std::string sLast = theme::GetPrefKey("last_survey_ts");
+    if (!sLast.empty()) lastTs = _strtoi64(sLast.c_str(), NULL, 10);
+    long long nowSec = (long long)time(NULL);
+    if (lastTs > 0 && nowSec - lastTs < 3 * 24 * 3600) return;
+    theme::SetPrefKey("last_survey_ts", std::to_string(nowSec));
+    int r = MessageBoxW(hWnd, L"你已经用了一段时间啦，是否填写一份简短的调查问卷？（只有 1 道题，点「是」打开）",
+                        L"调查问卷", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
+    if (r == IDYES) {
+        std::wstring exe = AppDirPath() + L"\\PySettings.exe";
+        ShellExecuteW(NULL, L"open", exe.c_str(), L"/survey", AppDirPath().c_str(), SW_SHOWNORMAL);
+    }
+}
+
 // 更新后保持当前状态（缺省开）
 static bool KeepStateOn() {
     std::string raw;
@@ -10877,6 +10904,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
     }
     SetTimer(g_hMain, IDT_SESS, 20000, NULL);   // 会话自动落盘
     if (!g_selftest) SetTimer(g_hMain, IDT_UPDATE, 4000, NULL);   // 主程序正常起来了才去查更新
+    if (!g_selftest) SetTimer(g_hMain, IDT_SURVEY, 60000, NULL);   // Beta 专属：长时间使用后邀请填调查问卷
 
     // 缺组件自检放到窗口出来之后：真缺东西时弹提醒，也不耽误先把界面给用户
     SelfCheckInstall();

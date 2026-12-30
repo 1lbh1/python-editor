@@ -9888,6 +9888,7 @@ static bool OfflineModeOn() {
 
 // Beta 专属：连续使用满 20 分钟且当前没在跑代码时，偶尔邀请填一次调查问卷（至少隔 3 天才再问）
 static void SurveyMaybePrompt(HWND hWnd) {
+    if (theme::GetPrefKey("survey_done") == "1") return;   // 已作答提交过问卷：以后永远不再弹
     static ULONGLONG s_startTick = 0;
     if (s_startTick == 0) s_startTick = GetTickCount();
     ULONGLONG nowTick = GetTickCount();

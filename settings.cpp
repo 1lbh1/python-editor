@@ -174,6 +174,17 @@ static HWND g_hovBtn = NULL;       // 鼠标现在停在哪颗按钮上（自己
 
 // 按钮原来只有“按下”比“没按”亮一点，鼠标划过毫无反应，看着像死的。
 // 这里补上悬停高亮，鼠标一走就还原。
+// 多行标准 EDIT 控件默认不支持 Ctrl+A 全选，子类化拦截 Ctrl+A 发送 EM_SETSEL 全选
+static LRESULT CALLBACK EditCtrlSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR uIdSub, DWORD_PTR refData) {
+    (void)uIdSub; (void)refData;
+    if (m == WM_KEYDOWN && w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        SendMessageW(h, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    if (m == WM_NCDESTROY) RemoveWindowSubclass(h, EditCtrlSubProc, 0);
+    return DefSubclassProc(h, m, w, l);
+}
+
 static LRESULT CALLBACK BtnHoverProc(HWND h, UINT m, WPARAM w, LPARAM l, DWORD_PTR idSub) {
     (void)idSub;
     switch (m) {
@@ -479,6 +490,12 @@ static bool CompleteEnabled() {
 // 不常驻进程、不加开机项，任务计划到点自己唤醒更新器；用户删了任务这里也能看出来
 static const wchar_t* kTimerTask = L"PyEditorAutoCheck";
 
+static std::wstring SchtasksExePath() {
+    wchar_t sysdir[MAX_PATH] = L"";
+    GetSystemDirectoryW(sysdir, MAX_PATH);
+    return std::wstring(sysdir) + L"\\schtasks.exe";
+}
+
 static int RunHiddenWait(const std::wstring& cmdline) {
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
@@ -487,12 +504,19 @@ static int RunHiddenWait(const std::wstring& cmdline) {
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
+    // 直接把裸 schtasks 替换为 System32 全路径，防止 PATH 不含 System32 时 CreateProcess 找不到
     std::wstring c = cmdline;
+    if (c.find(L"schtasks ") == 0) c = L"\"" + SchtasksExePath() + L"\"" + c.substr(8);
     if (!CreateProcessW(NULL, &c[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
         return -1;
-    WaitForSingleObject(pi.hProcess, 8000);
+    DWORD wr = WaitForSingleObject(pi.hProcess, 15000);
     DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (wr == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else {
+        GetExitCodeProcess(pi.hProcess, &code);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return (int)code;
@@ -516,14 +540,19 @@ static DWORD WINAPI TimerQueryProc(LPVOID p) {
 
 static bool TimedUpdSet(bool on) {
     std::wstring cmd;
+    std::wstring se = L"\"" + SchtasksExePath() + L"\" ";
     if (on) {
-        std::wstring tr = L"\"" + AppDirPath() + L"\\Updater.exe\" /silent";
-        cmd = L"schtasks /create /f /tn " + std::wstring(kTimerTask) + L" /tr " + tr +
-              L" /sc hourly /mo 6 /rl limited";
+        // schtasks 的 /tr 参数必须整体一对引号包住，内部程序路径引号用 \" 转义：
+        // 最终传给 schtasks 的 /tr 值形如 "C:\...\Updater.exe" /silent
+        std::wstring tr = L"\"\\\"" + AppDirPath() + L"\\Updater.exe\\\" /silent\"";
+        cmd = se + L"/create /f /tn \"" + std::wstring(kTimerTask) + L"\" /tr " + tr +
+              L" /sc hourly /mo 6";
     } else {
-        cmd = L"schtasks /delete /f /tn " + std::wstring(kTimerTask);
+        cmd = se + L"/delete /f /tn \"" + std::wstring(kTimerTask) + L"\"";
     }
-    return RunHiddenWait(cmd) == 0;
+    if (RunHiddenWait(cmd) != 0) return false;
+    // 建完立即 query 复查一次，确认系统里真建出来了才算成功
+    return TimedUpdEnabled();
 }
 
 // 自动检查更新（缺省=开，写了 autoupd=off 才是关）
@@ -2506,6 +2535,7 @@ static LRESULT CALLBACK FbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!g_fontFb) g_fontFb = MakeFont(fbPt, FW_NORMAL, L"Microsoft YaHei UI");
         if (!g_fontFbBtn) g_fontFbBtn = MakeFont(10, FW_NORMAL, L"Microsoft YaHei UI");
         SendMessageW(g_hFbEdit, WM_SETFONT, (WPARAM)g_fontFb, TRUE);
+        SetWindowSubclass(g_hFbEdit, EditCtrlSubProc, 0, 0);
         g_hFbImgBtn = CreateWindowW(L"BUTTON", L"附图片",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                     0, 0, 10, 10, h, (HMENU)ID_FB_IMG, NULL, NULL);
@@ -2669,6 +2699,7 @@ static LRESULT CALLBACK SurveyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SendMessageW(b1, WM_SETFONT, (WPARAM)fUI, TRUE);
         SendMessageW(b2, WM_SETFONT, (WPARAM)fUI, TRUE);
         SendMessageW(g_svEdit, WM_SETFONT, (WPARAM)fUI, TRUE);
+        SetWindowSubclass(g_svEdit, EditCtrlSubProc, 0, 0);
         for (int i = 0; i < 3; i++) SendMessageW(g_svOpt[i], WM_SETFONT, (WPARAM)fUI, TRUE);
         for (int id = 1501; id <= 1503; id++) {
             HWND st = GetDlgItem(h, id);
@@ -2958,8 +2989,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                               L"想看或删它，到「任务计划程序」里找 PyEditorAutoCheck。",
                         L"定时检查", MB_OK | MB_ICONINFORMATION);
         } else if (wParam == 0) {
-            MessageBoxW(hWnd, L"系统任务计划没改成功（可能被组策略或杀软拦了）。\n\n"
-                              L"可以手动在「任务计划程序」里建一个，任务名 PyEditorAutoCheck。",
+            MessageBoxW(hWnd, L"系统拦截了计划任务修改（组策略或安全软件限制），请稍后再试。",
                         L"定时检查", MB_OK | MB_ICONWARNING);
         }
         RefreshInfo();

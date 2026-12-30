@@ -445,7 +445,7 @@ static BOOL CALLBACK EnumEditorWndProc(HWND h, LPARAM lp) {
     if (_wcsicmp(cls, L"PyEditorMain") == 0) {
         PostMessageW(h, WM_CLOSE, 0, 0);
         *(bool*)lp = true;
-        return FALSE;
+        return TRUE;   // 所有开着的编辑器窗口都通知正常关闭存会话
     }
     return TRUE;
 }
@@ -2473,6 +2473,38 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         std::wstring dir = CmdArgAfter(cl, L"/silent-install");
         while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L' ')) dir.pop_back();
         if (!dir.empty()) {
+            // —— 「更新后恢复原窗口」开关（prefs.ini: restoreui=on，默认关）——
+            // 必须在 RemoveOldInstall 杀进程之前记录主程序/设置哪些开着，以及设置停在哪个分类页。
+            bool ruOn = false;
+            int ruTab = 0;
+            {
+                wchar_t lad[MAX_PATH] = L"";
+                GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+                std::wstring prefsPath = std::wstring(lad) + L"\\PyEditor\\prefs.ini";
+                HANDLE pf = CreateFileW(prefsPath.c_str(), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, NULL);
+                std::string praw;
+                if (pf != INVALID_HANDLE_VALUE) {
+                    char buf[8192]; DWORD got = 0;
+                    while (ReadFile(pf, buf, sizeof(buf), &got, NULL) && got > 0) praw.append(buf, got);
+                    CloseHandle(pf);
+                }
+                ruOn = (praw.find("restoreui=on") != std::string::npos);
+                size_t sp = praw.find("settab=");
+                if (sp != std::string::npos) {
+                    int v = atoi(praw.c_str() + sp + 7);
+                    if (v >= 0 && v < 4) ruTab = v;
+                }
+            }
+            bool ruEditor = false, ruSettings = false;
+            if (ruOn) {
+                ruEditor = (FindWindowW(L"PyEditorMain", NULL) != NULL);
+                ruSettings = (FindWindowW(L"PySettingsWnd", NULL) != NULL);
+                // 主程序先走正常关闭保存关闭前的标签/未保存内容/页面状态，后续清理再兜底杀残留
+                if (ruEditor) RequestEditorQuit(8000);
+            }
+
             bool ok = true;
             if (HasOldInstall(dir)) ok = RemoveOldInstall(dir, NULL, false);
             if (ok) ok = DoInstall(dir);
@@ -2481,12 +2513,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
                 bool noLaunch = cl.find(L"/nolaunch") != std::wstring::npos;
                 std::wstring exe = dir + L"\\PyEditor.exe";
                 if (!noLaunch) {
-                    // 自动更新是「编辑器先退、安装器接手」，装完之后得由这边收尾并给结果。
-                    // 只有一个确定按钮：点完就拉起主程序，安装器自己退出。
-                    MessageBoxW(NULL, L"更新完成，是否启动主程序并退出更新程序？",
-                                L"更新完成", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
-                    if (PathFileExistsW(exe.c_str()))
-                        ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+                    if (ruOn) {
+                        // 开着选项：之前主程序开着就自动重开并恢复关闭前会话；之前设置开着就回到原分类页。
+                        // 更新前关着的那个一律不打开，也不弹确认框打扰。
+                        if (ruEditor && PathFileExistsW(exe.c_str()))
+                            ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+                        if (ruSettings) {
+                            std::wstring setExe = dir + L"\\PySettings.exe";
+                            if (PathFileExistsW(setExe.c_str())) {
+                                std::wstring sp = L"/tab=" + std::to_wstring(ruTab);
+                                ShellExecuteW(NULL, L"open", setExe.c_str(), sp.c_str(), dir.c_str(), SW_SHOWNORMAL);
+                            }
+                        }
+                    } else {
+                        // 自动更新是「编辑器先退、安装器接手」，装完之后得由这边收尾并给结果。
+                        // 只有一个确定按钮：点完就拉起主程序，安装器自己退出。
+                        MessageBoxW(NULL, L"更新完成，是否启动主程序并退出更新程序？",
+                                    L"更新完成", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+                        if (PathFileExistsW(exe.c_str()))
+                            ShellExecuteW(NULL, L"open", exe.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+                    }
                 }
                 return 0;
             }

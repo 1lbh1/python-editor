@@ -103,6 +103,7 @@ static void ApplyThemeColors() {
 #define ID_BTN_OFFLINE  1125   // 离线模式：开了就完全不联网查更新
 #define ID_BTN_COMP     1127
 #define ID_BTN_UPDCHAN  1130   // 更新源设置…（需哈希参数打开）
+#define ID_BTN_RESTOREUI 1131   // 更新后按关闭前状态恢复原窗口（抢先体验可选，默认关）
 #define ID_TAB_BASE     1310   // 4 个分类标签按钮 1310..1313   // 装/卸「代码块」组件
 #define ID_BTN_PYBC     1128   // 字节码工坊（点版本号两次后出现的入口）
 #define ID_BTN_KEEPSTATE 1126  // 更新完保持当前状态（标签、会话原样恢复）
@@ -122,9 +123,10 @@ static void ApplyThemeColors() {
 static HINSTANCE g_inst = NULL;
 static HWND g_main = NULL, g_info = NULL, g_title = NULL;
 static HWND g_btnGhost = NULL;
-static HWND g_btns[25] = {0};
+static HWND g_btns[26] = {0};
 static HWND g_hTabs[4] = {0};
 static int g_curTab = 0;
+static int g_initTab = -1;
 static int g_scrollY = 0, g_maxScroll = 0;
 static int g_viewTop = 80, g_viewBottom = 560;
 static RECT g_vsbTrack = {0,0,0,0}, g_vsbThumb = {0,0,0,0};
@@ -441,8 +443,8 @@ static void ApplyGates() {
     // 注意：「离线模式」(g_btns[19]) 自己绝不能被禁用，否则一开就永远关不回来！
     // 「更新后保持状态」(g_btns[20]) 是纯本地设置，离线也能改，保持可点。
     // 离线时只禁用真正联网的自动检查(17)与定时检查(18)。
-    HWND keepAlways[] = { g_btns[19], g_btns[20], g_btns[15], g_btns[24] };
-    for (int i = 0; i < 4; i++) {
+    HWND keepAlways[] = { g_btns[19], g_btns[20], g_btns[15], g_btns[24], g_btns[25] };
+    for (int i = 0; i < 5; i++) {
         HWND b = keepAlways[i];
         if (b && !IsWindowEnabled(b)) { EnableWindow(b, TRUE); InvalidateRect(b, NULL, TRUE); }
     }
@@ -574,6 +576,13 @@ static bool KeepStateEnabled() {
     std::string raw;
     if (!ReadWholeFile(PrefsPath(), raw)) return true;
     return raw.find("keepstate=off") == std::string::npos;
+}
+
+// 更新后恢复原窗口（默认关）：打开后更新会记住主程序/设置哪些开着，装完按原样恢复
+static bool RestoreUiEnabled() {
+    std::string raw;
+    if (!ReadWholeFile(PrefsPath(), raw)) return false;
+    return raw.find("restoreui=on") != std::string::npos;
 }
 
 static bool WritePrefBool(const char* key, bool on) {
@@ -1072,7 +1081,7 @@ static void RebuildUiFonts(HWND hWnd) {
     g_fontBtn = MakeFont(BtnPt(), FW_NORMAL, L"Microsoft YaHei UI");
     if (g_title) SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
     if (g_info) SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-    for (int i = 0; i < 25; i++)
+    for (int i = 0; i < 26; i++)
         if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
     for (int i = 0; i < 4; i++)
         if (g_hTabs[i]) SendMessageW(g_hTabs[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
@@ -1269,6 +1278,7 @@ static void RefreshInfo() {
     }
     if (g_btns[19]) SetWindowTextW(g_btns[19], OfflineMode() ? L"离线模式：开" : L"离线模式：关");
     if (g_btns[20]) SetWindowTextW(g_btns[20], KeepStateEnabled() ? L"更新后保持状态：开" : L"更新后保持状态：关");
+    if (g_btns[25]) SetWindowTextW(g_btns[25], RestoreUiEnabled() ? L"更新后恢复原窗口：开" : L"更新后恢复原窗口：关");
     if (g_btns[7]) {
         int m = theme::LoadMode();
         // 当前生效的那一项前面打勾，点没点上能一眼看出来
@@ -1319,7 +1329,7 @@ static int LayoutPagePass(bool place, int pad, int gap, int rowH, int secH,
 
     int halfW = (contentW - gap) / 2;
     auto btn = [&](int i, int col, int cols) {
-        if (i < 0 || i >= 25) return;
+        if (i < 0 || i >= 26) return;
         int cw = (cols == 1) ? contentW : halfW;
         int cx = pad + col * (cw + gap);
         if (place) {
@@ -1388,7 +1398,7 @@ static int LayoutPagePass(bool place, int pad, int gap, int rowH, int secH,
         btn(15, 0, 2); btn(16, 1, 2); advanceRow();
         btn(17, 0, 2); btn(18, 1, 2); advanceRow();
         btn(19, 0, 2); btn(20, 1, 2); advanceRow();   // 19 离线模式，20 更新后保持状态
-        btn(24, 0, 1); advanceRow();                  // 更新源设置…
+        btn(25, 0, 2); btn(24, 1, 2); advanceRow();    // 25 更新后恢复原窗口，24 更新源设置…
     }
     return y + 4;
 }
@@ -1421,7 +1431,7 @@ static void LayoutSettingsPage() {
         ShowWindow(g_info, SW_SHOW);
     }
 
-    for (int i = 0; i < 25; i++) if (g_btns[i]) ShowWindow(g_btns[i], SW_HIDE);
+    for (int i = 0; i < 26; i++) if (g_btns[i]) ShowWindow(g_btns[i], SW_HIDE);
     for (int i = 0; i < 2; i++) if (g_sldEdit[i]) ShowWindow(g_sldEdit[i], SW_HIDE);
     if (g_hPybcBtn) ShowWindow(g_hPybcBtn, SW_HIDE);
 
@@ -2814,7 +2824,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                                  0, 0, 10, 10, hWnd, (HMENU)ID_INFO, g_inst, NULL);
         SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
-        struct { const wchar_t* text; int id; } defs[25] = {
+        struct { const wchar_t* text; int id; } defs[26] = {
             { L"重新检测 Python", ID_BTN_DET },
             { L"安装 / 重装 Python", ID_BTN_PY },
             { L"打开程序目录", ID_BTN_APP },
@@ -2840,8 +2850,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             { L"主程序字号 -", ID_BTN_FDN },
             { L"安装「代码块」组件", ID_BTN_COMP },
             { L"更新源设置…", ID_BTN_UPDCHAN },
+            { L"更新后恢复原窗口：关", ID_BTN_RESTOREUI },
         };
-        for (int i = 0; i < 25; i++) {
+        for (int i = 0; i < 26; i++) {
             g_btns[i] = CreateWindowExW(0, L"BUTTON", defs[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 10, 10, hWnd, (HMENU)(INT_PTR)defs[i].id, g_inst, NULL);
             SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
@@ -2869,9 +2880,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
         // 只隐藏被滑块替代的旧 +/- 按钮；19(离线模式) 与 20(更新后保持状态) 正常显示，修掉按钮串号
-        for (int i = 0; i < 25; i++)
+        for (int i = 0; i < 26; i++)
             if (i == 4 || i == 5 || i == 21 || i == 22) ShowWindow(g_btns[i], SW_HIDE);
-        for (int i = 0; i < 25; i++)
+        for (int i = 0; i < 26; i++)
             SetWindowSubclass(g_btns[i], (SUBCLASSPROC)BtnHoverProc, 100 + i, 0);
         // 分组标题是普通 STATIC，主题换了不会自己变；也挂同一个子类拿焦点/悬停刷新
         for (int i = 0; i < 4; i++)
@@ -3082,7 +3093,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 RECT r; GetWindowRect(b, &r);
                 return PtInRect(&r, sp) != 0;
             };
-            for (int i = 0; i < 25; i++) {
+            for (int i = 0; i < 26; i++) {
                 if (i == 4 || i == 5 || i == 21 || i == 22) continue;
                 if (hitHwnd(g_btns[i])) {
                     SetCursor(LoadCursorW(NULL, IsWindowEnabled(g_btns[i]) ? IDC_HAND : IDC_NO));
@@ -3172,6 +3183,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             int nt = id - ID_TAB_BASE;
             if (nt != g_curTab) {
                 g_curTab = nt; g_scrollY = 0;
+                theme::SetPrefKey("settab", std::to_string(g_curTab));
                 if (g_sldDrag >= 0) { g_sldDrag = -1; ReleaseCapture(); }
                 LayoutSettingsPage();
                 RepaintAll();
@@ -3332,6 +3344,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (WritePrefBool("keepstate", !on)) { RefreshInfo(); RepaintAll(); }
             break;
         }
+        case ID_BTN_RESTOREUI: {
+            bool on = RestoreUiEnabled();
+            if (WritePrefBool("restoreui", !on)) { RefreshInfo(); RepaintAll(); }
+            break;
+        }
         case ID_BTN_APP: OpenPath(AppDirPath()); break;
         case ID_BTN_LOG: {
             SHCreateDirectoryExW(NULL, LogDirPath().c_str(), NULL);
@@ -3372,7 +3389,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_fontMono = MakeFont(g_uiPt, FW_NORMAL, L"Consolas");
             SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
             SendMessageW(g_info, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            for (int i = 0; i < 25; i++)
+            for (int i = 0; i < 26; i++)
                 if (g_btns[i]) SendMessageW(g_btns[i], WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
             if (g_hPybcBtn) SendMessageW(g_hPybcBtn, WM_SETFONT, (WPARAM)(g_fontBtn ? g_fontBtn : g_fontUI), TRUE);
             for (int i = 0; i < 4; i++)
@@ -3493,6 +3510,13 @@ static void ParseVerArg(LPWSTR cmdLine) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nShow) {
     (void)hPrev;
     ParseVerArg(cmdLine);
+    if (cmdLine) {
+        const wchar_t* tp = wcsstr(cmdLine, L"/tab=");
+        if (tp) {
+            int tv = _wtoi(tp + 5);
+            if (tv >= 0 && tv < 4) g_initTab = tv;
+        }
+    }
     // 双击「同步反馈.bat」走这里：只同步反馈库，不开设置窗
     if (cmdLine && wcsstr(cmdLine, L"/fbsend")) {
         SetErrorMode(SEM_NOGPFAULTERRORBOX);
@@ -3591,6 +3615,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
         SetWindowPos(g_main, NULL, x, y, ww, wh, SWP_NOZORDER);
     }
     theme::ApplyDarkTitle(g_main, !theme::EffectiveLight(theme::LoadMode()));
+    if (g_initTab >= 0 && g_initTab < 4) { g_curTab = g_initTab; LayoutSettingsPage(); }
     ShowWindow(g_main, SW_SHOWNORMAL);   // 不让调用方用最大化把设置摊满屏
     UpdateWindow(g_main);
 

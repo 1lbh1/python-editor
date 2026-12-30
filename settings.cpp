@@ -2044,7 +2044,43 @@ static bool FbCopyAtt(const std::wstring& srcPath, const std::wstring& dstPath) 
 // 合并追加到云端 feedback.db（绝不拿本地剩余队列覆盖云端，防止把已发的其它反馈顶掉）
 static std::string FbSyncNow(bool upload) {
     (void)upload;
-    if (FbLocalQueueEmpty()) return "OK";
+    if (FbLocalQueueEmpty()) {
+        // 本地没有待发反馈时（如双击同步反馈.bat），仍按 fixed.txt 清理云端已解决的反馈，已解决的从库里删掉
+        std::string tok2 = std::string(kFbTokA) + kFbTokB;
+        if (tok2.empty()) return "NOBUILD";
+        std::string bo;
+        int fc2 = HttpReq(L"GET", kFbFixApi + L"?ref=feedback", "", tok2, bo);
+        if (fc2 == 0) return "NET";
+        if (fc2 != 200) return "OK";
+        std::string fx = B64Dec(JsonStrField(bo, "content"));
+        std::vector<int> fids;
+        size_t p2 = 0;
+        while (p2 < fx.size()) {
+            size_t e2 = fx.find_first_of("\r\n", p2);
+            std::string ln = fx.substr(p2, (e2 == std::string::npos ? fx.size() : e2) - p2);
+            p2 = (e2 == std::string::npos) ? fx.size() : e2 + 1;
+            if (ln.empty() || ln[0] == '#') continue;
+            int id = atoi(ln.c_str());
+            if (id > 0) fids.push_back(id);
+        }
+        bo.clear();
+        int gc2 = HttpReq(L"GET", kFbDbApi + L"?ref=feedback", "", tok2, bo);
+        if (gc2 == 200 && !fids.empty()) {
+            std::vector<FbRow> cr = FbParse(B64Dec(JsonStrField(bo, "content")));
+            std::vector<FbRow> keep;
+            for (size_t i = 0; i < cr.size(); i++) {
+                bool kill = false;
+                for (size_t j = 0; j < fids.size(); j++) if (fids[j] == cr[i].id) { kill = true; break; }
+                if (!kill) keep.push_back(cr[i]);
+            }
+            if (keep.size() != cr.size()) {
+                int pc = GhPutText(kFbDbApi, FbRowsText(keep), "feedback-db-clean-fixed", tok2);
+                if (pc == 200 || pc == 201) return "OK";
+                return (pc == 0) ? "NET" : "REMAIN";
+            }
+        }
+        return "OK";
+    }
     std::string token = std::string(kFbTokA) + kFbTokB;
     if (token.empty()) return "NOBUILD";
     std::string bodyOut;
@@ -2581,19 +2617,28 @@ static void OpenFeedback(HWND owner) {
 }
 
 // ---------------- Beta 专属：使用一段时间后邀请填写调查问卷 ----------------
-static HWND g_hSurvey = NULL, g_svEdit = NULL, g_svOpt[3] = { NULL, NULL, NULL };
+static HWND g_hSurvey = NULL, g_svEdit = NULL, g_svLbl3 = NULL, g_svOpt[3] = { NULL, NULL, NULL };
 static int g_svChoice = 2;   // 0=有 1=没有 2=说不清
 static bool g_svClassDone = false;
 #define ID_SV_SEND   1411
 #define ID_SV_CANCEL 1412
 #define ID_SV_OPT1   1421
 
+static void UpdateSurveyVis() {
+        bool hasBug = (g_svChoice == 0);   // 只有选「有」才展开填写具体 bug
+        if (g_svLbl3) {
+            SetWindowTextW(g_svLbl3, hasBug ? L"请填一下有哪些 bug（说不上来也可以直接点确定）：" : L"");
+            ShowWindow(g_svLbl3, hasBug ? SW_SHOW : SW_HIDE);
+        }
+        if (g_svEdit) ShowWindow(g_svEdit, hasBug ? SW_SHOW : SW_HIDE);
+    }
 static void UpdateSurveyOpts() {
     const wchar_t* marks[3] = { L"○  有", L"○  没有", L"○  说不清" };
     const wchar_t* ons[3]  = { L"●  有", L"●  没有", L"●  说不清" };
     for (int i = 0; i < 3; i++) {
         if (g_svOpt[i]) SetWindowTextW(g_svOpt[i], (i == g_svChoice) ? ons[i] : marks[i]);
     }
+    UpdateSurveyVis();
 }
 
 static LRESULT CALLBACK SurveyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -2610,12 +2655,12 @@ static LRESULT CALLBACK SurveyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                          0, 0, 10, 10, h, (HMENU)(INT_PTR)(ID_SV_OPT1 + i), NULL, NULL);
             SetWindowSubclass(g_svOpt[i], (SUBCLASSPROC)BtnHoverProc, 20 + i, 0);
         }
-        CreateWindowExW(0, L"STATIC", L"补充说明（可选，有 bug 就简单写两句，没有可留空）：", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        g_svLbl3 = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
                         0, 0, 10, 10, h, (HMENU)1503, NULL, NULL);
         g_svEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL,
             0, 0, 10, 10, h, (HMENU)1504, NULL, NULL);
-        HWND b1 = CreateWindowExW(0, L"BUTTON", L"提交问卷", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        HWND b1 = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                   0, 0, 10, 10, h, (HMENU)ID_SV_SEND, NULL, NULL);
         HWND b2 = CreateWindowExW(0, L"BUTTON", L"暂不填写", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                   0, 0, 10, 10, h, (HMENU)ID_SV_CANCEL, NULL, NULL);
@@ -2667,15 +2712,27 @@ static LRESULT CALLBACK SurveyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (id >= ID_SV_OPT1 && id < ID_SV_OPT1 + 3) { g_svChoice = id - ID_SV_OPT1; UpdateSurveyOpts(); return 0; }
-        if (id == ID_SV_CANCEL || id == IDCANCEL) { DestroyWindow(h); return 0; }
+        if (id == ID_SV_CANCEL || id == IDCANCEL) {
+            // 没作答点暂不填写/关掉：暂时不弹（3 天冷却），不标 survey_done
+            theme::SetPrefKey("last_survey_ts", std::to_string((long long)time(NULL)));
+            DestroyWindow(h); return 0;
+        }
         if (id == ID_SV_SEND) {
+            // 作答点确定：以后永远不再弹调查问卷（survey_done=1）
+            theme::SetPrefKey("survey_done", "1");
+            theme::SetPrefKey("last_survey_ts", std::to_string((long long)time(NULL)));
             const wchar_t* names[3] = { L"有", L"没有", L"说不清" };
             wchar_t buf[2048] = L"";
-            if (g_svEdit) GetWindowTextW(g_svEdit, buf, 2040);
+            if (g_svEdit && g_svChoice == 0) GetWindowTextW(g_svEdit, buf, 2040);
             std::wstring txt = L"[调查问卷] 是否遇到非常明显的bug：";
             txt += names[g_svChoice];
-            txt += L"\n补充：";
-            txt += buf;
+            std::wstring extra = buf;
+            // 去掉首尾空白判断有没有写具体 bug
+            size_t b0 = extra.find_first_not_of(L" \t\r\n");
+            if (g_svChoice == 0 && b0 != std::wstring::npos) {
+                txt += L"\n具体bug：";
+                txt += extra;
+            }
             EnqueueFeedbackAndKick(WideToUtf8(txt), L"", L"");
             DestroyWindow(h);   // 直接提交关闭，不弹窗
             return 0;
@@ -2684,7 +2741,7 @@ static LRESULT CALLBACK SurveyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY:
-        g_hSurvey = NULL; g_svEdit = NULL; g_svOpt[0] = g_svOpt[1] = g_svOpt[2] = NULL;
+        g_hSurvey = NULL; g_svEdit = NULL; g_svLbl3 = NULL; g_svOpt[0] = g_svOpt[1] = g_svOpt[2] = NULL;
         PostQuitMessage(0);
         return 0;
     }

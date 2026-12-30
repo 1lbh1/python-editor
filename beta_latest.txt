@@ -1,5 +1,5 @@
-ver=2.0.8-beta0.07
-setup=https://aka.doubaocdn.com/s/kiK5YgDOXw
-sha256=06b4cb2c8287028475192f0fe93e27f23fb6855125182f9776a9d920b17ce640
-size=15362048
+ver=2.0.8-beta0.11
+setup=https://aka.doubaocdn.com/s/9TGZXswyL5
+sha256=261b2bdeea2baf88a5c69a036be77e6017114e4daf827363fa73f627b8e69494
+size=15364608
 note=已修复部分已知问题：调查问卷选「有」才展开填 bug 框（留空也可发）、点确定作答后永不再弹、暂不填写只暂时不弹，已解决反馈自动清库不再堆积。

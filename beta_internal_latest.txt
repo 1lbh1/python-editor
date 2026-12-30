@@ -1,5 +1,5 @@
-ver=2.0.8-beta0.06
-setup=https://aka.doubaocdn.com/s/Ppx2V0rPx1
-sha256=e6aff3bd35c3c5fd66aebb55ff9dd266235e0a6090a12cdd5de43683fa7fd404
-size=15368192
-note=已修复部分已知问题：反馈点发送直接提交不弹窗、成功不留本地、失败三档自动重试，支持附视频，并新增测试版专属调查问卷。
+ver=2.0.8-beta0.08
+setup=https://aka.doubaocdn.com/s/oVyi7Y4sfH
+sha256=d526180d95de71cb87273e9d97993d5f11bc02d54269caa40cc89f5263e2bb40
+size=15373312
+note=已修复部分已知问题：调查问卷选「有」才展开填 bug 框（留空也可发）、点确定作答后永不再弹、暂不填写只暂时不弹，已解决反馈自动清库不再堆积。

@@ -4,6 +4,6 @@
 #define VER_MINOR 0
 #define VER_PATCH 8
 #define VER_REV   0
-#define PYEDIT_FULL_VER_W L"2.0.8-beta0.04"
-#define PYEDIT_FULL_VER_A "2.0.8-beta0.04"
+#define PYEDIT_FULL_VER_W L"2.0.8-beta0.06"
+#define PYEDIT_FULL_VER_A "2.0.8-beta0.06"
 #endif

@@ -1422,7 +1422,9 @@ static void ApplyColor(int a, int b, COLORREF col) {
 }
 
 static void ApplyBaseFormat() {
+    if (!g_hEdit) return;
     UndoSuspend uScope;
+    SendMessageW(g_hEdit, WM_SETREDRAW, FALSE, 0);
     BOOL modSave = (BOOL)SendMessageW(g_hEdit, EM_GETMODIFY, 0, 0);
     CHARRANGE selSave;
     ZeroMemory(&selSave, sizeof(selSave));
@@ -1448,6 +1450,8 @@ static void ApplyBaseFormat() {
     SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&selSave);
     SendMessageW(g_hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
     SendMessageW(g_hEdit, EM_SETMODIFY, modSave, 0);
+    SendMessageW(g_hEdit, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_hEdit, NULL, TRUE);
 }
 
 static volatile bool g_fmtBusy = false;
@@ -5106,8 +5110,8 @@ static void PaintGutter(HDC dc, RECT rc) {
         r.left = 0;
         r.right = rc.right - S(8);
         // 上下各留 2px：RichEdit 的行高偶尔比字体度量小一点，余量不够数字就会被切掉
-        r.top = y - S(2);
-        r.bottom = y + lineH + S(2);
+        r.top = y;
+        r.bottom = y + lineH;
         if (g_errLine > 0 && (i + 1) == g_errLine) {
             RECT brc = { S(4), y, rc.right - S(4), y + lineH };
             HBRUSH rb = CreateSolidBrush(RGB(214, 32, 32));
@@ -6092,7 +6096,7 @@ static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             InvalidateRect(hWnd, NULL, TRUE);
             UpdateWindow(hWnd);
         }
-        GutterFollowScroll(hWnd, false);
+        GutterFollowScroll(hWnd, true);
         break;
     case WM_PAINT:
         // 滚动时每帧都会走这里；只有可视首行变了才刷行号栏，否则长文件一滑就卡
@@ -6139,6 +6143,8 @@ static LRESULT CALLBACK EditSubProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 static void ApplyEditTheme(HWND hEdit, bool output) {
+    if (!hEdit) return;
+    SendMessageW(hEdit, WM_SETREDRAW, FALSE, 0);
     CHARRANGE selSave; POINTL scrollSave;
     ZeroMemory(&selSave, sizeof(selSave));
     ZeroMemory(&scrollSave, sizeof(scrollSave));
@@ -6186,6 +6192,8 @@ static void ApplyEditTheme(HWND hEdit, bool output) {
     // 主题/字号重设后把原来的光标位置和滚动位置还回去
     SendMessageW(hEdit, EM_EXSETSEL, 0, (LPARAM)&selSave);
     SendMessageW(hEdit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollSave);
+    SendMessageW(hEdit, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(hEdit, NULL, TRUE);
 }
 
 // 主程序字号也管界面：工具栏、状态栏、各个页面的控件全都跟着走。
@@ -6262,7 +6270,12 @@ static void RebuildMainMenu();
 static void ReloadPrefsAndTheme() {
     int oldFontPt = g_fontPt;
     bool oldUnlock = g_pybcUnlock;
+    // 记住重载前的外观签名，只有字号/主题颜色/深色标题真变了才重刷代码框格式，
+    // 避免设置里改无关开关或标签记录时把代码编辑框全选闪一下又跳回第一行
+    COLORREF prevBg = C_BG, prevEditBg = C_EDIT_BG, prevText = C_TEXT, prevKey = H_KEYWORD, prevStr = H_STRING;
     LoadPrefs();
+    bool lookChanged = (oldFontPt != g_fontPt || prevBg != C_BG || prevEditBg != C_EDIT_BG ||
+                        prevText != C_TEXT || prevKey != H_KEYWORD || prevStr != H_STRING);
     if (oldUnlock != g_pybcUnlock) {
         RebuildMainMenu();
         if (g_pybcUnlock && g_hBtns[9] && !g_runView) {
@@ -6286,15 +6299,17 @@ static void ReloadPrefsAndTheme() {
     if (g_brPromptBg) { DeleteObject(g_brPromptBg); g_brPromptBg = NULL; }
     if (g_brPromptEdit) { DeleteObject(g_brPromptEdit); g_brPromptEdit = NULL; }
 
-    if (oldFontPt != g_fontPt) RefreshEditorFont();
-    if (g_hEdit) ApplyEditTheme(g_hEdit, false);
-    if (g_hOut)  ApplyEditTheme(g_hOut, true);
-    if (g_hLibList) ApplyEditTheme(g_hLibList, true);
-
+    if (lookChanged && oldFontPt != g_fontPt) RefreshEditorFont();
+    if (lookChanged) {
+        if (g_hEdit) ApplyEditTheme(g_hEdit, false);
+        if (g_hOut)  ApplyEditTheme(g_hOut, true);
+        if (g_hLibList) ApplyEditTheme(g_hLibList, true);
+        Highlight();
+    }
     theme::ApplyDarkTitle(g_hMain, !theme::EffectiveLight(theme::LoadMode()));
     if (g_hMenu) ApplyMenuTheme(g_hMenu);
-    Highlight();
     UpdateStatus();
+    if (!lookChanged) return;   // 非外观偏好变化：绝不整窗 RDW_UPDATENOW 重画，绝不碰编辑框滚动位置
     InvalidateRect(g_hMain, NULL, TRUE);
     for (int i = 0; i < 9; i++) if (g_hBtns[i]) InvalidateRect(g_hBtns[i], NULL, TRUE);
     for (int i = 0; i < 3; i++) if (g_hNav[i]) InvalidateRect(g_hNav[i], NULL, TRUE);
@@ -7467,6 +7482,9 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         if (nh->hwndFrom == g_hEdit) {
             if (nh->code == EN_CHANGE && !g_loading) {
                 OnEditorChanged();
+            } else if (nh->code == EN_VSCROLL || nh->code == EN_HSCROLL) {
+                if (g_hGutter) InvalidateRect(g_hGutter, NULL, FALSE);
+                if (g_errLine > 0) LayoutErrTip();
             }
         }
         return 0;

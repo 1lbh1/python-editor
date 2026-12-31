@@ -2491,10 +2491,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR cmdLine, int nS
                     CloseHandle(pf);
                 }
                 ruOn = (praw.find("restoreui=on") != std::string::npos);
-                size_t sp = praw.find("settab=");
-                if (sp != std::string::npos) {
-                    int v = atoi(praw.c_str() + sp + 7);
-                    if (v >= 0 && v < 4) ruTab = v;
+                std::wstring tbPath = std::wstring(lad) + L"\\PyEditor\\settab.txt";
+                HANDLE tf = CreateFileW(tbPath.c_str(), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, NULL);
+                if (tf != INVALID_HANDLE_VALUE) {
+                    char tbuf[16] = {0}; DWORD tg = 0;
+                    ReadFile(tf, tbuf, sizeof(tbuf) - 1, &tg, NULL);
+                    CloseHandle(tf);
+                    if (tg > 0) {
+                        int v = atoi(tbuf);
+                        if (v >= 0 && v < 4) ruTab = v;
+                    }
                 }
             }
             bool ruEditor = false, ruSettings = false;

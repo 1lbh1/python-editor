@@ -3183,7 +3183,19 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             int nt = id - ID_TAB_BASE;
             if (nt != g_curTab) {
                 g_curTab = nt; g_scrollY = 0;
-                theme::SetPrefKey("settab", std::to_string(g_curTab));
+                {
+                    wchar_t lad[MAX_PATH] = L"";
+                    GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+                    std::wstring dir = std::wstring(lad) + L"\\PyEditor";
+                    CreateDirectoryW(dir.c_str(), NULL);
+                    HANDLE hf = CreateFileW((dir + L"\\settab.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        char tb[8]; int tn = sprintf(tb, "%d", g_curTab);
+                        DWORD wr = 0; WriteFile(hf, tb, tn, &wr, NULL);
+                        CloseHandle(hf);
+                    }
+                }
                 if (g_sldDrag >= 0) { g_sldDrag = -1; ReleaseCapture(); }
                 LayoutSettingsPage();
                 RepaintAll();
